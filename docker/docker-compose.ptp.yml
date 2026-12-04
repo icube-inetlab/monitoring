@@ -1,0 +1,27 @@
+# The PTP container (ADR 0022): the PPS/PTP stack (pps-enable, ptp4l, phc2sys)
+# in a container of its own, beside the monitoring container, which then runs
+# none of it (MONITORING_PTP_STACK=ptp-container). install-docker.sh --ptp
+# ptp-container installs it beside the manifest and names it in the .env's
+# COMPOSE_FILE; --ptp-only deploys it alone, for a bare-metal host. It names no
+# other service, so it also stands alone.
+#
+# Same image as the monitoring container, in the ptp role (entrypoint.sh). Not
+# privileged: phc2sys sets CLOCK_REALTIME (SYS_TIME), ptp4l turns on the NIC's
+# hardware timestamping (NET_ADMIN), the PHC is the one device; NET_RAW and
+# NET_BIND_SERVICE (ports 319/320) are in Docker's default set.
+
+services:
+  ptp:
+    image: ${MONITORING_IMAGE_NAME:-monitoring-service}
+    container_name: ${MONITORING_CONTAINER:-monitoring-service}-ptp
+    network_mode: host
+    init: true
+    cap_add:
+      - SYS_TIME
+      - NET_ADMIN
+    devices:
+      - /dev/ptp0:/dev/ptp0
+    environment:
+      - PTP_IFACE=eth0
+      - MONITORING_ROLE=ptp
+    restart: unless-stopped

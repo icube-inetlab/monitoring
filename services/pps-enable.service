@@ -1,0 +1,21 @@
+[Unit]
+Description=Enable PPS output on /dev/ptp0, again once ptp4l is SLAVE
+# Start only if the PTP device exists
+ConditionPathExists=/dev/ptp0
+# After ptp4l, whose SLAVE state the script waits for to re-arm the PPS
+# (ordering only: without ptp4l, it re-arms after its 60 s timeout)
+After=network.target ptp4l-client.service
+
+[Service]
+Type=oneshot
+User=root
+# Short safety delay, in case the device appears just after boot
+ExecStartPre=/bin/sleep 1
+# Arms the PPS, then again once ptp4l is SLAVE (pps-enable.sh)
+ExecStart=/opt/monitoring/services/pps-enable.sh
+RemainAfterExit=yes
+# The journal's tag, rather than the script's file name
+SyslogIdentifier=pps-enable
+
+[Install]
+WantedBy=multi-user.target

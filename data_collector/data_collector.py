@@ -1,0 +1,431 @@
+"""
+    data_collector.py
+    Author: Yacine Zemali - ICube Laboratory
+
+    This script collects power consumption data from the measuring device (the
+    Nordic Power Profiler Kit II, PPK2, by default)
+        - Reads raw chunks from a queue and decodes them through the device
+          (current samples and digital channels D0/D1)
+        - Extracts consumption data, PPS pulses, and Unix timestamps
+        - Synchronizes timestamps for accurate measurement logging
+        - Averages the current (mA) of consecutive samples into each row at a
+          reduced rate (-s)
+        - Writes results to an output file
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+from multiprocessing.queues import Queue
+from statistics import mean
+
+from drivers.base import Device
+from serialize import rs232_deserialize
+from unix_time.unix_time import (
+    TIMESTAMP_DATA_BITS,
+    TIMESTAMP_PARITY,
+    TIMESTAMP_STOP_BITS,
+    TX_BAUD_RATE,
+)
+
+from .decoders import PpsDetector, SecondLabeller, UnixTimeDecoder
+from .sinks import RowSink, make_sink
+
+# PPK2 full sampling rate (samples per second), which every device must deliver
+# (ADR 0013 contract): the collectors refuse a device that declares another.
+PPK2_SAMPLE_RATE_HZ = 100_000
+# Microseconds in one second, used to spread averaged rows over the second.
+MICROSECONDS_PER_SECOND = 1_000_000
+# Sample spacing at full rate (1 / PPK2_SAMPLE_RATE_HZ), expressed in microseconds.
+SAMPLE_INTERVAL_US = 10
+# Conversion factor from the raw microampere readings to milliamperes.
+MICROAMPS_PER_MILLIAMP = 1000
+# A full second normally yields about PPK2_SAMPLE_RATE_HZ samples (measured
+# ~99.8% of the nominal rate). Warn when a second carries fewer than this
+# fraction of the expected count, which indicates dropped samples.
+SAMPLE_LOSS_WARNING_RATIO = 0.98
+# In --no-pps-ptp mode the PPK2's DUT-power soft-start (inrush limiting) gates the
+# output current on/off for the first ~270 ms after start_measuring, so the early
+# samples read ~0 mA. PPS/PTP mode never shows this because it writes nothing
+# before the first labelled second, 1-2 s in (ADR 0015).
+# Discard a fixed warm-up window so the no-pps output starts on stable data
+# (measured: no zero-gated samples remain well before 500 ms).
+NOPTP_WARMUP_S = 0.5
+# In PPS/PTP mode a run that sees no PPS edge on D0 for this many seconds of
+# samples ends, with NO_PPS_EXIT_CODE: no row can be labelled without one, and
+# the run used to go on writing nothing, then end as a success (ADR 0017). A
+# healthy start's longest gap seen was about 1.85 s (ADR 0013 A19). Counted in
+# samples, so a lagging collector or a slow device open does not shorten it.
+NO_PPS_TIMEOUT_S = 10
+# The collector's exit status for that end, which monitor.py reports by name;
+# 1 stays the generic failure (an uncaught error, an output that cannot open).
+NO_PPS_EXIT_CODE = 2
+
+logger = logging.getLogger("Data collector")
+
+# helper function to split a list into n sublists as evenly as possible
+def split_list(original_list: list, num_lists: int) -> list[list]:
+    """
+    Split `original_list` into `num_lists` non-empty sublists as evenly as possible.
+
+    The original order is preserved. Each sublist gets either:
+    - `len(original_list) // num_lists` elements, or
+    - one extra element for the first `len(original_list) % num_lists` sublists.
+
+    Args:
+        original_list: Source list to partition.
+        num_lists: Requested number of output sublists.
+
+    Returns:
+        Evenly distributed sublists.
+
+    Raises:
+        ValueError: If `num_lists` is less than or equal to 0, or if
+            `original_list` is empty (every sublist must be non-empty).
+    """
+    # Each argument is rejected on its own merits, before num_lists is capped:
+    # capping first turned an empty input into "num_lists must be greater than 0",
+    # an error about the argument that was actually fine.
+    if num_lists <= 0:
+        raise ValueError("num_lists must be greater than 0")
+    if not original_list:
+        raise ValueError("original_list must not be empty")
+
+    # Ensure num_lists does not exceed the list length
+    num_lists = min(num_lists, len(original_list))
+
+    # Calculate the base size of each sublist and the remainder
+    avg_len = len(original_list) // num_lists
+    remainder = len(original_list) % num_lists
+
+    # Create the result list to hold the sublists
+    result = []
+    start = 0
+
+    # Iterate through the number of lists to create each sublist
+    for i in range(num_lists):
+        # Distribute the remainder elements evenly across the sublists
+        end = start + avg_len + (1 if i < remainder else 0)
+        result.append(original_list[start:end])
+        start = end  # Move the start index to the next sublist
+
+    return result
+
+
+def exact_mean(values: list[float]) -> float:
+    """Arithmetic mean of a list of floats, bit-identical to ``statistics.mean``.
+
+    ``statistics.mean`` sums exactly (as ``Fraction``s) and rounds once. That is
+    the right answer, but almost all of its cost is object overhead: on a CM4 it
+    was 213 ms per second of data at 1000 rows/s and 688 ms at 10000 rows/s,
+    i.e. up to 40% of the collector's entire per-second budget, which is a large
+    part of why the collector cannot keep up with the PPK2.
+
+    Same result, without the ``Fraction`` machinery. Every float is exactly
+    ``numerator / 2**k``, so rescaling every numerator to the largest denominator
+    in the bucket makes the sum an exact integer; ``int / int`` is correctly
+    rounded in Python, so the single final rounding is precisely the one
+    ``statistics.mean`` performs. The equality is by construction, not by luck --
+    and it is pinned by the golden master and by an explicit comparison against
+    ``statistics.mean`` (see ``tests/test_data_collector.py``).
+
+    Args:
+        values: non-empty bucket of samples.
+
+    Returns:
+        The mean, identical to ``statistics.mean(values)``.
+    """
+    ratios = [value.as_integer_ratio() for value in values]
+    largest_denominator = max(denominator for _, denominator in ratios)
+    # Exact: every denominator divides the largest one (all are powers of two).
+    total = sum(numerator * (largest_denominator // denominator)
+                for numerator, denominator in ratios)
+    return total / (largest_denominator * len(values))
+
+
+def average_second_rows(one_sec_samples: list[float],
+                        samples_per_sec: int) -> list[tuple[int, float]]:
+    """Average one second of raw samples into evenly spaced output rows.
+
+    The samples collected during one second are partitioned into at most
+    `samples_per_sec` buckets (see `split_list`); each bucket is averaged and
+    placed at a fixed time offset within the second.
+
+    Args:
+        one_sec_samples: raw current samples (in microamperes) collected during
+            one second.
+        samples_per_sec: requested number of output rows per second.
+
+    Returns:
+        ``(offset_us, current_mA)`` rows, where ``offset_us`` is the microsecond
+        offset within the second and ``current_mA`` is the bucket average
+        converted to milliamperes.
+    """
+    if len(one_sec_samples) > samples_per_sec:
+        # Reduced rate: partition into samples_per_sec buckets and average each.
+        # Single-element buckets (the majority when the sample count only
+        # slightly exceeds samples_per_sec) skip the averaging entirely, and the
+        # rest use exact_mean rather than statistics.mean: same value, without
+        # the Fraction overhead that dominated this path. The output is identical.
+        split_one_sec_samples = split_list(one_sec_samples, samples_per_sec)
+        interval = MICROSECONDS_PER_SECOND // len(split_one_sec_samples)
+        return [
+            (i * interval,
+             (bucket[0] if len(bucket) == 1 else exact_mean(bucket)) / MICROAMPS_PER_MILLIAMP)
+            for i, bucket in enumerate(split_one_sec_samples)
+        ]
+
+    # Full rate: one output row per sample. Each bucket would hold a single
+    # value, whose mean is the value itself, so the averaging is skipped here:
+    # at full rate it would run ~100k times/s. The output is identical.
+    if len(one_sec_samples) < PPK2_SAMPLE_RATE_HZ * SAMPLE_LOSS_WARNING_RATIO:
+        logger.warning(f"not enough samples: one sec sample len = {len(one_sec_samples)}")
+
+    interval = MICROSECONDS_PER_SECOND // len(one_sec_samples)
+    return [
+        (i * interval, sample / MICROAMPS_PER_MILLIAMP)
+        for i, sample in enumerate(one_sec_samples)
+    ]
+
+def _check_sample_rate(device: Device) -> None:
+    """Exit with status 1 unless ``device`` declares PPK2_SAMPLE_RATE_HZ.
+
+    The decoders' bit size, the 10 us sample spacing, the sample-loss warning and
+    the no-PPS decimation all assume that rate, so a device delivering another
+    would be timestamped wrongly without any error (ADR 0013, 2.1).
+    """
+    if device.sample_rate_hz != PPK2_SAMPLE_RATE_HZ:
+        logger.error(f"Unsupported device sample rate {device.sample_rate_hz} Hz; "
+                     f"the collector needs {PPK2_SAMPLE_RATE_HZ} Hz")
+        sys.exit(1)
+
+
+def open_sink(file_value: str | None, output_addr: tuple[str, int] | None,
+              plain: bool = False) -> RowSink:
+    """Open the run's output, or exit with status 1 if it cannot be opened.
+
+    It leaves process.pid alone: monitor.py's run, or hold, wrote it and removes it.
+    ``plain`` is make_sink's.
+    """
+    try:
+        return make_sink(file_value, output_addr, plain)
+    except OSError as e:
+        logger.error(f"Unable to open monitoring output: {e}")
+        sys.exit(1)
+
+
+def data_collector(file_value: str | None, samples_per_sec: int, device: Device,
+                   q: Queue, output_addr: tuple[str, int] | None = None) -> None:
+    """ decode the raw chunks in the queue q into samples and digital channels #0 and #1
+        stop when a None sentinel is read from the queue
+        Each PPS period is written under its Unix second, counted from the PPS
+        edges; the frames on D1 anchor and check that count (ADR 0015).
+    Args:
+        file_value: csv, semi-colon separated file (None when streaming to a socket)
+        samples_per_sec: requested output rows per second
+        device: the opened device, whose decode() turns each raw chunk into
+            (samples, digital_channel_0, digital_channel_1)
+        q: queue of the reader's raw chunks, each paired with its system read time
+        output_addr: optional (host, port); when set, measurement lines are streamed
+            as text to that TCP endpoint instead of a file/stdout (service mode)
+    """
+    _check_sample_rate(device)
+
+    total_samples_read = 0
+    one_sec_samples = []
+
+    # The sender's line rate: 1/110 baud = 9090 us per bit, so 909 samples per bit.
+    bit_size = round(PPK2_SAMPLE_RATE_HZ / TX_BAUD_RATE)
+    pps_detector = PpsDetector(expected_period_samples=PPK2_SAMPLE_RATE_HZ)
+    unix_time_decoder = UnixTimeDecoder(bit_size=bit_size)
+    labeller = SecondLabeller(nominal_period=PPK2_SAMPLE_RATE_HZ)
+    no_pps_limit = NO_PPS_TIMEOUT_S * PPK2_SAMPLE_RATE_HZ
+
+    sink = open_sink(file_value, output_addr)
+
+    while (item := q.get()) is not None:
+        read_data, read_time = item
+        samples, digital_channel_0, digital_channel_1 = device.decode(read_data)
+
+        total_samples_read += len(samples)
+
+        bool_pps, index_pps = pps_detector.process(digital_channel_0)
+
+        if pps_detector.current_pps_len > no_pps_limit:
+            # No row can be labelled without a PPS edge: end the run instead of
+            # going on writing nothing (ADR 0017). What was written stays; the
+            # parent sees the exit status and tears the run down.
+            logger.error(f"no PPS edge on D0 for {NO_PPS_TIMEOUT_S} s: ending the acquisition")
+            sink.close()
+            sys.exit(NO_PPS_EXIT_CODE)
+
+        # PPS edge: a second boundary was found, so close and emit that second.
+        if bool_pps:
+            logger.debug(f"queue size {q.qsize()}")
+            logger.debug(f"PPS found, index = {index_pps}, count = {pps_detector.ppscount}")
+            one_sec_samples += samples[:index_pps]
+            # Guard the debug line: building the message computes mean() over the
+            # whole second (~100k samples) and would run every second even with
+            # debug disabled.
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(f"{labeller.label} - PPS count: {pps_detector.ppscount} - Average {len(one_sec_samples)} samples: {mean(one_sec_samples)/MICROAMPS_PER_MILLIAMP:.2f}mA")
+
+            rows = average_second_rows(one_sec_samples, samples_per_sec)
+            # The closing period's label; None before the anchor and for a
+            # period that spans a missed edge.
+            label = labeller.close_period(len(one_sec_samples))
+
+            if label is not None:
+                # Only output if we have a valid timestamp. WARNING: output is in mA.
+                # The sink owns the line terminator and batching (the file sink
+                # still writes the whole second in a single call); the body is
+                # unchanged, so file/stdout output stays byte-for-byte identical.
+                sink.write_rows(
+                    f"{label}.{offset_us:06d} ; {current_mA:.4f}"
+                    for offset_us, current_mA in rows
+                )
+
+            logger.debug(f"one sec sample len = {len(one_sec_samples)}")
+            one_sec_samples = samples[index_pps:]
+        else:
+            one_sec_samples += samples
+
+        # Decode the Unix timestamp from D1 and let the labeller judge it
+        # against the PPS count, at the time the chunk completing it was read.
+        # The decoder call is deliberately outside the guard below: that guard
+        # only means "this frame did not deserialize", and a ValueError escaping
+        # the bit-level decoder is a different fault that must not be reported as
+        # a deserialize error.
+        time_found, frame_bits = unix_time_decoder.process(digital_channel_1)
+        if time_found:
+            try:
+                value = rs232_deserialize(''.join(str(x) for x in frame_bits),
+                                          data_bits=TIMESTAMP_DATA_BITS,
+                                          parity=TIMESTAMP_PARITY,
+                                          stop_bits=TIMESTAMP_STOP_BITS)
+            except ValueError:
+                value = None
+            labeller.frame(value, read_time)
+
+    logger.info(f"Total samples read during acquisition: {total_samples_read}")
+    # Release the sink on normal termination: flush the file and, for the TCP
+    # sink (service mode), close the connection promptly so the broker sees EOF
+    # instead of waiting for process teardown. Abnormal exits fall back to
+    # interpreter/OS cleanup, as before.
+    sink.close()
+
+# Data collector used in --no-pps-ptp mode (system-time stamps, decimate-averaging)
+def data_collector_noptp(file_value: str | None, samples_per_sec: int, device: Device,
+                         q: Queue, output_addr: tuple[str, int] | None = None) -> None:
+    """ decode the raw chunks in the queue q into samples on a system-time timeline
+        stop when a None sentinel is read from the queue
+    Args:
+        file_value: csv, semi-colon separated file (None when streaming to a socket)
+        samples_per_sec: requested output rows per second (ADR 0008). Implemented
+            by averaging `decimation` consecutive raw samples per row; at the full
+            rate (decimation == 1) every raw sample is emitted unchanged.
+        device: the opened device, whose decode() turns each raw chunk into
+            samples (the digital channels are not used in this mode)
+        q: queue of the reader's raw chunks, each paired with its system read time
+        output_addr: optional (host, port); when set, measurement lines are streamed
+            as text to that TCP endpoint instead of a file/stdout (service mode)
+        The output format is "timestamp ; current_mA". Timestamps stay on the
+        continuous system-time timeline (first read time + 10 us per raw sample);
+        an averaged row is stamped at its bucket's FIRST raw sample, matching the
+        PPS-mode convention where bucket i sits at offset i * (1 s / samples_per_sec),
+        i.e. the bucket start.
+    """
+    _check_sample_rate(device)
+
+    total_samples_read = 0
+    first_timestamp = None
+    interval = SAMPLE_INTERVAL_US / MICROSECONDS_PER_SECOND  # 10 uS between samples at full rate
+    # Drop the PPK2 source soft-start window (see NOPTP_WARMUP_S): skip the first
+    # samples but keep counting them so the timeline stays continuous and absolute.
+    warmup_samples = round(NOPTP_WARMUP_S * PPK2_SAMPLE_RATE_HZ)
+    # Integer decimation factor: each output row averages `decimation` consecutive
+    # post-warm-up raw samples. round() means a non-divisor rate (e.g. -s 3) is
+    # honoured approximately; the effective output rate is logged below.
+    decimation = max(1, round(PPK2_SAMPLE_RATE_HZ / samples_per_sec))
+    if decimation * samples_per_sec != PPK2_SAMPLE_RATE_HZ:
+        logger.info(
+            f"requested rate {samples_per_sec}/s is not a divisor of "
+            f"{PPK2_SAMPLE_RATE_HZ}: averaging {decimation} samples per row -> "
+            f"effective rate {PPK2_SAMPLE_RATE_HZ / decimation:g} rows/s"
+        )
+    # Bucket in progress, carried across queue chunks (a bucket usually straddles
+    # q.get() boundaries): raw samples (uA) and the global index of its first one.
+    bucket = []
+    bucket_start = 0
+
+    sink = open_sink(file_value, output_addr)
+
+    while True:
+        item = q.get()
+        if item is None:
+            break
+
+        read_data, timestamp = item
+        samples, _, _ = device.decode(read_data)
+        # The number of raw samples is equal to the number of samples in the samples list
+
+        # Anchor the timeline on the first read's system time, then advance by a
+        # fixed 10 us per sample using a continuous global index. The per-chunk
+        # read time must NOT be the base of every chunk: the PPK2 delivers samples
+        # over USB in bursts, so consecutive reads are spaced irregularly and
+        # faster than the 2.55 ms a 256-sample chunk spans. Re-basing each chunk on
+        # its read time made chunk time ranges overlap, so samples looked out of
+        # order when sorted by timestamp (the samples themselves are in order).
+        if first_timestamp is None:
+            first_timestamp = timestamp
+
+        if decimation == 1:
+            # Full rate: emit every raw sample unchanged. This branch is the
+            # historical full-rate path, kept byte-for-byte identical (golden
+            # rule) and free of any per-sample bucketing overhead.
+            # WARNING: output is in mA. The sink owns the terminator/batching. Samples
+            # within the warm-up window are skipped (but still counted, above/below).
+            sink.write_rows(
+                f"{(first_timestamp + (total_samples_read + i) * interval):.6f} ; {samples[i] / MICROAMPS_PER_MILLIAMP:.4f}"
+                for i in range(len(samples))
+                if total_samples_read + i >= warmup_samples
+            )
+            total_samples_read += len(samples)
+            continue
+
+        # Reduced rate: decimate-average. Post-warm-up samples fill `bucket`; each
+        # full bucket becomes one row stamped at its first sample's timeline slot.
+        rows = []
+        for i, sample in enumerate(samples):
+            global_index = total_samples_read + i
+            if global_index < warmup_samples:
+                continue
+            if not bucket:
+                bucket_start = global_index
+            bucket.append(sample)
+            if len(bucket) == decimation:
+                # exact_mean: statistics.mean's value without its Fraction cost.
+                rows.append((bucket_start, exact_mean(bucket)))
+                bucket = []
+        total_samples_read += len(samples)
+        if rows:
+            # WARNING: output is in mA, same line format as the full-rate path.
+            sink.write_rows(
+                f"{(first_timestamp + start * interval):.6f} ; {avg_uA / MICROAMPS_PER_MILLIAMP:.4f}"
+                for start, avg_uA in rows
+            )
+
+    if bucket:
+        # Flush the final partial bucket (the acquisition stopped mid-bucket):
+        # keep the averaged tail rather than dropping it. Single-element buckets
+        # skip the mean, as in average_second_rows (identical output).
+        avg_uA = bucket[0] if len(bucket) == 1 else exact_mean(bucket)
+        sink.write_rows(
+            [f"{(first_timestamp + bucket_start * interval):.6f} ; {avg_uA / MICROAMPS_PER_MILLIAMP:.4f}"]
+        )
+
+    logger.info(f"Total samples read during acquisition: {total_samples_read}")
+    # Release the sink on normal termination (see data_collector): prompt file
+    # flush / TCP close; abnormal exits fall back to interpreter/OS cleanup.
+    sink.close()

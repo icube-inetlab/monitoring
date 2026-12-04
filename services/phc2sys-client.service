@@ -1,0 +1,15 @@
+[Unit]
+Description=Synchronize system clock with PHC (Client)
+After=ptp4l-client.service
+Requires=ptp4l-client.service
+
+[Service]
+Type=simple
+# Source = PHC (eth0), Target = CLOCK_REALTIME (system)
+# -m: log to stdout
+ExecStart=/usr/sbin/phc2sys -s eth0 -c CLOCK_REALTIME -O 0 --step_threshold=1 -m
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

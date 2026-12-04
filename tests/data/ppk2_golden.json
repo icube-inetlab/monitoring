@@ -1,0 +1,132 @@
+{
+  "collector": {
+    "ampere": {
+      "fixture": {
+        "captured_at": "2026-07-26T12:49:24+0200",
+        "chunk_count": 1564,
+        "device_serial": "E761E53F",
+        "path": "ppk2_raw_ampere.raw.gz",
+        "read_times": "derived"
+      },
+      "rates": {
+        "1000": {
+          "count": 3000,
+          "sha256": "8555a62b11c31a04ced05c5c30859236cf9e349aed8558f5be85606a7130b691"
+        },
+        "10000": {
+          "count": 30000,
+          "sha256": "e95d6a79bd310110dda5143339a18d8308aea9e8d2277cff7bba29da726f44c8"
+        },
+        "100000": {
+          "count": 300000,
+          "sha256": "1dc234cd2dc964066d40030f772f12823235c5a16768ea012b7a972894c875d7"
+        }
+      }
+    },
+    "pps60": {
+      "fixture": {
+        "captured_at": "2026-10-19T10:48:07+0200",
+        "chunk_count": 23438,
+        "device_serial": "FC637F17",
+        "path": "ppk2_raw_pps60.raw.gz",
+        "read_times": "recorded"
+      },
+      "rates": {
+        "1000": {
+          "count": 59000,
+          "sha256": "beb837f78a58536c0c431b233c847be721d6534285d0b0fb6b4df67f588af196"
+        },
+        "10000": {
+          "count": 590000,
+          "sha256": "5fbe2a5786d45489fe5e78e6bdb3fc7f92f41cd8d4c527d72838bbb95cc50b4e"
+        },
+        "100000": {
+          "count": 5899981,
+          "sha256": "595b4970424cbb52a5f4f7f8e64590874aa972c792878b7e821f5c08afaa71a9"
+        }
+      }
+    }
+  },
+  "fixtures": {
+    "ampere": {
+      "digital_sha256": "a5d84ca990fa9c1efd997f2edd79bd1720bc482e5b8798f53a62c71c99e25d30",
+      "first_samples": [
+        "81598.58235631563",
+        "80852.4582534594",
+        "81598.58235631563",
+        "77869.08077421931",
+        "81598.58235631563"
+      ],
+      "fixture": {
+        "captured_at": "2026-07-26T12:49:24+0200",
+        "chunk_count": 1564,
+        "device_serial": "E761E53F",
+        "path": "ppk2_raw_ampere.raw.gz"
+      },
+      "last_samples": [
+        "87571.60333503113",
+        "83091.16624168359",
+        "80106.44604382163",
+        "79360.54572740238",
+        "77869.08077421931"
+      ],
+      "milliamp_divisor": 1000,
+      "rows": {
+        "1000": {
+          "count": 4000,
+          "sha256": "e73de5cc7a3a445b9538bf32a92e73130faccfd14d569b6681c1f743d075f07b"
+        },
+        "10000": {
+          "count": 40000,
+          "sha256": "fd14c7cc960a366351c3643f22efdab303ebba47b62a7aeea614d5f48eb1355a"
+        },
+        "100000": {
+          "count": 400000,
+          "sha256": "0c4418bc4e36c6cc6894cb4391c88c3f22c9d3e559b931d1bb2e54ffa2ed2fb7"
+        }
+      },
+      "sample_count": 400384,
+      "samples_sha256": "37d0f3a29810d993514fa9b06485ef27e9ebc7a350d698c66f3290c8eab09ab8"
+    },
+    "synthetic": {
+      "digital_sha256": "d2109ed8a7c95f6f2c9a3309d525559f78c9b5c37cc00ee37a7256d1bfa7b0c5",
+      "first_samples": [
+        "0.0",
+        "59.23132704424659",
+        "118.46966995760619",
+        "177.71502874007874",
+        "236.96740339166428"
+      ],
+      "fixture": {
+        "captured_at": null,
+        "chunk_count": 391,
+        "device_serial": null,
+        "path": "ppk2_raw_synthetic.raw.gz"
+      },
+      "last_samples": [
+        "7823357.169469543",
+        "8638609.890811441",
+        "9493069.225804364",
+        "10386735.174448313",
+        "11319607.736743292"
+      ],
+      "milliamp_divisor": 1000,
+      "rows": {
+        "1000": {
+          "count": 1000,
+          "sha256": "648e6d6d821d7bfbe1fd0ceea34a910a9e942abc858e0658c7926e9bea74d761"
+        },
+        "10000": {
+          "count": 10000,
+          "sha256": "c9101503328ea99fc4dc90ceeaf21c4115cb85d8d4107060135ea1c75ab4e177"
+        },
+        "100000": {
+          "count": 100000,
+          "sha256": "968a8d931628307aa805f171280595e6e19235cdd231204465823a7facd7cead"
+        }
+      },
+      "sample_count": 100000,
+      "samples_sha256": "cddb805ede524942033566aba8d17810fc0c3c9846bb1180363a6deeaf368fc6"
+    }
+  }
+}

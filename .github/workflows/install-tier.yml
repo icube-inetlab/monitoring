@@ -1,0 +1,43 @@
+# The `install` test tier, on demand only (Actions > Install tier > Run
+# workflow): a Docker smoke test of install.sh. It builds
+# tests/install/Dockerfile, which runs install.sh for real inside a throwaway
+# container (INSTALL_SERVICES=0, SKIP_CLONE=1) and then `monitoring --help`,
+# with the runner host's Docker daemon. A skipped test fails the job: only a
+# real build is a result. The ppk2 submodule comes with the checkout.
+
+name: Install tier
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  install-tier:
+    runs-on: [self-hosted, linux, monitoring-ci]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - run: docker info
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: The install tier
+        run: |
+          log="$RUNNER_TEMP/install.log"
+          uv run --extra ppk2 pytest --run-install -m install -rs --color=no \
+              tests/test_install.py | tee "$log"
+          status=0
+          grep -q '^SKIPPED' "$log" || status=$?
+          if [ "$status" -ne 1 ]; then
+              echo "::error::The install tier skipped its build (or its log is unreadable)."
+              exit 1
+          fi

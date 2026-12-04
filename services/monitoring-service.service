@@ -1,0 +1,25 @@
+[Unit]
+Description=Monitoring TCP service (control and data endpoints) on the host
+# The bare-metal counterpart of the container's service (ADR 0006, ADR 0019).
+# After the PTP client when the host runs the PPS/PTP stack (ordering only).
+After=network-online.target ptp4l-client.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/monitoring
+# MONITORING_CONTROL_ADDR, MONITORING_DATA_ADDR (written by install.sh); the
+# service defaults to 0.0.0.0:9000 and 0.0.0.0:9001
+EnvironmentFile=-/etc/default/monitoring-service
+ExecStart=/opt/monitoring/.venv/bin/python -m service.server
+# As in the container (tini, then docker stop): SIGTERM to the server alone,
+# which ends its acquisition; what remains is killed once it exits, or after 10 s
+KillMode=mixed
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=3
+SyslogIdentifier=monitoring-service
+
+[Install]
+WantedBy=multi-user.target

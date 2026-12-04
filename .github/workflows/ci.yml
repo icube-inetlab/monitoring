@@ -1,0 +1,159 @@
+# GitHub Actions: the hardware-free test tier and ruff on every push to a
+# branch of this repository, then the install wizard's .run. The opt-in tiers
+# (ppk2, picoscope, adecwatts, mcp39f, rpi4, docker: hardware; install: a
+# Docker build, install-tier.yml on demand) are not run here (see
+# tests/README.md); the hardware ones run on the bench.
+#
+# The jobs run on the project's self-hosted runner (label `monitoring-ci`).
+# There is no pull_request trigger: a pull request from a fork gets no run on
+# that runner; the maintainer reviews it, then pushes its commits to a branch
+# of this repository.
+#
+# The driver submodules (ppk2, picoscope_mso, adecwatts, mcp39f) have relative
+# URLs: they resolve to the public ppk2-api-python, picoscope-api-python,
+# adecwatts-api-python and mcp39f-api-python repositories beside this one.
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  pytest:
+    runs-on: [self-hosted, linux, monitoring-ci]
+    container: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    timeout-minutes: 90
+    steps:
+      # The runner's work directory belongs to the runner's user: the last
+      # step gives it back what this root job writes there. Without git in
+      # the image, checkout would download a tarball: no .git, no submodules.
+      # ShellCheck is required in CI (ADR 0019, amendment 1); curl exercises
+      # the installer's real HTTP retry behavior against the tests' loopback
+      # peer.
+      - name: Prepare the container
+        run: |
+          echo "RUNNER_OWNER=$(stat -c %u:%g "$(dirname "$RUNNER_TEMP")")" >> "$GITHUB_ENV"
+          echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/.uv-cache" >> "$GITHUB_ENV"
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates shellcheck curl
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      # The checkout belongs to root, the work directory to the runner's user:
+      # git would refuse the repositories the tests read ("dubious ownership").
+      - name: Trust the checkout
+        run: |
+          for path in "" /ppk2 /picoscope_mso /adecwatts /mcp39f; do
+              git config --global --add safe.directory "$GITHUB_WORKSPACE$path"
+          done
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .uv-cache
+          key: uv-pytest-${{ hashFiles('uv.lock') }}
+      # The ppk2 extra (pyserial) is the PPK2 driver's dependency, which the
+      # default tier exercises; the picoscope extra brings numpy, without which
+      # the PicoScope driver's conversion tests are skipped (picosdk comes
+      # along, but with no libps2000a here the fake SDK still stands in); the
+      # adecwatts extra (pyserial too) is the Adecwatts MV2 driver's, whose
+      # suite (adecwatts/tests) runs here as well. The mcp39f extra (pyserial)
+      # runs the MCP39F driver's suite too. The board extras (cm4/cm5) stay out.
+      - run: uv run --extra ppk2 --extra picoscope --extra adecwatts --extra mcp39f pytest
+      - name: Give the work directory back to the runner's user
+        if: always()
+        run: |
+          if [ -n "${RUNNER_OWNER:-}" ]; then
+              chown -R "$RUNNER_OWNER" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          fi
+
+  # Lint: ruff with the rules of pyproject.toml ([tool.ruff]), at the version
+  # uv.lock pins. Blocking: a finding fails the run. Only the dev group is
+  # installed; the driver submodules are excluded from the check.
+  ruff:
+    runs-on: [self-hosted, linux, monitoring-ci]
+    container: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    timeout-minutes: 15
+    steps:
+      - name: Prepare the container
+        run: |
+          echo "RUNNER_OWNER=$(stat -c %u:%g "$(dirname "$RUNNER_TEMP")")" >> "$GITHUB_ENV"
+          echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/.uv-cache" >> "$GITHUB_ENV"
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .uv-cache
+          key: uv-ruff-${{ hashFiles('uv.lock') }}
+      - run: uv run --only-group dev ruff check
+      - name: Give the work directory back to the runner's user
+        if: always()
+        run: |
+          if [ -n "${RUNNER_OWNER:-}" ]; then
+              chown -R "$RUNNER_OWNER" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          fi
+
+  # The install wizard (ADR 0019): `make-archive.sh -o monitoring.run` on the
+  # commit and its pinned driver submodules, kept 30 days as the run's
+  # artifact (signed-in download), so a branch's .run can be fetched without a
+  # local build. It runs only once pytest and ruff pass. The file's header and
+  # ARCHIVE_VERSION name the commits. The stable URL is the latest release's
+  # asset, built by release.yml.
+  wizard-run:
+    needs: [pytest, ruff]
+    runs-on: [self-hosted, linux, monitoring-ci]
+    container: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    timeout-minutes: 20
+    steps:
+      - name: Prepare the container
+        run: |
+          echo "RUNNER_OWNER=$(stat -c %u:%g "$(dirname "$RUNNER_TEMP")")" >> "$GITHUB_ENV"
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Trust the checkout
+        run: |
+          for path in "" /ppk2 /picoscope_mso /adecwatts /mcp39f; do
+              git config --global --add safe.directory "$GITHUB_WORKSPACE$path"
+          done
+      - run: ./make-archive.sh -o monitoring.run
+      # make-archive.sh leaves out a driver that is not checked out: the .run
+      # must carry this commit and every pinned driver, at its pin.
+      - name: Check the .run holds every driver at its pin
+        run: |
+          sh monitoring.run --extract "$RUNNER_TEMP/run-check"
+          version="$RUNNER_TEMP/run-check/monitoring/ARCHIVE_VERSION"
+          expected="$(git ls-tree HEAD | awk '$1 == "160000" {print $4 " " $3}' | sort)"
+          [ "$(head -n 1 "$version")" = "monitoring $(git rev-parse HEAD)" ]
+          [ "$(tail -n +2 "$version" | sort)" = "$expected" ]
+          [ "$(printf '%s\n' "$expected" | wc -l)" -eq 4 ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: monitoring-${{ github.sha }}
+          path: monitoring.run
+          retention-days: 30
+          if-no-files-found: error
+      - name: Give the work directory back to the runner's user
+        if: always()
+        run: |
+          if [ -n "${RUNNER_OWNER:-}" ]; then
+              chown -R "$RUNNER_OWNER" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          fi

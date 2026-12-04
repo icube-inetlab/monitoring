@@ -1,0 +1,54 @@
+# Deployment of the monitoring service (a Raspberry Pi CM4/CM5, or any arm64 or
+# x86_64 host without PPS/PTP).
+#
+#   docker compose -f docker/docker-compose.yml up --build
+#
+# PTP needs the host NIC, so the container uses the host network (which also
+# exposes the control/data TCP ports directly on the host). PTP/PPS, GPIO and USB
+# need broad access: this starts from `privileged` for simplicity, which grants
+# every device present when the container starts; to tighten it, drop privileged
+# and use the cap_add + devices below.
+
+services:
+  monitoring:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        # Measurement drivers (docker/Dockerfile): DRIVERS=ppk2,picoscope adds
+        # the PicoScope, DRIVERS=adecwatts the Adecwatts MV2 (with
+        # docker-compose.adecwatts.yml), DRIVERS=mcp39f the MCP39F511N (with
+        # docker-compose.mcp39f.yml); each submodule must be checked out.
+        DRIVERS: ${DRIVERS:-ppk2}
+        # The board's GPIO extra (docker/Dockerfile): cm4 (default) or cm5, or
+        # empty on a host without the serialized Unix time's GPIO.
+        GPIO_EXTRA: ${MONITORING_GPIO_EXTRA-cm4}
+    image: ${MONITORING_IMAGE_NAME:-monitoring-service}
+    container_name: ${MONITORING_CONTAINER:-monitoring-service}
+    network_mode: host
+    init: true
+    privileged: true
+    # Minimal alternative to `privileged: true` (comment privileged out first;
+    # keep the devices the host has):
+    # cap_add:
+    #   - SYS_TIME    # phc2sys disciplines CLOCK_REALTIME
+    #   - NET_ADMIN   # ptp4l configures the NIC
+    #   - NET_RAW
+    # devices:
+    #   - /dev/ptp0:/dev/ptp0       # PTP clock + PPS
+    #   - /dev/ttyACM0:/dev/ttyACM0 # PPK2 (adjust if enumerated elsewhere)
+    #   - /dev/gpiochip0:/dev/gpiochip0  # GPIO17 -> D1 (serialized Unix time)
+    # device_cgroup_rules:
+    #   - "c 189:* rmw"             # PicoScope: USB device nodes
+    volumes:
+      # PicoScope (libusb): the host's USB device nodes, so that a unit plugged
+      # in or re-enumerated after the container started is reachable.
+      - /dev/bus/usb:/dev/bus/usb
+    environment:
+      - PTP_IFACE=eth0
+      # container: the entrypoint runs pps-enable, ptp4l and phc2sys; host: the
+      # host's systemd units do (ADR 0016); none: no PPS/PTP stack (ADR 0019).
+      - MONITORING_PTP_STACK=${MONITORING_PTP_STACK:-container}
+      - MONITORING_CONTROL_ADDR=${MONITORING_CONTROL_ADDR:-0.0.0.0:9000}
+      - MONITORING_DATA_ADDR=${MONITORING_DATA_ADDR:-0.0.0.0:9001}
+    restart: unless-stopped

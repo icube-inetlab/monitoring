@@ -1,0 +1,444 @@
+"""Off-hardware tests for the PPS/PTP collector loop (`data_collector`).
+
+The collector's building blocks -- `PpsDetector`, `UnixTimeDecoder`,
+`SecondLabeller`, `average_second_rows`, the sinks -- each have their own unit
+tests, but the loop that glues them (and the timestamp logic of ADR 0015: labels
+from the PPS count, frames judged by the time their chunk was read) needs a
+stream. These tests drive the *real* decoders through a synthetic one, so the
+loop runs with no hardware.
+
+The stream is built as the hardware presents it: a short PPS pulse opens each
+second on D0, 100 000 samples apart (one PPK2 second); the sender's frame
+(RS232, via the trusted serializer, `BIT_SIZE` samples per bit) follows on D1 a
+few milliseconds later; the current samples run in parallel. A partial period
+precedes the first edge, as at a real start. The stream is chopped into
+fixed-size chunks, each queued with its read time (the time of its last sample
+plus a read latency, as measured on the bench), and a fake `Device` hands each
+chunk's channels to the collector from `decode()` (ADR 0013).
+
+The faults are the ones ADR 0013 A20 and A21 met on the bench, and the cases
+ADR 0015 names: a frameless period, a late frame, a late first frame, a missed
+PPS edge, a corrupt frame, a resync, a frame left over from a previous run; and
+ADR 0017's, a D0 without a PPS edge (A19, A23).
+"""
+
+import logging
+
+import pytest
+
+from data_collector.data_collector import NO_PPS_EXIT_CODE, NO_PPS_TIMEOUT_S, data_collector
+from serialize import rs232_deserialize, rs232_serialize
+
+SECOND = 100_000  # samples per PPS period: one second at the PPK2 rate
+BIT_SIZE = 909    # production value: round(100000 / 110)
+CHUNK = 256       # fixed chunk size, as delivered by the reader
+CURRENT_UA = 21000.0  # ~21 mA, a plausible bench baseline
+LEAD_IN = 5_000   # samples before the first PPS edge
+PPS_SAMPLES = 4   # the NE555-stretched pulse
+FRAME_DELAY = 300  # samples from an edge to its frame's start bit (3 ms)
+# A read follows its chunk's last sample by milliseconds (0.7 to 3.9 ms measured
+# on a CM4 bench node).
+READ_LATENCY_S = 0.002
+FIRST = 1_800_000_000  # the Unix second the first PPS edge opens
+RATE = 10  # output rows per second: ten rows label each written second
+# The samples without a PPS edge past which the collector ends the run (ADR 0017).
+NO_PPS_LIMIT = NO_PPS_TIMEOUT_S * SECOND
+NO_PPS_END = f"no PPS edge on D0 for {NO_PPS_TIMEOUT_S} s: ending the acquisition"
+
+
+def frame(second, value=None, delay=FRAME_DELAY, bits=None, lead_in=LEAD_IN):
+    """The frame the sender clocks out `delay` samples after `second`'s edge.
+
+    `value` defaults to `second`; `bits` replaces the serialized frame. Returns
+    (start sample, bits).
+    """
+    start = lead_in + (second - FIRST) * SECOND + delay
+    if bits is None:
+        bits = rs232_serialize(second if value is None else value,
+                               data_bits=32, parity="even", stop_bits=1)
+    return start, bits
+
+
+def corrupt_parity(value):
+    """The serialized frame for `value` with its parity bit flipped.
+
+    The decoder is parity-agnostic (it only counts bits), so this reaches
+    ``rs232_deserialize`` and fails there -- exactly what a frame corrupted on
+    the wire between the serializer GPIO and the PPK2 digital input looks like.
+    """
+    bits = list(rs232_serialize(value, data_bits=32, parity="even", stop_bits=1))
+    parity_index = 1 + 32
+    bits[parity_index] = "1" if bits[parity_index] == "0" else "0"
+    return "".join(bits)
+
+
+def corrupt_two_bits(value):
+    """The frame for `value` with two data bits flipped: it deserializes, wrong (A21)."""
+    bits = list(rs232_serialize(value, data_bits=32, parity="even", stop_bits=1))
+    for index in (1 + 7, 1 + 9):
+        bits[index] = "1" if bits[index] == "0" else "0"
+    bits = "".join(bits)
+    return bits, rs232_deserialize(bits, data_bits=32, parity="even", stop_bits=1)
+
+
+def stream(periods, frames, clock_steps=(), lead_in=LEAD_IN):
+    """Queue items for a run: `lead_in` samples, then PPS periods of the given lengths.
+
+    `frames` are (start sample, bits). `clock_steps` are (sample, seconds): from
+    that sample on, the system clock reads that much more (a step of the PTP
+    clock), which shows in the read times.
+    """
+    edges = [lead_in]
+    for length in periods:
+        edges.append(edges[-1] + length)
+    total = edges[-1] + CHUNK  # the last edge closes the last period
+    d0 = [0] * total
+    d1 = [1] * total
+    for edge in edges:
+        d0[edge:edge + PPS_SAMPLES] = [1] * PPS_SAMPLES
+    for start, bits in frames:
+        for i, bit in enumerate(bits):
+            d1[start + i * BIT_SIZE:start + (i + 1) * BIT_SIZE] = [int(bit)] * BIT_SIZE
+    samples = [CURRENT_UA] * total
+
+    items = []
+    for begin in range(0, total, CHUNK):
+        end = min(begin + CHUNK, total)
+        read_time = FIRST + (end - lead_in) / SECOND + READ_LATENCY_S
+        read_time += sum(step for at, step in clock_steps if end > at)
+        items.append(((samples[begin:end], d0[begin:end], d1[begin:end]), read_time))
+    return items
+
+
+def silent_stream(samples):
+    """Queue items for `samples` samples with no PPS edge on D0 and an idle D1."""
+    items = []
+    for begin in range(0, samples, CHUNK):
+        n = min(CHUNK, samples - begin)
+        read_time = FIRST + (begin + n) / SECOND + READ_LATENCY_S
+        items.append((([CURRENT_UA] * n, [0] * n, [1] * n), read_time))
+    return items
+
+
+def normal_frames(seconds, lead_in=LEAD_IN):
+    """One on-time frame per second, FIRST onwards."""
+    return [frame(FIRST + k, lead_in=lead_in) for k in range(seconds)]
+
+
+class _FakeDevice:
+    """The collector's side of a `Device`: each chunk already holds (samples, D0, D1)."""
+
+    def __init__(self, sample_rate_hz=100_000):
+        self.sample_rate_hz = sample_rate_hz
+
+    def decode(self, chunk):
+        samples, d0, d1 = chunk
+        return list(samples), list(d0), list(d1)
+
+
+class _FakeQueue:
+    def __init__(self, items):
+        self._items = list(items)
+
+    def get(self):
+        return self._items.pop(0) if self._items else None
+
+    def qsize(self):
+        # The collector logs q.qsize() on every PPS edge (unconditional f-string).
+        return len(self._items)
+
+
+def _rows(path):
+    """Parse the CSV into (second, offset_us, current_mA) rows."""
+    rows = []
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        ts_str, cur_str = line.split(" ; ")
+        second, offset = ts_str.split(".")
+        rows.append((int(second), int(offset), float(cur_str)))
+    return rows
+
+
+@pytest.fixture
+def run(tmp_path, caplog):
+    """Run the collector on a stream; return the labels of the written seconds."""
+
+    def run(items):
+        out = tmp_path / "out.csv"
+        with caplog.at_level(logging.INFO, logger="Data collector"):
+            data_collector(str(out), RATE, _FakeDevice(), _FakeQueue(items))
+        rows = _rows(out)
+        labels = [second for second, _, _ in rows[::RATE]]
+        # Every written second holds RATE rows under one label, at the usual offsets.
+        assert len(rows) == RATE * len(labels)
+        for k, label in enumerate(labels):
+            block = rows[k * RATE:(k + 1) * RATE]
+            assert [second for second, _, _ in block] == [label] * RATE
+            assert [offset for _, offset, _ in block] == [i * 100_000 for i in range(RATE)]
+            assert [current for _, _, current in block] == pytest.approx([21.0] * RATE)
+        return labels
+
+    return run
+
+
+def problems(caplog):
+    """The collector's warnings and errors, but the detector's per-period ones."""
+    return [record.getMessage() for record in caplog.records
+            if record.levelno >= logging.WARNING
+            and not record.getMessage().startswith(("PPS period", "no pps after", "not enough samples"))]
+
+
+def test_normal_run_labels_each_period_from_its_edge(run, caplog):
+    # The nominal path: the first on-time frame anchors, each later period is
+    # one more, and every frame confirms its period. The partial period before
+    # the first edge is not written.
+    labels = run(stream([SECOND] * 4, normal_frames(4)))
+
+    assert labels == [FIRST, FIRST + 1, FIRST + 2, FIRST + 3]
+    assert f"FIRST Unix time found: {FIRST}" in caplog.messages
+    assert [f"UNIX time (IN): {FIRST + k}" for k in (1, 2, 3)] == [
+        m for m in caplog.messages if m.startswith("UNIX time (IN)")]
+    assert problems(caplog) == []
+
+
+def test_frameless_period_keeps_its_own_label(run, caplog):
+    # A20/A21: the sender skipped a second. The period is labelled from the PPS
+    # count like any other; every later row keeps its right second.
+    frames = [f for k, f in enumerate(normal_frames(5)) if k != 2]
+    labels = run(stream([SECOND] * 5, frames))
+
+    assert labels == [FIRST + k for k in range(5)]
+    assert problems(caplog) == [f"second {FIRST + 2}: no Unix time frame"]
+
+
+def test_late_frame_is_ignored(run, caplog):
+    # The frame of FIRST+1 starts 0.9 s late and completes in the next period:
+    # it is not that period's second, and it is not on time either.
+    frames = [frame(FIRST), frame(FIRST + 1, delay=90_000),
+              frame(FIRST + 2, delay=25_000), frame(FIRST + 3)]
+    labels = run(stream([SECOND] * 4, frames))
+
+    assert labels == [FIRST + k for k in range(4)]
+    assert problems(caplog) == [
+        f"second {FIRST + 1}: no Unix time frame",
+        f"UNIX time (IN): {FIRST + 1} late in second {FIRST + 2}; ignored",
+    ]
+    assert f"UNIX time (IN): {FIRST + 2}" in caplog.messages
+
+
+def test_late_first_frame_never_anchors(run, caplog):
+    # A21's R1: the first frame started 1.85 s late and decoded two periods on.
+    # The old gate anchored on it (two seconds early); it is not on time.
+    frames = [frame(FIRST, delay=185_000), *normal_frames(6)[3:]]
+    labels = run(stream([SECOND] * 6, frames))
+
+    assert labels == [FIRST + 3, FIRST + 4, FIRST + 5]
+    assert problems(caplog)[0].startswith(
+        f"Ignoring first Unix time {FIRST} read at {FIRST + 2}.")
+    assert f"FIRST Unix time found: {FIRST + 3}" in caplog.messages
+
+
+def test_missed_pps_edge_drops_the_double_period(run, caplog):
+    # No edge marks the second inside a double period: its rows are dropped,
+    # and the label moves by two.
+    labels = run(stream([SECOND, SECOND, 2 * SECOND, SECOND], normal_frames(5)))
+
+    assert labels == [FIRST, FIRST + 1, FIRST + 4]
+    assert problems(caplog) == [
+        f"UNIX time (IN): {FIRST + 3} is a second frame in second {FIRST + 2}; ignored",
+        f"missed PPS edge: a period of {2 * SECOND} samples; "
+        f"seconds {FIRST + 2} to {FIRST + 3} dropped",
+    ]
+
+
+def test_corrupt_frame_leaves_the_labels(run, caplog):
+    # A frame that fails parity, and one whose two bit errors still deserialize
+    # (A21): neither moves a label.
+    bits, wrong = corrupt_two_bits(FIRST + 3)
+    frames = normal_frames(5)
+    frames[1] = frame(FIRST + 1, bits=corrupt_parity(FIRST + 1))
+    frames[3] = frame(FIRST + 3, bits=bits)
+    labels = run(stream([SECOND] * 5, frames))
+
+    assert labels == [FIRST + k for k in range(5)]
+    reported = problems(caplog)
+    assert reported[0] == f"second {FIRST + 1}: Unix time deserialize error; labels kept"
+    assert reported[1].startswith(
+        f"UNIX time (IN): {wrong} does not match second {FIRST + 3} (read at ")
+    assert len(reported) == 2
+
+
+def test_corrupt_first_frame_never_anchors(run, caplog):
+    frames = normal_frames(4)
+    frames[0] = frame(FIRST, bits=corrupt_parity(FIRST))
+    labels = run(stream([SECOND] * 4, frames))
+
+    assert labels == [FIRST + 1, FIRST + 2, FIRST + 3]
+    assert "unable to find first unix time after 1 seconds, value deserialization error" \
+        in caplog.messages
+
+
+def test_three_agreeing_on_time_frames_resync_the_labels(run, caplog):
+    # The clock steps by 5 s at FIRST+2's edge (a PTP step): the sender's frames
+    # and the read times move together, so the frames are on time and off by +5.
+    # The third agreeing period moves the labels from the next one on; rows
+    # already written keep theirs.
+    step_at = LEAD_IN + 2 * SECOND
+    frames = normal_frames(2) + [frame(FIRST + k, value=FIRST + k + 5) for k in range(2, 7)]
+    labels = run(stream([SECOND] * 7, frames, clock_steps=[(step_at, 5)]))
+
+    assert labels == [FIRST, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 4,
+                      FIRST + 10, FIRST + 11]
+    assert f"labels resynced by +5 s from second {FIRST + 10}: " \
+           f"3 consecutive on-time frames agree" in caplog.messages
+    assert f"UNIX time (IN): {FIRST + 11}" in caplog.messages
+
+
+def test_an_interrupted_agreement_does_not_resync(run, caplog):
+    # Two agreeing periods, a frameless one, two more: the count restarts, so
+    # no three consecutive periods agree.
+    step_at = LEAD_IN + 2 * SECOND
+    frames = normal_frames(2) + [frame(FIRST + k, value=FIRST + k + 5) for k in (2, 3, 5, 6)]
+    labels = run(stream([SECOND] * 7, frames, clock_steps=[(step_at, 5)]))
+
+    assert labels == [FIRST + k for k in range(7)]
+    assert not [m for m in caplog.messages if m.startswith("labels resynced")]
+
+
+def test_on_time_frame_one_second_behind_counts_toward_a_resync(run, caplog):
+    # Labels one second ahead: each frame equals its label minus one but is read
+    # during its own second, so it is a drift, not a late frame (ADR 0015
+    # amendment).
+    step_at = LEAD_IN + 2 * SECOND
+    frames = normal_frames(2) + [frame(FIRST + k, value=FIRST + k - 1) for k in range(2, 6)]
+    labels = run(stream([SECOND] * 6, frames, clock_steps=[(step_at, -1)]))
+
+    assert labels == [FIRST, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 4, FIRST + 4]
+    assert f"labels resynced by -1 s from second {FIRST + 4}: " \
+           f"3 consecutive on-time frames agree" in caplog.messages
+    assert not [m for m in caplog.messages if "late in second" in m]
+
+
+def test_leftover_first_frame_never_anchors(run, caplog):
+    # A frame from a previous run's last second, read at the start of this one
+    # (ADR 0013 addendum A24, in
+    # docs/adr/0013-multi-driver-monitoring-architecture.md): its value lies
+    # minutes back, so it is not on time, whatever its age.
+    stale = FIRST - 520
+    leftover = (100, rs232_serialize(stale, data_bits=32, parity="even", stop_bits=1))
+    # It still occupies D1 when this run's first frame would go: the sender's
+    # first frame here is FIRST + 1.
+    frames = [leftover, *normal_frames(4)[1:]]
+    labels = run(stream([SECOND] * 4, frames))
+
+    assert labels == [FIRST + 1, FIRST + 2, FIRST + 3]
+    assert problems(caplog)[0].startswith(f"Ignoring first Unix time {stale} read at ")
+
+
+def test_first_frame_before_the_first_edge_anchors_the_next_period(run, caplog):
+    # The run starts 0.7 s into a second, just before that second's frame (sent
+    # 0.3 s late): it completes before any PPS edge, on time. It anchors, but the
+    # partial period has no edge to start its offsets from: it is not written,
+    # and the first edge opens its second + 1.
+    lead_in = 70_000
+    frames = [frame(FIRST - 1, delay=30_300, lead_in=lead_in),
+              *normal_frames(3, lead_in=lead_in)]
+    labels = run(stream([SECOND] * 3, frames, lead_in=lead_in))
+
+    assert labels == [FIRST, FIRST + 1, FIRST + 2]
+    assert (f"FIRST Unix time found: {FIRST - 1} (before the first PPS edge: "
+            f"that partial second is not written)") in caplog.messages
+    assert f"UNIX time (IN): {FIRST}" in caplog.messages
+    assert problems(caplog) == []
+
+
+def test_duplicate_frame_is_ignored(run, caplog):
+    frames = normal_frames(4) + [frame(FIRST + 1, delay=50_000)]
+    labels = run(stream([SECOND] * 4, frames))
+
+    assert labels == [FIRST + k for k in range(4)]
+    assert problems(caplog) == [
+        f"UNIX time (IN): {FIRST + 1} is a second frame in second {FIRST + 1}; ignored"]
+
+
+@pytest.mark.parametrize("rate", [50_000, 200_000])
+def test_refuses_a_device_that_declares_another_rate(tmp_path, caplog, rate):
+    # ADR 0013: the D1 bit size, the PPS period and the sample-loss warning all
+    # assume 100 000 samples/s, so another rate would be stamped wrongly without
+    # any error. The device is refused before any output is opened or any
+    # chunk decoded.
+    out = tmp_path / "out.csv"
+    q = _FakeQueue(stream([SECOND], normal_frames(1)))
+    queued = len(q._items)
+    with caplog.at_level(logging.ERROR, logger="Data collector"), \
+            pytest.raises(SystemExit) as exc:
+        data_collector(str(out), 10, _FakeDevice(sample_rate_hz=rate), q)
+
+    assert exc.value.code == 1
+    assert f"Unsupported device sample rate {rate} Hz" in caplog.text
+    assert not out.exists()
+    assert len(q._items) == queued
+
+
+def test_an_output_that_fails_to_open_leaves_process_pid(tmp_path, monkeypatch, caplog):
+    # process.pid is monitor.py's: a standalone run removes it on the
+    # collector's end, and inside a hold it is the hold's, which --stop, the
+    # service and the startup guard still need while the hold owns the unit.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "process.pid").write_text("4242")
+    q = _FakeQueue(stream([SECOND], normal_frames(1)))
+    with caplog.at_level(logging.ERROR, logger="Data collector"), \
+            pytest.raises(SystemExit) as exc:
+        data_collector(str(tmp_path / "missing" / "out.csv"), 10, _FakeDevice(), q)
+
+    assert exc.value.code == 1
+    assert "Unable to open monitoring output" in caplog.text
+    assert (tmp_path / "process.pid").read_text() == "4242"
+
+
+def test_a_stream_without_a_pps_edge_ends_the_collector(tmp_path, caplog):
+    # A19, A23: with no edge on D0 a run wrote no row, logged about 380 lines a
+    # second and ended as a success. Past NO_PPS_TIMEOUT_S of samples without an
+    # edge it ends with NO_PPS_EXIT_CODE, which monitor.py reports; the rest of
+    # the queue is never decoded.
+    out = tmp_path / "out.csv"
+    items = silent_stream(NO_PPS_LIMIT + 2 * SECOND)
+    q = _FakeQueue(items)
+    with caplog.at_level(logging.INFO, logger="Data collector"), \
+            pytest.raises(SystemExit) as exc:
+        data_collector(str(out), RATE, _FakeDevice(), q)
+
+    assert exc.value.code == NO_PPS_EXIT_CODE
+    assert out.read_text() == ""
+    # Ended by the chunk that took the count past the limit.
+    assert len(items) - len(q._items) == NO_PPS_LIMIT // CHUNK + 1
+    assert [m for m in caplog.messages if m.startswith("no pps after")] == [
+        f"no pps after {100_050 + k * SECOND} samples" for k in range(NO_PPS_TIMEOUT_S - 1)]
+    assert caplog.messages.count(NO_PPS_END) == 1
+
+
+def test_a_pps_lost_mid_run_ends_the_collector_and_keeps_its_rows(tmp_path, caplog):
+    # Two labelled seconds, then the PPS stops: what was written stays, and the
+    # run ends as at a start without a PPS, not silently.
+    out = tmp_path / "out.csv"
+    q = _FakeQueue(stream([SECOND, SECOND, NO_PPS_LIMIT + 2 * SECOND], normal_frames(14)))
+    with caplog.at_level(logging.INFO, logger="Data collector"), \
+            pytest.raises(SystemExit) as exc:
+        data_collector(str(out), RATE, _FakeDevice(), q)
+
+    assert exc.value.code == NO_PPS_EXIT_CODE
+    rows = _rows(out)
+    assert [second for second, _, _ in rows] == [FIRST] * RATE + [FIRST + 1] * RATE
+    assert caplog.messages.count(NO_PPS_END) == 1
+
+
+def test_a_gap_of_the_limit_does_not_end_the_run(run, caplog):
+    # A period of exactly NO_PPS_TIMEOUT_S seconds is still a missed edge, as
+    # before: its seconds are dropped, the labels keep counting, the run goes on.
+    labels = run(stream([SECOND, NO_PPS_LIMIT, SECOND], normal_frames(12)))
+
+    assert labels == [FIRST, FIRST + NO_PPS_TIMEOUT_S + 1]
+    assert (f"missed PPS edge: a period of {NO_PPS_LIMIT} samples; "
+            f"seconds {FIRST + 1} to {FIRST + NO_PPS_TIMEOUT_S} dropped") in caplog.messages
+    assert NO_PPS_END not in caplog.messages

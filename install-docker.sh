@@ -1,0 +1,685 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Docker-only installer for the monitoring service.
+#
+# This is the "I only want the container" path. It installs Docker if needed,
+# fetches the source (a clone of the repository with the submodules of the
+# drivers DRIVERS selects, or an archive) into a temporary directory, builds the
+# application image with those drivers (see docker/Dockerfile), and starts the
+# service with `docker compose up -d`. The temporary source is removed
+# afterwards; a small deployment compose file and its .env are kept under
+# DEPLOY_DIR so the container can be managed later.
+#
+# The PPS/PTP stack (pps-enable, ptp4l, phc2sys) runs either in the container
+# (the default) or on the host, all of it in one place (ADR 0016): with the host
+# stack, the host's systemd units (install.sh --ptp host) must be active, and
+# the container runs none of them. none runs no stack at all, on a host without
+# PPS/PTP (ADR 0019). ptp-container runs it in a container of its own, the PTP
+# container, beside the monitoring container (ADR 0022); --ptp-only deploys the
+# PTP container alone, for a bare-metal install (install.sh --ptp ptp-container).
+#
+# The image gets the board's GPIO extra (lgpio, gpiozero), as install.sh picks
+# it from /proc/device-tree/model: cm4 on a CM4, cm5 on a CM5, none elsewhere (a
+# Pi 4B or 5 has no PPS output pin, a PC no GPIO), where runs fall back to
+# --no-pps-ptp (ADR 0019).
+#
+# For a full bare-metal install (system-wide CLI + systemd PPS/PTP services),
+# use install.sh instead.
+#
+# Usage:
+#   curl -fLO https://raw.githubusercontent.com/icube-inetlab/monitoring/main/install-docker.sh
+#   chmod +x install-docker.sh
+#   sudo ./install-docker.sh [--archive PATH|URL] [--ptp container|host|ptp-container|none]
+#                            [--ptp-only]
+#
+# Environment overrides (all optional):
+#   REPO_URL              repository to clone (default: the GitHub HTTPS URL)
+#   REPO_REF              branch/tag/commit to check out after cloning
+#   ARCHIVE               install from this archive (a path or URL; .zip, .tar.gz
+#                         or .tgz, as make-archive.sh builds) instead of cloning;
+#                         same as --archive. REPO_URL and REPO_REF are refused
+#                         with it.
+#   PTP_STACK             container, host, ptp-container or none: where the
+#                         PPS/PTP stack runs; same as --ptp. Unset: asked on a
+#                         terminal, else container.
+#   PTP_ONLY              set to 1 to deploy the PTP container alone (the
+#                         ptp-container stack, no monitoring container), for a
+#                         bare-metal install; same as --ptp-only
+#   STOP_HOST_PTP         set to 1 to stop and disable the host's PPS/PTP units
+#                         without asking when the container runs the stack (a
+#                         run without a terminal refuses otherwise)
+#   MONITORING_DOCKER_DIR directory for the deployment compose file
+#                         (default: /opt/monitoring-docker)
+#   MONITORING_IMAGE      pull this image reference instead of building locally
+#                         (it is retagged to MONITORING_IMAGE_NAME)
+#   MONITORING_IMAGE_NAME the image's local name (default: monitoring-service)
+#   MONITORING_CONTAINER  the container's name (default: monitoring-service)
+#   MONITORING_PROJECT    the compose project (default: monitoring)
+#   MONITORING_CONTROL_ADDR, MONITORING_DATA_ADDR
+#                         the service's endpoints (default: 0.0.0.0:9000, :9001)
+#   DRIVERS               comma-separated measurement drivers to build into the
+#                         image, among ppk2, picoscope, adecwatts and mcp39f
+#                         (default: ppk2). With picoscope, the build installs
+#                         Pico's libps2000a: never publish that image.
+#   ADECWATTS_CONFIG      with adecwatts in DRIVERS (required; refused with
+#                         --ptp-only): the host's Adecwatts TOML, installed
+#                         beside the manifest as adecwatts.toml (ADR 0021)
+#   ADECWATTS_PORT        with adecwatts in DRIVERS (required; refused with
+#                         --ptp-only): the MV2's serial port as the TOML names
+#                         it (/dev/serial/by-id/...), present on this host
+#   MCP39F_CONFIG         with mcp39f in DRIVERS (required; refused with
+#                         --ptp-only): the host's MCP39F TOML, installed beside
+#                         the manifest as mcp39f.toml (ADR 0023)
+#   MCP39F_PORT           with mcp39f in DRIVERS (required; refused with
+#                         --ptp-only): the meter's serial port as the TOML names
+#                         it (/dev/serial/by-id/...), present on this host.
+#                         With records drivers only (adecwatts, mcp39f) the
+#                         container runs unprivileged with their ports mapped,
+#                         so the PPS/PTP stack defaults to none and cannot run
+#                         in the container; beside ppk2 or picoscope it stays
+#                         privileged and mounts /dev/serial read-only
+#                         (docker/README.md).
+#   GPIO_EXTRA            cm4, cm5, or empty for none: the GPIO extra built into
+#                         the image (default: from the board's model).
+
+REPO_URL_GIVEN="${REPO_URL+set}"
+REPO_URL="${REPO_URL:-https://github.com/icube-inetlab/monitoring.git}"
+REPO_REF="${REPO_REF:-}"
+ARCHIVE="${ARCHIVE:-}"
+PTP_STACK="${PTP_STACK:-}"
+PTP_ONLY="${PTP_ONLY:-0}"
+STOP_HOST_PTP="${STOP_HOST_PTP:-0}"
+DEPLOY_DIR="${MONITORING_DOCKER_DIR:-/opt/monitoring-docker}"
+IMAGE_NAME="${MONITORING_IMAGE_NAME:-monitoring-service}"
+PROJECT_NAME="${MONITORING_PROJECT:-monitoring}"
+CONTAINER_NAME="${MONITORING_CONTAINER:-monitoring-service}"
+# docker compose reads them when it builds and starts (the compose files'
+# build args, image and container names).
+export DRIVERS="${DRIVERS:-ppk2}"
+export MONITORING_IMAGE_NAME="${IMAGE_NAME}" MONITORING_CONTAINER="${CONTAINER_NAME}"
+
+# Each driver DRIVERS may name -> its submodule, as in install.sh.
+declare -A DRIVER_SUBMODULE=([ppk2]=ppk2 [picoscope]=picoscope_mso [adecwatts]=adecwatts [mcp39f]=mcp39f)
+# Filled from DRIVERS by resolve_drivers.
+DRIVER_SUBMODULES=()
+# The records drivers (ADR 0021, ADR 0023). Each one's settings are
+# <PREFIX>_CONFIG, the host's TOML, deployed beside the manifest as
+# <driver>.toml, and <PREFIX>_PORT, its serial port as the TOML names it, mapped
+# into the container (resolve_records_drivers). The names are how errors and
+# logs call its TOML and its port's owner.
+RECORDS_DRIVERS=(adecwatts mcp39f)
+declare -A RECORDS_PREFIX=([adecwatts]=ADECWATTS [mcp39f]=MCP39F)
+declare -A RECORDS_NAME=([adecwatts]=Adecwatts [mcp39f]=MCP39F)
+declare -A RECORDS_PORT_OWNER=([adecwatts]="the MV2's" [mcp39f]="the meter's")
+ADECWATTS_CONFIG="${ADECWATTS_CONFIG:-}"
+ADECWATTS_PORT="${ADECWATTS_PORT:-}"
+MCP39F_CONFIG="${MCP39F_CONFIG:-}"
+MCP39F_PORT="${MCP39F_PORT:-}"
+# Set by resolve_records_drivers: the compose override deployed beside the
+# manifest for each records driver DRIVERS selects (none with --ptp-only).
+declare -A RECORDS_OVERRIDE=()
+# The image's GPIO extra; set (even empty) it overrides the detection
+# (resolve_gpio_extra).
+GPIO_EXTRA_GIVEN="${GPIO_EXTRA+set}"
+GPIO_EXTRA="${GPIO_EXTRA:-}"
+
+# Host systemd units that run the same PPS/PTP stack as the container and would
+# conflict with it (two ptp4l fight over the NIC, two phc2sys over the clock).
+HOST_PTP_SERVICES=("pps-enable.service" "ptp4l-client.service" "phc2sys-client.service")
+# Set by check_ptp_stack: the host units to stop and disable before the
+# container starts, since the container runs the stack.
+RETIRE_HOST_PTP=()
+# The PTP container's compose file (ADR 0022), deployed with --ptp ptp-container.
+PTP_COMPOSE="docker-compose.ptp.yml"
+
+# Resolved by ensure_compose: the compose command as an array ("docker compose"
+# or the legacy "docker-compose").
+COMPOSE=()
+# Temporary directory of the source, set by fetch_source and cleaned up on exit,
+# and the source tree in it (the directory itself for a clone).
+WORK_DIR=""
+SRC_DIR=""
+
+log()  { echo "[INFO] $*"; }
+warn() { echo "[WARN] $*" >&2; }
+err()  { echo "[ERROR] $*" >&2; }
+
+cleanup() {
+    if [ -n "${WORK_DIR}" ] && [ -d "${WORK_DIR}" ]; then
+        rm -rf "${WORK_DIR}"
+    fi
+}
+trap cleanup EXIT
+
+is_macos() {
+    [ "$(uname -s)" = "Darwin" ]
+}
+
+usage() {
+    cat <<EOF
+Usage: sudo ./install-docker.sh [--archive PATH|URL] [--ptp container|host|ptp-container|none]
+                               [--ptp-only]
+
+  --archive PATH|URL     build from an archive (.zip, .tar.gz, .tgz) instead of
+                         cloning the repository
+  --ptp container|host|ptp-container|none
+                         where the PPS/PTP stack (pps-enable, ptp4l, phc2sys)
+                         runs (ptp-container: a container of its own), or none;
+                         asked when omitted on a terminal, else container
+  --ptp-only             deploy the PTP container alone, for a bare-metal
+                         install (install.sh --ptp ptp-container)
+
+Environment variables: see the comment at the top of this script.
+EOF
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --archive|--ptp)
+                if [ "$#" -lt 2 ]; then
+                    err "$1 needs a value."
+                    exit 1
+                fi
+                if [ "$1" = "--archive" ]; then ARCHIVE="$2"; else PTP_STACK="$2"; fi
+                shift 2 ;;
+            --archive=*) ARCHIVE="${1#*=}"; shift ;;
+            --ptp=*) PTP_STACK="${1#*=}"; shift ;;
+            --ptp-only) PTP_ONLY=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *)
+                err "Unknown option: $1"
+                usage >&2
+                exit 1 ;;
+        esac
+    done
+    if [ "${PTP_ONLY}" = "1" ]; then
+        if [ -n "${PTP_STACK}" ] && [ "${PTP_STACK}" != "ptp-container" ]; then
+            err "--ptp-only deploys the PTP container alone: it cannot run the stack in '${PTP_STACK}'."
+            exit 1
+        fi
+        if [ -n "${ADECWATTS_CONFIG}" ] || [ -n "${ADECWATTS_PORT}" ]; then
+            err "--ptp-only deploys no monitoring container: ADECWATTS_CONFIG and ADECWATTS_PORT do not apply."
+            exit 1
+        fi
+        if [ -n "${MCP39F_CONFIG}" ] || [ -n "${MCP39F_PORT}" ]; then
+            err "--ptp-only deploys no monitoring container: MCP39F_CONFIG and MCP39F_PORT do not apply."
+            exit 1
+        fi
+        PTP_STACK="ptp-container"
+    fi
+    if [ -n "${ARCHIVE}" ] && { [ -n "${REPO_URL_GIVEN}" ] || [ -n "${REPO_REF}" ]; }; then
+        err "REPO_URL and REPO_REF select a clone; they cannot be given with an archive."
+        exit 1
+    fi
+}
+
+# Map DRIVERS to the submodules to fetch, refusing an unknown driver.
+resolve_drivers() {
+    local driver
+    local -a drivers
+    IFS=',' read -r -a drivers <<< "${DRIVERS}"
+    for driver in "${drivers[@]}"; do
+        if [ -z "${driver}" ] || [ -z "${DRIVER_SUBMODULE[${driver}]+set}" ]; then
+            err "Unknown driver '${driver}' in DRIVERS=${DRIVERS} (known: ${!DRIVER_SUBMODULE[*]})."
+            exit 1
+        fi
+        DRIVER_SUBMODULES+=("${DRIVER_SUBMODULE[${driver}]}")
+    done
+    log "Drivers: ${DRIVERS}"
+}
+
+# Whether DRIVERS selects records drivers only (no ppk2 or picoscope): the
+# container then runs unprivileged, with their ports mapped.
+records_only() {
+    local driver
+    local -a drivers
+    IFS=',' read -r -a drivers <<< "${DRIVERS}"
+    for driver in "${drivers[@]}"; do
+        [ -n "${RECORDS_PREFIX[${driver}]+set}" ] || return 1
+    done
+}
+
+# One records driver's settings, $1 the driver and $2 its override's suffix
+# (empty, or -privileged). Without the driver in DRIVERS both settings are
+# refused rather than ignored. With it both are required and choose the
+# override deployed beside the manifest, docker-compose.<driver><suffix>.yml;
+# --ptp-only, which refuses them (parse_args) and deploys no monitoring
+# container, needs neither.
+resolve_records_driver() {
+    local driver="$1" suffix="$2"
+    local config_var="${RECORDS_PREFIX[$1]}_CONFIG" port_var="${RECORDS_PREFIX[$1]}_PORT"
+    if [[ ",${DRIVERS}," != *,${driver},* ]]; then
+        if [ -n "${!config_var}" ] || [ -n "${!port_var}" ]; then
+            err "${config_var} and ${port_var} apply with the ${driver} driver only (DRIVERS=${DRIVERS})."
+            exit 1
+        fi
+        return 0
+    fi
+    [ "${PTP_ONLY}" != "1" ] || return 0
+    if [ -z "${!config_var}" ] || [ ! -f "${!config_var}" ] || [ ! -r "${!config_var}" ]; then
+        err "DRIVERS=${DRIVERS} needs ${config_var}, the host's ${RECORDS_NAME[${driver}]} TOML: a readable file (see ${driver}/examples)."
+        exit 1
+    fi
+    if [ -z "${!port_var}" ] || [ ! -c "${!port_var}" ]; then
+        err "DRIVERS=${DRIVERS} needs ${port_var}, ${RECORDS_PORT_OWNER[${driver}]} serial port as the TOML names it (/dev/serial/by-id/...), present on this host."
+        exit 1
+    fi
+    export "${port_var?}"
+    RECORDS_OVERRIDE[${driver}]="docker-compose.${driver}${suffix}.yml"
+    log "${RECORDS_NAME[${driver}]}: ${!config_var}, port ${!port_var}, override ${RECORDS_OVERRIDE[${driver}]}"
+}
+
+# The records drivers' settings (ADR 0021, ADR 0023). With records drivers only
+# the container runs unprivileged (docker-compose.<driver>.yml each), which
+# cannot run the PPS/PTP stack: the stack defaults to none there, and container
+# is refused. Beside ppk2 or picoscope the container stays privileged
+# (docker-compose.<driver>-privileged.yml each).
+resolve_records_drivers() {
+    local driver suffix="-privileged"
+    local -a selected=()
+    records_only && suffix=""
+    for driver in "${RECORDS_DRIVERS[@]}"; do
+        resolve_records_driver "${driver}" "${suffix}"
+        if [ -n "${RECORDS_OVERRIDE[${driver}]:-}" ]; then
+            selected+=("${driver}")
+        fi
+    done
+    if [ -n "${suffix}" ] || [ "${#selected[@]}" -eq 0 ]; then
+        return 0
+    fi
+    if [ "${PTP_STACK}" = "container" ]; then
+        if [ "${#selected[@]}" -eq 1 ]; then
+            err "With the ${selected[0]} driver alone the container runs unprivileged and cannot run the PPS/PTP stack: choose host, ptp-container or none."
+        else
+            err "With the ${selected[0]} and ${selected[1]} drivers alone the container runs unprivileged and cannot run the PPS/PTP stack: choose host, ptp-container or none."
+        fi
+        exit 1
+    fi
+    PTP_STACK="${PTP_STACK:-none}"
+}
+
+board_model() {
+    tr -d '\0' </proc/device-tree/model 2>/dev/null || true
+}
+
+# The image's GPIO extra, as install.sh picks the extra from the board's model:
+# GPIO_EXTRA when given (even empty), else cm4 on a CM4, cm5 on a CM5, none
+# elsewhere. docker compose reads MONITORING_GPIO_EXTRA as the build argument.
+resolve_gpio_extra() {
+    if [ -z "${GPIO_EXTRA_GIVEN}" ]; then
+        case "$(board_model)" in
+            *"Compute Module 4"*) GPIO_EXTRA="cm4" ;;
+            *"Compute Module 5"*) GPIO_EXTRA="cm5" ;;
+            *) GPIO_EXTRA="" ;;
+        esac
+    fi
+    case "${GPIO_EXTRA}" in
+        cm4|cm5|"") ;;
+        *)
+            err "Unknown GPIO extra '${GPIO_EXTRA}' (known: cm4 cm5, or empty for none)."
+            exit 1 ;;
+    esac
+    export MONITORING_GPIO_EXTRA="${GPIO_EXTRA}"
+    log "GPIO extra: ${GPIO_EXTRA:-none}"
+}
+
+require_root() {
+    # macOS uses Docker Desktop (run as the regular user), so root is neither
+    # expected nor helpful there.
+    if is_macos; then
+        return
+    fi
+    if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+        err "This script must be run as root (sudo) on Linux."
+        exit 1
+    fi
+}
+
+# Ask where the PPS/PTP stack runs, if neither --ptp nor PTP_STACK said.
+choose_ptp_stack() {
+    if [ -z "${PTP_STACK}" ]; then
+        if [ -t 0 ]; then
+            read -r -p "[INFO] Run the PPS/PTP stack (pps-enable, ptp4l, phc2sys) in the container, on the host, in a container of its own, or none? [container/host/ptp-container/none] (container) " PTP_STACK
+        fi
+        PTP_STACK="${PTP_STACK:-container}"
+    fi
+    case "${PTP_STACK}" in
+        container|host|ptp-container|none) log "PPS/PTP stack: ${PTP_STACK}" ;;
+        *)
+            err "Unknown PPS/PTP stack '${PTP_STACK}' (known: container host ptp-container none)."
+            exit 1 ;;
+    esac
+}
+
+# Refuse a mix of the two stacks before any change: the whole stack runs in a
+# container (the monitoring container's or the PTP container, ADR 0022) or on
+# the host (ADR 0016). none runs no stack, so nothing can mix.
+check_ptp_stack() {
+    local svc
+    local -a inactive=() in_use=()
+    if [ "${PTP_STACK}" = "none" ]; then
+        return 0
+    fi
+    if [ "${PTP_STACK}" = "host" ]; then
+        # The container will run none of the stack: the host's units must.
+        for svc in "${HOST_PTP_SERVICES[@]}"; do
+            if ! command -v systemctl >/dev/null 2>&1 \
+                    || [ "$(systemctl is-active "${svc}" 2>/dev/null)" != "active" ]; then
+                inactive+=("${svc}")
+            fi
+        done
+        if [ "${#inactive[@]}" -gt 0 ]; then
+            err "The host stack was chosen, but these host units are not active: ${inactive[*]}."
+            err "Install and start them with: sudo ./install.sh --ptp host"
+            exit 1
+        fi
+        return
+    fi
+
+    command -v systemctl >/dev/null 2>&1 || return 0
+    for svc in "${HOST_PTP_SERVICES[@]}"; do
+        if [ "$(systemctl is-active "${svc}" 2>/dev/null)" = "active" ] \
+                || [ "$(systemctl is-enabled "${svc}" 2>/dev/null)" = "enabled" ]; then
+            in_use+=("${svc}")
+        fi
+    done
+    [ "${#in_use[@]}" -gt 0 ] || return 0
+
+    warn "Host PPS/PTP services are in use: ${in_use[*]}."
+    warn "They conflict with the container's own PPS/PTP stack (two ptp4l on the"
+    warn "NIC, two phc2sys on CLOCK_REALTIME): they must be stopped and disabled."
+    local answer=""
+    if [ "${STOP_HOST_PTP}" = "1" ]; then
+        answer="y"
+    elif [ -t 0 ]; then
+        read -r -p "[INFO] Stop and disable them before the container starts? [Y/n] " answer
+        answer="${answer:-y}"
+    fi
+    case "${answer}" in
+        [Yy]*) RETIRE_HOST_PTP=("${in_use[@]}") ;;
+        *)
+            err "Refusing to start the container's stack beside the host's."
+            err "Re-run with STOP_HOST_PTP=1 to stop and disable them, or with --ptp host."
+            exit 1 ;;
+    esac
+}
+
+retire_host_ptp_units() {
+    log "Stopping and disabling host PPS/PTP services: ${RETIRE_HOST_PTP[*]}"
+    systemctl disable --now "${RETIRE_HOST_PTP[@]}"
+}
+
+ensure_docker() {
+    if command -v docker >/dev/null 2>&1; then
+        log "Docker already installed: $(docker --version 2>/dev/null || echo present)."
+        return
+    fi
+
+    if is_macos; then
+        err "Docker is not installed. On macOS, install Docker Desktop and re-run:"
+        err "  brew install --cask docker   # then launch Docker Desktop once"
+        err "  https://www.docker.com/products/docker-desktop/"
+        exit 1
+    fi
+
+    log "Docker not found; installing it via the official script (get.docker.com)..."
+    if ! command -v curl >/dev/null 2>&1; then
+        err "curl is required to install Docker."
+        exit 1
+    fi
+    curl -fsSL https://get.docker.com | sh
+
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl enable --now docker || warn "could not enable/start the docker service."
+    fi
+
+    if ! command -v docker >/dev/null 2>&1; then
+        err "Docker installation finished but the 'docker' command is still missing."
+        exit 1
+    fi
+    log "Docker installed: $(docker --version 2>/dev/null || echo present)."
+}
+
+ensure_compose() {
+    if docker compose version >/dev/null 2>&1; then
+        COMPOSE=(docker compose)
+    elif command -v docker-compose >/dev/null 2>&1; then
+        COMPOSE=(docker-compose)
+    else
+        err "Docker Compose is not available (neither 'docker compose' nor 'docker-compose')."
+        err "Install the Docker Compose v2 plugin (get.docker.com provides it)."
+        exit 1
+    fi
+    log "Using compose command: ${COMPOSE[*]}."
+}
+
+ensure_git() {
+    command -v git >/dev/null 2>&1 && return
+
+    log "Installing git..."
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update && apt-get install -y git
+    elif command -v apt >/dev/null 2>&1; then
+        apt update && apt install -y git
+    else
+        err "Unable to install git: neither apt nor apt-get is available."
+        exit 1
+    fi
+    command -v git >/dev/null 2>&1 || { err "git could not be installed."; exit 1; }
+}
+
+ensure_unzip() {
+    command -v unzip >/dev/null 2>&1 && return
+
+    log "Installing unzip..."
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update && apt-get install -y unzip
+    else
+        err "unzip is required for a .zip archive, and apt-get is not available."
+        exit 1
+    fi
+}
+
+# Unpack ARCHIVE (a path, or an http(s) URL fetched with curl; .zip, .tar.gz or
+# .tgz) into the empty directory $1, and set SRC_DIR to the directory that holds
+# the project: the archive's single top-level directory, or the unpacked tree
+# itself. Refuse a tree that lacks a selected driver. As install.sh's.
+unpack_archive() {
+    local dest="$1" name="${ARCHIVE%%\?*}" file="${ARCHIVE}"
+    case "${ARCHIVE}" in
+        http://*|https://*)
+            if ! command -v curl >/dev/null 2>&1; then
+                err "curl is required to download ${ARCHIVE}."
+                exit 1
+            fi
+            file="${dest}/download"
+            curl -fL --retry 3 -o "${file}" "${ARCHIVE}" ;;
+    esac
+    if [ ! -f "${file}" ]; then
+        err "Archive not found: ${ARCHIVE}"
+        exit 1
+    fi
+    mkdir "${dest}/tree"
+    case "${name}" in
+        *.zip) ensure_unzip; unzip -q "${file}" -d "${dest}/tree" ;;
+        *.tar.gz|*.tgz) tar -xzf "${file}" -C "${dest}/tree" ;;
+        *)
+            err "Unsupported archive ${ARCHIVE}: expected .zip, .tar.gz or .tgz."
+            exit 1 ;;
+    esac
+    local entries=("${dest}/tree"/*)
+    if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then
+        SRC_DIR="${entries[0]}"
+    else
+        SRC_DIR="${dest}/tree"
+    fi
+    local submodule
+    for submodule in "${DRIVER_SUBMODULES[@]}"; do
+        if [ -z "$(ls -A "${SRC_DIR}/${submodule}" 2>/dev/null)" ]; then
+            err "${ARCHIVE} lacks the ${submodule} driver (DRIVERS=${DRIVERS}): build it from a checkout of that submodule (make-archive.sh)."
+            exit 1
+        fi
+    done
+}
+
+fetch_source() {
+    if [ -n "${ARCHIVE}" ]; then
+        WORK_DIR="$(mktemp -d)"
+        log "Unpacking ${ARCHIVE} into a temporary directory (${WORK_DIR})..."
+        unpack_archive "${WORK_DIR}"
+    else
+        ensure_git
+        SRC_DIR="$(mktemp -d)"
+        WORK_DIR="${SRC_DIR}"
+        log "Cloning ${REPO_URL} into a temporary directory (${SRC_DIR})..."
+        git clone "${REPO_URL}" "${SRC_DIR}"
+        if [ -n "${REPO_REF}" ]; then
+            log "Checking out ${REPO_REF}..."
+            git -C "${SRC_DIR}" checkout "${REPO_REF}"
+        fi
+        # Only the selected drivers' submodules, which the image's build installs;
+        # their relative URLs inherit this clone's transport (HTTPS by default).
+        git -C "${SRC_DIR}" submodule update --init --recursive -- "${DRIVER_SUBMODULES[@]}"
+    fi
+
+    # The Docker support must be present in the source. If it is not (e.g. the
+    # default branch predates it), fail early with a clear message instead of a
+    # cryptic "no such file or directory" from docker compose.
+    if [ ! -f "${SRC_DIR}/docker/docker-compose.yml" ] || [ ! -f "${SRC_DIR}/docker/Dockerfile" ]; then
+        if [ -n "${ARCHIVE}" ]; then
+            err "${ARCHIVE} does not contain the Docker support (docker/)."
+            exit 1
+        fi
+        local ref
+        ref="$(git -C "${SRC_DIR}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "?")"
+        err "The cloned ref (${ref}) does not contain the Docker support (docker/)."
+        err "Select a branch/tag that has it, e.g.: sudo REPO_REF=main ${0}"
+        exit 1
+    fi
+}
+
+build_image() {
+    if [ -n "${MONITORING_IMAGE:-}" ]; then
+        log "Pulling image ${MONITORING_IMAGE} and tagging it as ${IMAGE_NAME}..."
+        docker pull "${MONITORING_IMAGE}"
+        docker tag "${MONITORING_IMAGE}" "${IMAGE_NAME}"
+        return
+    fi
+
+    log "Building the ${IMAGE_NAME} image (this can take a few minutes)..."
+    "${COMPOSE[@]}" -f "${SRC_DIR}/docker/docker-compose.yml" build
+}
+
+# The settings the deployment compose file interpolates, kept beside it: docker
+# compose reads .env from the compose file's directory, so a later `docker
+# compose -f ${DEPLOY_DIR}/docker-compose.yml ...` finds the same project, names
+# and stack, even without -p. $@: the deployment's compose files, in order.
+write_env_file() {
+    local driver port_var
+    {
+        echo "# Written by install-docker.sh; docker compose reads it from this directory."
+        echo "COMPOSE_PROJECT_NAME=${PROJECT_NAME}"
+        echo "MONITORING_IMAGE_NAME=${IMAGE_NAME}"
+        echo "MONITORING_CONTAINER=${CONTAINER_NAME}"
+        echo "MONITORING_PTP_STACK=${PTP_STACK}"
+        if [ -n "${MONITORING_CONTROL_ADDR:-}" ]; then
+            echo "MONITORING_CONTROL_ADDR=${MONITORING_CONTROL_ADDR}"
+        fi
+        if [ -n "${MONITORING_DATA_ADDR:-}" ]; then
+            echo "MONITORING_DATA_ADDR=${MONITORING_DATA_ADDR}"
+        fi
+        if [ "$#" -ne 1 ] || [ "$1" != "docker-compose.yml" ]; then
+            # A `docker compose` run from this directory without -f uses them all.
+            echo "COMPOSE_FILE=$(IFS=:; echo "$*")"
+        fi
+        for driver in "${RECORDS_DRIVERS[@]}"; do
+            if [ -n "${RECORDS_OVERRIDE[${driver}]:-}" ]; then
+                port_var="${RECORDS_PREFIX[${driver}]}_PORT"
+                echo "${port_var}=${!port_var}"
+            fi
+        done
+    } > "${DEPLOY_DIR}/.env"
+}
+
+deploy() {
+    local -a names=() files=()
+    local name old_stack="" driver override config_var
+    mkdir -p "${DEPLOY_DIR}"
+    # The stack the deployment in place runs, read before its .env is rewritten.
+    if [ -f "${DEPLOY_DIR}/.env" ]; then
+        old_stack="$(sed -n 's/^MONITORING_PTP_STACK=//p' "${DEPLOY_DIR}/.env" | tail -n 1)"
+    fi
+    if [ "${PTP_ONLY}" != "1" ]; then
+        log "Installing the deployment compose file into ${DEPLOY_DIR}..."
+        cp "${SRC_DIR}/docker/docker-compose.deploy.yml" "${DEPLOY_DIR}/docker-compose.yml"
+        names+=(docker-compose.yml)
+        for driver in "${RECORDS_DRIVERS[@]}"; do
+            override="${RECORDS_OVERRIDE[${driver}]:-}"
+            [ -n "${override}" ] || continue
+            config_var="${RECORDS_PREFIX[${driver}]}_CONFIG"
+            log "Installing the ${RECORDS_NAME[${driver}]} override and TOML into ${DEPLOY_DIR}..."
+            cp "${SRC_DIR}/docker/${override}" "${DEPLOY_DIR}/${override}"
+            cp "${!config_var}" "${DEPLOY_DIR}/${driver}.toml"
+            names+=("${override}")
+        done
+    fi
+    if [ "${PTP_STACK}" = "ptp-container" ]; then
+        log "Installing the PTP container's compose file into ${DEPLOY_DIR}..."
+        cp "${SRC_DIR}/docker/${PTP_COMPOSE}" "${DEPLOY_DIR}/${PTP_COMPOSE}"
+        names+=("${PTP_COMPOSE}")
+    fi
+    for name in "${names[@]}"; do
+        files+=(-f "${DEPLOY_DIR}/${name}")
+    done
+    write_env_file "${names[@]}"
+
+    # Never two stacks (ADR 0022): Compose may start the PTP container before it
+    # recreates the one that ran the stack, so that one stops first.
+    if [ "${PTP_STACK}" = "ptp-container" ] && [ "${old_stack}" = "container" ] \
+            && [ -n "$(docker ps -q --filter "name=^${CONTAINER_NAME}\$" --filter status=running)" ]; then
+        log "Stopping ${CONTAINER_NAME}, which runs the PPS/PTP stack, before the PTP container starts..."
+        docker stop "${CONTAINER_NAME}"
+    fi
+
+    # --remove-orphans: a service no longer in the files (the PTP container's,
+    # after a move away from it) is removed.
+    log "Starting the service (docker compose up -d)..."
+    "${COMPOSE[@]}" -p "${PROJECT_NAME}" "${files[@]}" up -d --remove-orphans
+
+    echo
+    "${COMPOSE[@]}" -p "${PROJECT_NAME}" "${files[@]}" ps
+    echo
+    log "Service started. Useful commands:"
+    log "  docker logs -f ${CONTAINER_NAME}"
+    log "  ${COMPOSE[*]} -p ${PROJECT_NAME} ${files[*]} down"
+}
+
+main() {
+    parse_args "$@"
+    resolve_drivers
+    resolve_records_drivers
+    resolve_gpio_extra
+    require_root
+    log "Starting Docker-only installation of the monitoring service."
+
+    choose_ptp_stack
+    check_ptp_stack
+    ensure_docker
+    ensure_compose
+    fetch_source
+    build_image
+    if [ "${#RETIRE_HOST_PTP[@]}" -gt 0 ]; then
+        retire_host_ptp_units
+    fi
+    deploy
+
+    log "Installation complete."
+}
+
+# Run only when executed, not when sourced (tests/test_install_docker_sh.py calls
+# the functions one by one).
+if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+    main "$@"
+fi

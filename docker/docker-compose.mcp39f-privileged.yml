@@ -1,0 +1,21 @@
+# Override of the deployment manifest (docker-compose.deploy.yml, installed as
+# docker-compose.yml) for a host with an MCP39F511N beside the PPK2 or the
+# PicoScope (DRIVERS=ppk2,mcp39f, for instance; ADR 0023). install-docker.sh
+# installs it beside the manifest, with the host's TOML as mcp39f.toml.
+#
+# As the MV2's (docker-compose.adecwatts-privileged.yml): the container stays
+# privileged, as the other drivers and the PPS/PTP stack need. Privileged mode
+# copies the host's device nodes but not the /dev/serial/by-id links a TOML
+# names its port by: /dev/serial is mounted read-only so that those links
+# resolve. Privileged root bypasses the port's exclusive mode (TIOCEXCL): a
+# reader on the host and one in the container can then both open the meter's
+# port. Prefer the unprivileged override (docker-compose.mcp39f.yml) on a host
+# with records drivers only.
+
+services:
+  monitoring:
+    volumes:
+      - /dev/serial:/dev/serial:ro
+      - ./mcp39f.toml:/etc/monitoring/mcp39f.toml:ro
+    environment:
+      - MONITORING_MCP39F_CONFIG=/etc/monitoring/mcp39f.toml

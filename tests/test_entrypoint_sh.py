@@ -1,0 +1,419 @@
+"""Non-invasive checks for docker/entrypoint.sh and services/ptp4l-compat.sh.
+
+The entrypoint is sourced, and its functions called with the PPS/PTP commands
+stubbed; its main runs the same way (sourced, never executed: phc2sys and the
+real paths of /opt/monitoring are never reached), testptp, pmc, the
+supervisor and python each a stub that logs its call; ptp4l-compat.sh runs
+against stub ptp4l scripts that behave as linuxptp 3.1.1 and 4.x do (ADR 0016).
+"""
+
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import time
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ENTRYPOINT = REPO_ROOT / "docker" / "entrypoint.sh"
+PTP4L_COMPAT = REPO_ROOT / "services" / "ptp4l-compat.sh"
+PTP4L_UNIT = REPO_ROOT / "services" / "ptp4l-client.service"
+
+pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+
+# The options both the unit and the entrypoint give ptp4l, after its interface.
+PTP4L_OPTIONS = "-m --summary_interval 3 -s --tx_timestamp_timeout 10 --step_threshold=1"
+
+
+@pytest.mark.parametrize("path", [ENTRYPOINT, PTP4L_COMPAT])
+def test_the_scripts_are_executable_and_parse(path):
+    assert os.access(path, os.X_OK), f"{path.name} is not executable"
+    result = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def start_ptp_stack(tmp_path, stack=None, device=True):
+    """Source the entrypoint and run start_ptp_stack with its PPS/PTP steps stubbed.
+
+    Each stub prints what it stands for; the backgrounded ones are waited for.
+    ``device`` makes PTP_DEVICE exist. Returns the completed process and the
+    stubbed steps, sorted (the background ones print in any order).
+    """
+    ptp_device = tmp_path / "ptp0"
+    if device:
+        ptp_device.touch()
+    script = "\n".join([
+        f"source {shlex.quote(str(ENTRYPOINT))}",
+        'arm_pps() { echo "+ arm_pps"; }',
+        'rearm_pps_when_synchronized() { echo "+ rearm_pps_when_synchronized"; }',
+        'supervise() { echo "+ supervise $*"; }',
+        "start_ptp_stack",
+        "wait",
+    ])
+    env = {"PATH": os.environ["PATH"], "PTP_DEVICE": str(ptp_device)}
+    if stack is not None:
+        env["MONITORING_PTP_STACK"] = stack
+    result = subprocess.run(["bash", "-c", script], env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, check=False)
+    steps = sorted(line[2:] for line in result.stdout.splitlines() if line.startswith("+ "))
+    return result, steps
+
+
+class TestPtpStack:
+    """MONITORING_PTP_STACK: the entrypoint runs the whole PPS/PTP stack, or none of it."""
+
+    @pytest.mark.parametrize("stack", [None, "container"], ids=["default", "container"])
+    def test_the_container_stack_runs_all_of_it(self, tmp_path, stack):
+        result, steps = start_ptp_stack(tmp_path, stack)
+        assert result.returncode == 0, result.stderr
+        assert steps == sorted([
+            "arm_pps",
+            f"supervise ptp4l /opt/monitoring/services/ptp4l-compat.sh -i eth0 {PTP4L_OPTIONS}",
+            "supervise phc2sys /usr/sbin/phc2sys -s eth0 -c CLOCK_REALTIME -O 0 --step_threshold=1 -m",
+            "rearm_pps_when_synchronized",
+        ])
+
+    def test_without_the_ptp_device_no_pps_is_armed(self, tmp_path):
+        result, steps = start_ptp_stack(tmp_path, device=False)
+        assert result.returncode == 0, result.stderr
+        assert [step.split()[1] for step in steps] == ["phc2sys", "ptp4l"]
+
+    def test_the_host_stack_runs_none_of_it(self, tmp_path):
+        result, steps = start_ptp_stack(tmp_path, "host")
+        assert (result.returncode, steps) == (0, [])
+        assert "PPS/PTP stack on the host" in result.stdout
+
+    def test_an_unknown_stack_stops_the_container(self, tmp_path):
+        result, steps = start_ptp_stack(tmp_path, "both")
+        assert (result.returncode, steps) == (1, [])
+        assert "MONITORING_PTP_STACK=both" in result.stdout
+        # The message names the values it takes (ADR 0019 s6), ptp-container
+        # among them (ADR 0022), each as a word of its own: "container" is
+        # also a part of "ptp-container".
+        message = next(line for line in result.stdout.splitlines()
+                       if "MONITORING_PTP_STACK=both" in line)
+        assert all(stack in message for stack in ("container", "host", "none"))
+        words = set(re.findall(r"[A-Za-z_-]+", message.split("MONITORING_PTP_STACK=both", 1)[1]))
+        assert {"container", "ptp-container", "host", "none"} <= words, message
+
+    @pytest.mark.parametrize("stack", ["ptp-container", "PTP-container", "ptp", "ptp_container"])
+    def test_a_near_miss_of_the_new_value_stops_the_container_too(self, tmp_path, stack):
+        # Only the exact value is the PTP container's (ADR 0022 s2).
+        result, steps = start_ptp_stack(tmp_path, stack)
+        if stack == "ptp-container":
+            assert (result.returncode, steps) == (0, []), result.stderr
+        else:
+            assert (result.returncode, steps) == (1, [])
+            assert f"MONITORING_PTP_STACK={stack}" in result.stdout
+
+    def test_the_ptp_container_stack_runs_none_of_it(self, tmp_path):
+        # ADR 0022 s2: the monitoring container beside a PTP container runs
+        # none of the stack, as with host and none, and says where it runs.
+        result, steps = start_ptp_stack(tmp_path, "ptp-container")
+        assert (result.returncode, steps) == (0, []), result.stderr
+        said = [line for line in result.stdout.splitlines()
+                if re.search(r"ptp container", line, re.IGNORECASE)]
+        assert said, result.stdout
+        assert all(line.startswith("[entrypoint] ") for line in said), said
+
+    def test_no_stack_runs_none_of_it_and_returns(self, tmp_path):
+        # A host without PPS/PTP (ADR 0019 s6): nothing armed, nothing
+        # supervised, and the entrypoint goes on to the service.
+        (tmp_path / "ptp0").touch()
+        script = "\n".join([
+            f"source {shlex.quote(str(ENTRYPOINT))}",
+            'arm_pps() { echo "+ arm_pps"; }',
+            'rearm_pps_when_synchronized() { echo "+ rearm_pps_when_synchronized"; }',
+            'supervise() { echo "+ supervise $*"; }',
+            "start_ptp_stack",
+            'echo "+ returned"',
+            "wait",
+        ])
+        result = subprocess.run(["bash", "-c", script],
+                                env={"PATH": os.environ["PATH"], "PTP_DEVICE": str(tmp_path / "ptp0"),
+                                     "MONITORING_PTP_STACK": "none"},
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                check=False, timeout=30)
+        assert result.returncode == 0, result.stderr
+        assert [line for line in result.stdout.splitlines() if line.startswith("+ ")] == [
+            "+ returned"]
+
+
+DEADLINE = 20.0
+PTP4L_LINE = (f"supervise ptp4l /opt/monitoring/services/ptp4l-compat.sh -i {{iface}} "
+              f"{PTP4L_OPTIONS}")
+PHC2SYS_LINE = ("supervise phc2sys /usr/sbin/phc2sys -s {iface} -c CLOCK_REALTIME -O 0 "
+                "--step_threshold=1 -m")
+PMC_LINE = "pmc -u -b 0 GET PORT_DATA_SET"
+
+
+def arm_lines(device: Path) -> list[str]:
+    """The two testptp calls that arm the PPS on ``device`` (pps-enable's)."""
+    return [f"testptp -d {device} -L0,2", f"testptp -d {device} -p 1000000000"]
+
+
+def stack_lines(device: Path | None, iface: str = "eth0") -> Counter:
+    """Every call the whole stack makes: armed, supervised, re-armed once pmc says SLAVE."""
+    lines = [PTP4L_LINE.format(iface=iface), PHC2SYS_LINE.format(iface=iface)]
+    if device is not None:
+        lines += [*arm_lines(device), PMC_LINE, *arm_lines(device)]
+    return Counter(lines)
+
+
+@dataclass
+class MainRun:
+    """The entrypoint's main running, sourced, every PPS/PTP command and python stubbed.
+
+    Each stub appends its call to ``log``: ``testptp <args>``, ``pmc <args>``
+    (which answers SLAVE), ``supervise <name> <command...>`` (the supervisor,
+    which runs nothing and blocks until ``gate`` exists, as a supervised
+    process that keeps running) and ``python <args>`` (the service or the
+    self-test, which exits at once).
+    """
+
+    proc: subprocess.Popen
+    log: Path
+    gate: Path
+    out: Path
+
+    def lines(self) -> list[str]:
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def wait_for(self, expected: Counter) -> list[str]:
+        """Wait until the calls ``expected`` all happened (at most DEADLINE); the log."""
+        deadline = time.monotonic() + DEADLINE
+        while not Counter(self.lines()) >= expected:
+            if time.monotonic() > deadline:
+                pytest.fail(f"expected {expected}, logged {self.lines()}; "
+                            f"output: {self.output()}")
+            time.sleep(0.02)
+        return self.lines()
+
+    def still_running_after(self, seconds: float) -> bool:
+        """Whether main is still running ``seconds`` later (it can only end sooner)."""
+        try:
+            self.proc.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            return True
+        return False
+
+    def finished(self) -> int:
+        """main's exit status, once it ended (at most DEADLINE)."""
+        try:
+            return self.proc.wait(timeout=DEADLINE)
+        except subprocess.TimeoutExpired:
+            pytest.fail(f"main did not end within {DEADLINE} s; logged {self.lines()}")
+
+    def output(self) -> str:
+        return self.out.read_text() if self.out.exists() else ""
+
+
+@contextmanager
+def main_run(tmp_path, env: dict[str, str], device: bool = True):
+    """Run the entrypoint's main sourced, as :class:`MainRun` describes; always cleaned up.
+
+    ``env`` gives MONITORING_ROLE, MONITORING_PTP_STACK, PTP_IFACE, SELFTEST...;
+    PTP_DEVICE is a file under ``tmp_path`` (existing when ``device``).
+    """
+    log, gate, out = tmp_path / "calls.log", tmp_path / "gate", tmp_path / "out.txt"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    q = shlex.quote
+    for name, body in {
+        "testptp": f'echo "testptp $*" >> {q(str(log))}\n',
+        "pmc": f'echo "pmc $*" >> {q(str(log))}\n'
+               'printf "\\tportState              SLAVE\\n"\n',
+        "python": f'echo "python $*" >> {q(str(log))}\n',
+    }.items():
+        (bin_dir / name).write_text(f"#!/bin/sh\n{body}")
+        (bin_dir / name).chmod(0o755)
+    ptp_device = tmp_path / "ptp0"
+    if device:
+        ptp_device.touch()
+    install_dir = tmp_path / "opt-monitoring"
+    install_dir.mkdir()
+    script = "\n".join([
+        f"source {q(str(ENTRYPOINT))}",
+        # Bounded: a supervisor left blocked gives up after 60 s.
+        f'supervise() {{ echo "supervise $*" >> {q(str(log))}; local i=0; '
+        f'while [ ! -e {q(str(gate))} ] && [ "$i" -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done; }}',
+        f"TESTPTP={q(str(bin_dir / 'testptp'))}",
+        f"PYTHON={q(str(bin_dir / 'python'))}",
+        f"INSTALL_DIR={q(str(install_dir))}",
+        "main",
+    ])
+    environment = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                   "PTP_DEVICE": str(ptp_device), "SELFTEST_PTP_WAIT": "0", **env}
+    with open(out, "wb") as output:
+        proc = subprocess.Popen(["bash", "-c", script], env=environment,
+                                stdin=subprocess.DEVNULL, stdout=output,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        yield MainRun(proc, log, gate, out)
+    finally:
+        gate.touch()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
+# MONITORING_PTP_STACK as the PTP container may get it: not read in role ptp.
+ANY_STACK = [None, "container", "host", "none", "ptp-container", "bogus"]
+
+
+class TestRole:
+    """MONITORING_ROLE (ADR 0022 s2): service, the default, or ptp, the PTP container's.
+
+    Role ptp runs the stack exactly as MONITORING_PTP_STACK=container does
+    (the PPS armed when PTP_DEVICE exists, ptp4l through ptp4l-compat.sh and
+    phc2sys supervised with the same options, the PPS re-armed once SLAVE),
+    whatever MONITORING_PTP_STACK says, and never the service nor the
+    self-test: it keeps running, waiting on its supervisors. Another role
+    stops the container before anything starts.
+    """
+
+    @pytest.mark.parametrize("stack", ANY_STACK, ids=[str(s) for s in ANY_STACK])
+    def test_role_ptp_runs_the_whole_stack_and_no_service(self, tmp_path, stack):
+        env = {"MONITORING_ROLE": "ptp"}
+        if stack is not None:
+            env["MONITORING_PTP_STACK"] = stack
+        device = tmp_path / "ptp0"
+        with main_run(tmp_path, env) as run:
+            run.wait_for(stack_lines(device))
+            # Waiting on its supervisors: still running, the service never
+            # started (python exits at once: main would have ended).
+            assert run.still_running_after(1.0), (run.lines(), run.output())
+            run.gate.touch()
+            # The supervisors gone, main may end or keep waiting; either way
+            # it never goes on to the service.
+            run.still_running_after(2.0)
+            lines = run.lines()
+        # Armed before anything runs in the background, re-armed once pmc
+        # said SLAVE.
+        assert lines[:2] == arm_lines(device), lines
+        assert Counter(lines) == stack_lines(device), lines
+        rearmed = [i for i, line in enumerate(lines) if line == arm_lines(device)[0]][1]
+        assert lines.index(PMC_LINE) < rearmed < lines.index(arm_lines(device)[1], rearmed), lines
+        assert not [line for line in lines if line.startswith("python")], lines
+
+    def test_role_ptp_follows_ptp_iface(self, tmp_path):
+        device = tmp_path / "ptp0"
+        with main_run(tmp_path, {"MONITORING_ROLE": "ptp", "PTP_IFACE": "eth1"}) as run:
+            run.wait_for(stack_lines(device, "eth1"))
+            assert run.still_running_after(1.0)
+            lines = run.lines()
+        assert Counter(lines) == stack_lines(device, "eth1"), lines
+
+    def test_role_ptp_without_the_ptp_device_arms_nothing(self, tmp_path):
+        with main_run(tmp_path, {"MONITORING_ROLE": "ptp"}, device=False) as run:
+            run.wait_for(stack_lines(None))
+            assert run.still_running_after(1.0)
+            lines = run.lines()
+        assert Counter(lines) == stack_lines(None), lines
+
+    def test_role_ptp_never_runs_the_self_test(self, tmp_path):
+        # SELFTEST set, as an image test would: the PTP container still runs
+        # the stack only.
+        device = tmp_path / "ptp0"
+        with main_run(tmp_path, {"MONITORING_ROLE": "ptp", "SELFTEST": "--run-rpi4"}) as run:
+            run.wait_for(stack_lines(device))
+            assert run.still_running_after(1.0)
+            run.gate.touch()
+            run.still_running_after(2.0)
+            lines = run.lines()
+        assert Counter(lines) == stack_lines(device), lines
+
+    @pytest.mark.parametrize(("env", "python"), [
+        ({}, "python -m service.server"),
+        ({"MONITORING_ROLE": "service"}, "python -m service.server"),
+        ({"MONITORING_PTP_STACK": "container"}, "python -m service.server"),
+        ({"MONITORING_ROLE": "service", "SELFTEST": "--run-ppk2 --run-rpi4"},
+         "python -m pytest --run-ppk2 --run-rpi4"),
+    ], ids=["unset", "service", "unset-container", "service-selftest"])
+    def test_role_service_runs_the_stack_then_the_service(self, tmp_path, env, python):
+        # The control of the role ptp tests: the same stubs see the service
+        # (or the self-test) start, and main end with it.
+        device = tmp_path / "ptp0"
+        with main_run(tmp_path, env) as run:
+            assert run.finished() == 0, run.output()
+            lines = run.wait_for(stack_lines(device) + Counter([python]))
+        assert Counter(lines) == stack_lines(device) + Counter([python]), lines
+
+    @pytest.mark.parametrize("role", [None, "service"], ids=["unset", "service"])
+    def test_role_service_beside_the_ptp_container_runs_only_the_service(self, tmp_path, role):
+        # MONITORING_PTP_STACK=ptp-container: none of testptp, ptp4l, phc2sys
+        # and pmc, then the service.
+        env = {"MONITORING_PTP_STACK": "ptp-container"}
+        if role is not None:
+            env["MONITORING_ROLE"] = role
+        with main_run(tmp_path, env) as run:
+            assert run.finished() == 0, run.output()
+            run.wait_for(Counter(["python -m service.server"]))
+            # A window for anything started in the background to show (it
+            # can only make a wrong entrypoint pass, never a right one fail).
+            time.sleep(0.5)
+            lines = run.lines()
+            output = run.output()
+        assert lines == ["python -m service.server"], lines
+        assert re.search(r"ptp container", output, re.IGNORECASE), output
+
+    @pytest.mark.parametrize("role", ["bogus", "ptp-container", "Service", "PTP", "ptp "])
+    def test_another_role_stops_the_container_before_anything_starts(self, tmp_path, role):
+        with main_run(tmp_path, {"MONITORING_ROLE": role,
+                                 "MONITORING_PTP_STACK": "container"}) as run:
+            assert run.finished() == 1, run.output()
+            time.sleep(0.5)   # as above: a window for a stray background call
+            lines = run.lines()
+            output = run.output()
+        assert lines == [], lines
+        # A line naming the value: as a word of its own ("PTP" in "PPS/PTP"
+        # is not it).
+        named = re.compile(rf"(^|[\s='\"(]){re.escape(role)}($|[\s'\")])")
+        assert [line for line in output.splitlines() if named.search(line)], output
+
+
+# Stand-ins for ptp4l: each prints the options it runs with. 3.1.1 refuses
+# --ptp_minor_version as an unrecognized option; 4.x parses it, then -v prints
+# the version and exits 0 (both observed on Debian 12 and 13).
+PTP4L_3 = """#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in --ptp_minor_version*) echo "unrecognized option '$arg'" >&2; exit 255 ;; esac
+done
+echo "ran: $*"
+"""
+PTP4L_4 = """#!/bin/sh
+case " $* " in *" -v "*) echo 4.2; exit 0 ;; esac
+echo "ran: $*"
+"""
+
+
+class TestPtp4lCompat:
+    """ptp4l-compat.sh adds --ptp_minor_version=0 only where ptp4l accepts it (linuxptp 4.x)."""
+
+    @pytest.mark.parametrize(("stub", "ran"), [
+        (PTP4L_4, "ran: --ptp_minor_version=0 -i eth0 -s"),
+        (PTP4L_3, "ran: -i eth0 -s"),
+    ], ids=["linuxptp-4", "linuxptp-3"])
+    def test_the_option_follows_the_version(self, tmp_path, stub, ran):
+        ptp4l = tmp_path / "ptp4l"
+        ptp4l.write_text(stub)
+        ptp4l.chmod(0o755)
+        result = subprocess.run([str(PTP4L_COMPAT), "-i", "eth0", "-s"],
+                                env={"PATH": os.environ["PATH"], "PTP4L": str(ptp4l)},
+                                capture_output=True, text=True, check=False)
+        assert (result.returncode, result.stdout.strip()) == (0, ran)
+
+    def test_the_unit_runs_ptp4l_through_it_as_the_entrypoint_does(self):
+        exec_start = [line for line in PTP4L_UNIT.read_text().splitlines()
+                      if line.startswith("ExecStart=")]
+        assert exec_start == [
+            f"ExecStart=/opt/monitoring/services/ptp4l-compat.sh -i eth0 {PTP4L_OPTIONS}"]

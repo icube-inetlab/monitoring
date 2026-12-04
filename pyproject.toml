@@ -1,0 +1,77 @@
+[project]
+name = "monitoring"
+version = "0.1.0"
+description = "Energy monitoring system"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+# One extra per driver (ADR 0013): install.sh installs those DRIVERS selects.
+ppk2 = [
+    "pyserial>=3.5",
+]
+# Pico's Python wrappers, pinned to the release the PicoScope testbed runs, and
+# numpy, which they need and the driver uses. Pico's native libps2000a is
+# installed from Pico's packages, never from here.
+picoscope = [
+    "picosdk==1.1",
+    "numpy>=1.26",
+]
+# The Adecwatts MV2 / 6I driver's serial port (ADR 0021).
+adecwatts = [
+    "pyserial>=3.5",
+]
+# The read-only MCP39F driver's serial port.
+mcp39f = [
+    "pyserial>=3.5",
+]
+cm4 = [
+    "lgpio>=0.2.2.0",
+    "gpiozero>=2.0.1",
+]
+cm5 = [
+    "lgpio>=0.2.2.0",
+    "gpiozero>=2.0.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3",
+    "ruff>=0.17.1",
+]
+
+[tool.pytest.ini_options]
+# Each driver keeps its own suite in its submodule; collecting it here is what
+# runs it in CI, and its conftest tolerates its --run-<driver> flag being
+# registered twice. Test module names must stay unique across the five
+# directories, which pytest imports by basename.
+testpaths = ["tests", "ppk2/tests", "picoscope_mso/tests", "adecwatts/tests", "mcp39f/tests"]
+pythonpath = ["."]
+markers = [
+    "ppk2: requires a PPK2 device connected over USB (enable with --run-ppk2)",
+    "picoscope: requires Pico's ps2000a SDK (picosdk and libps2000a), and for most tests a PicoScope 2000A MSO over USB (enable with --run-picoscope)",
+    "adecwatts: requires an Adecwatts MV2 over USB and ADECWATTS_TEST_CONFIG (enable with --run-adecwatts)",
+    "mcp39f: requires an MCP39F511N board over USB (enable with --run-mcp39f)",
+    "rpi4: requires a CM4 (or CM5) on an IO board with PPS/PTP setup (enable with --run-rpi4)",
+    "install: requires a Docker daemon; builds an image that runs install.sh (enable with --run-install)",
+    "docker: build and test the application Docker image; bench only - CM4/CM5 on an IO board + PPK2 + DUT in source mode + Docker (enable with --run-docker)",
+]
+
+[tool.ruff]
+# The driver submodules are their own repositories, linted there.
+extend-exclude = ["ppk2", "picoscope_mso", "adecwatts", "mcp39f"]
+# tests/ is on pytest's path too: its support modules are first-party.
+src = [".", "tests"]
+# The width the code mostly keeps; it only wraps imports (E501 is not selected).
+line-length = 100
+
+[tool.ruff.lint]
+# Errors, pyflakes and import order. Stated in full: ruff's own default set
+# changes between releases.
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# Each package re-exports its module's names (`from .x import *`).
+"*/__init__.py" = ["F403"]

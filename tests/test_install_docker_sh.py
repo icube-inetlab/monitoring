@@ -1,0 +1,3203 @@
+"""Non-invasive checks for install-docker.sh.
+
+These never run the installer (no clone, no Docker daemon, no root): they parse
+it with ``bash -n``, or source it and call its functions with every command that
+would change the system replaced by a stub script on PATH; docker's is
+``docker_stub_support``'s, which answers ``ps`` and ``inspect`` from a fake
+container table. The Adecwatts compose overrides and the PTP container's file
+are read as text, and merged by ``docker compose config`` (which changes
+nothing) where the Docker CLI is installed.
+"""
+
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from docker_stub_support import write_docker_stub
+from drivers.registry import DRIVERS
+
+INSTALL_DOCKER_SH = Path(__file__).resolve().parent.parent / "install-docker.sh"
+DOCKER_DIR = INSTALL_DOCKER_SH.parent / "docker"
+REPO_URL = "https://github.com/icube-inetlab/monitoring.git"
+STUBBED = ("git", "docker", "systemctl", "curl", "apt-get", "apt")
+# Every stub, mktemp included, appends its command line here (in tmp_path): a
+# call whose output a command substitution swallows still shows.
+CALLS_LOG = "stub-calls.log"
+# The fake container table docker's stub answers ps and inspect from (in
+# tmp_path): "name state" lines.
+CONTAINERS = "containers"
+# The clone's docker/ files call() provides, each a stand-in naming its source.
+SOURCE_DOCKER_FILES = ("Dockerfile", "docker-compose.yml", "docker-compose.deploy.yml",
+                       "docker-compose.adecwatts.yml", "docker-compose.adecwatts-privileged.yml",
+                       "docker-compose.mcp39f.yml", "docker-compose.mcp39f-privileged.yml",
+                       "docker-compose.ptp.yml")
+# The PTP container's compose file (ADR 0022 s3), deployed under its own name.
+PTP_FILE = "docker-compose.ptp.yml"
+
+pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+
+
+def stand_in(name: str) -> str:
+    """The content call() gives the clone's docker/``name``: which file a copy is shows."""
+    return f"# stand-in for docker/{name}\n"
+
+
+def stub_calls(tmp_path) -> list[str]:
+    """Every stubbed command call() logged, in order."""
+    log = tmp_path / CALLS_LOG
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_install_docker_sh_is_executable():
+    # The README documents running it as `./install-docker.sh`.
+    assert os.access(INSTALL_DOCKER_SH, os.X_OK), "install-docker.sh is not executable"
+
+
+def test_install_docker_sh_syntax_is_valid():
+    result = subprocess.run(["bash", "-n", str(INSTALL_DOCKER_SH)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def call(tmp_path, statements, env=None, active=(), enabled=(), stdin=subprocess.DEVNULL,
+         containers=()):
+    """Source install-docker.sh with stubs, then run ``statements``.
+
+    Each stub is a script on PATH that prints ``+ <command>``; the docker stub
+    adds ``[DRIVERS=...]``, the value its environment holds, which is what
+    docker compose interpolates into the build. ``systemctl is-active`` and
+    ``is-enabled`` answer instead, for the units in ``active`` and ``enabled``;
+    docker's queries (``ps``, ``inspect``) too, from ``containers``, the
+    host's containers as (name, state) pairs (none by default; ``docker stop``
+    leaves its container ``exited``). ``mktemp`` hands out ``src``, a
+    stand-in for the clone, whose docker/ files hold ``stand_in(name)``. Every
+    stub also logs its call (``stub_calls``). Only PATH and ``env`` reach the
+    script; its standard input is ``stdin``, ``/dev/null`` by default. Returns
+    the completed process, the stubbed commands in order, and ``src``.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = shlex.quote(str(tmp_path / CALLS_LOG))
+    for name in STUBBED:
+        (bin_dir / name).write_text(f'#!/bin/sh\necho "{name} $*" >> {calls}\necho "+ {name} $*"\n')
+    (tmp_path / CONTAINERS).write_text("".join(f"{name} {state}\n" for name, state in containers))
+    write_docker_stub(bin_dir, tmp_path, calls=tmp_path / CALLS_LOG,
+                      containers=tmp_path / CONTAINERS, other="print")
+    (bin_dir / "systemctl").write_text("\n".join([
+        "#!/bin/sh",
+        f'echo "systemctl $*" >> {calls}',
+        'case "$1" in',
+        f'    is-active) case " {" ".join(active)} " in *" $2 "*) echo active ;; *) echo inactive ;; esac ;;',
+        f'    is-enabled) case " {" ".join(enabled)} " in *" $2 "*) echo enabled ;; *) echo disabled ;; esac ;;',
+        '    *) echo "+ systemctl $*" ;;',
+        "esac",
+        "",
+    ]))
+    src = tmp_path / "src"
+    (src / "docker").mkdir(parents=True)
+    for name in SOURCE_DOCKER_FILES:
+        (src / "docker" / name).write_text(stand_in(name))
+    (bin_dir / "mktemp").write_text(
+        f'#!/bin/sh\necho "mktemp $*" >> {calls}\necho {shlex.quote(str(src))}\n')
+    for stub in bin_dir.iterdir():
+        stub.chmod(0o755)
+    script = "\n".join([
+        f"source {shlex.quote(str(INSTALL_DOCKER_SH))}",
+        "require_root() { :; }",
+        statements,
+    ])
+    path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+    # Without a terminal the prompts take their defaults, even when pytest runs
+    # in one. Bounded: a prompt the test did not answer on its terminal fails
+    # the test instead of hanging the suite.
+    result = subprocess.run(["bash", "-c", script], env={"PATH": path, **(env or {})},
+                            stdin=stdin, capture_output=True, text=True, check=False,
+                            timeout=60)
+    commands = [line[2:].strip() for line in result.stdout.splitlines() if line.startswith("+ ")]
+    return result, commands, src
+
+
+class TestDrivers:
+    """DRIVERS selects the submodules fetched and the drivers the image is built with.
+
+    The default, ppk2, fetches and builds what the script did before the image
+    could carry the PicoScope (ADR 0013, addendum A13).
+    """
+
+    def test_its_driver_map_is_the_registry(self, tmp_path):
+        # DRIVER_SUBMODULE restates drivers/registry.py in bash, as install.sh's does.
+        result, _, _ = call(tmp_path, 'for d in "${!DRIVER_SUBMODULE[@]}"; do echo "$d=${DRIVER_SUBMODULE[$d]}"; done')
+        assert result.returncode == 0, result.stderr
+        assert dict(line.split("=") for line in result.stdout.split()) == {
+            name: entry.package for name, entry in DRIVERS.items()}
+
+    @pytest.mark.parametrize(("env", "submodules"), [
+        ({}, "ppk2"), ({"DRIVERS": "ppk2"}, "ppk2"), ({"DRIVERS": "picoscope"}, "picoscope_mso"),
+        ({"DRIVERS": "ppk2,picoscope"}, "ppk2 picoscope_mso"),
+        ({"DRIVERS": "adecwatts"}, "adecwatts"),
+        ({"DRIVERS": "ppk2,picoscope,adecwatts"}, "ppk2 picoscope_mso adecwatts"),
+        ({"DRIVERS": "mcp39f", "PTP_ONLY": "1"}, "mcp39f"),
+        ({"DRIVERS": "mcp39f,ppk2", "PTP_ONLY": "1"}, "mcp39f ppk2"),
+    ], ids=["default", "ppk2", "picoscope", "both", "adecwatts", "all-three", "mcp39f", "mcp39f-mixed"])
+    def test_the_clone_fetches_the_selected_driver_submodules_only(self, tmp_path, env, submodules):
+        result, commands, src = call(tmp_path, "resolve_drivers; fetch_source", env)
+        assert result.returncode == 0, result.stderr
+        assert commands == [
+            f"git clone {REPO_URL} {src}",
+            f"git -C {src} submodule update --init --recursive -- {submodules}",
+        ]
+
+    @pytest.mark.parametrize(("env", "drivers"), [
+        ({}, "ppk2"), ({"DRIVERS": "ppk2,picoscope"}, "ppk2,picoscope"),
+    ], ids=["default", "both"])
+    def test_the_build_receives_the_selected_drivers(self, tmp_path, env, drivers):
+        deploy_dir = tmp_path / "deploy"
+        result, commands, src = call(tmp_path, "main",
+                                     {**env, "MONITORING_DOCKER_DIR": str(deploy_dir)})
+        assert result.returncode == 0, result.stderr
+        compose = f"docker compose -p monitoring -f {deploy_dir}/docker-compose.yml"
+        assert commands == [
+            f"git clone {REPO_URL} {src}",
+            f"git -C {src} submodule update --init --recursive -- "
+            f"{' '.join(DRIVERS[d].package for d in drivers.split(','))}",
+            f"docker compose -f {src}/docker/docker-compose.yml build [DRIVERS={drivers}]",
+            f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+            f"{compose} ps [DRIVERS={drivers}]",
+        ]
+
+    @pytest.mark.parametrize(("drivers", "unknown"), [
+        ("ppk3", "ppk3"), ("PPK2", "PPK2"), ("picoscope_mso", "picoscope_mso"),
+        ("ppk2,PicoScope", "PicoScope"), (",", ""),
+    ])
+    def test_an_unknown_driver_is_refused_before_any_change(self, tmp_path, drivers, unknown):
+        result, commands, _ = call(tmp_path, "main", {"DRIVERS": drivers})
+        assert (result.returncode, commands) == (1, [])
+        refusal = f"[ERROR] Unknown driver '{unknown}' in DRIVERS={drivers} (known: "
+        assert result.stderr.startswith(refusal) and result.stderr.endswith(").\n")
+        # bash lists an associative array's keys in no set order.
+        known = result.stderr[len(refusal):-len(").\n")]
+        assert sorted(known.split()) == ["adecwatts", "mcp39f", "picoscope", "ppk2"]
+
+
+class TestMcp39fDeployment:
+    """MCP39F deployment is no longer deferred: a selection naming mcp39f outside
+    --ptp-only needs its settings (TestMcp39f), refused before any change and the
+    root check without them; a PTP-only install stays available."""
+
+    @pytest.fixture(autouse=True)
+    def copied_installer(self, tmp_path, monkeypatch):
+        copied = tmp_path / "install-docker.sh"
+        shutil.copyfile(INSTALL_DOCKER_SH, copied)
+        monkeypatch.setitem(globals(), "INSTALL_DOCKER_SH", copied)
+
+    @pytest.mark.parametrize("drivers", ["mcp39f", "ppk2,mcp39f", "mcp39f,adecwatts"])
+    @pytest.mark.parametrize("root", [False, True])
+    def test_refused_before_any_side_effect_or_root_check(self, tmp_path, mv2, drivers, root):
+        # Without MCP39F_CONFIG, for it (the MV2's settings given with
+        # adecwatts, whose checks come first), never as a deferred driver.
+        deployment = tmp_path / "deployment"
+        deployment.mkdir()
+        earlier = deployment / ".env"
+        earlier.write_text("unchanged=yes\n")
+        statement = "main" if root else "require_root() { exit 17; }; main"
+        env = {"DRIVERS": drivers, "MONITORING_DOCKER_DIR": str(deployment)}
+        if "adecwatts" in drivers:
+            env.update(ADECWATTS_CONFIG=str(mv2.toml), ADECWATTS_PORT=str(mv2.port))
+        result, commands, _ = call(tmp_path, statement, env)
+        assert (result.returncode, commands) == (1, [])
+        assert _errors(result.stderr) == [MCP39F_NEEDS_CONFIG.format(drivers)]
+        assert "not supported" not in result.stderr and "deferred" not in result.stderr
+        assert earlier.read_text() == "unchanged=yes\n"
+        assert sorted(path.name for path in deployment.iterdir()) == [".env"]
+        log = tmp_path / CALLS_LOG
+        assert not log.exists() or log.read_text() == ""
+
+    @pytest.mark.parametrize("drivers", ["mcp39f", "ppk2,mcp39f"])
+    @pytest.mark.parametrize("how", ["flag", "environment"])
+    def test_a_known_mcp39f_selection_does_not_block_ptp_only(self, tmp_path, drivers, how):
+        deployment = tmp_path / "deployment"
+        env = {"DRIVERS": drivers, "MONITORING_DOCKER_DIR": str(deployment)}
+        if how == "environment":
+            env["PTP_ONLY"] = "1"
+        result, commands, _ = call(tmp_path, "main --ptp-only" if how == "flag" else "main", env)
+        assert result.returncode == 0, result.stderr
+        ups = [command for command in commands if " up -d " in command]
+        assert len(ups) == 1
+        assert str(deployment / "docker-compose.ptp.yml") in ups[0]
+        assert str(deployment / "docker-compose.yml") not in ups[0]
+        assert "not supported" not in result.stderr
+        assert "MONITORING_MCP39F_CONFIG" not in (deployment / ".env").read_text()
+
+
+HOST_UNITS = ["pps-enable.service", "ptp4l-client.service", "phc2sys-client.service"]
+# The places of the PPS/PTP stack install-docker.sh takes (ADR 0016, 0019, 0022).
+STACKS = {"container", "ptp-container", "host", "none"}
+
+
+def _known_stacks(stderr: str, bad: str = "both") -> set[str]:
+    """The values the [ERROR] line refusing the stack ``bad`` lists after its name.
+
+    Its words but "known", "expected", "or", "and": exactly the stacks taken,
+    whichever way they are listed.
+    """
+    line = next(line for line in stderr.splitlines()
+                if line.startswith("[ERROR]") and f"'{bad}'" in line)
+    words = set(re.findall(r"[A-Za-z][A-Za-z_-]*", line.split(f"'{bad}'", 1)[1]))
+    return words - {"known", "expected", "or", "and"}
+
+
+def _asked_stacks(stderr: str) -> list[str] | None:
+    """The stacks the terminal's question lists in its ``[a/b/...]``; None if not asked."""
+    found = re.findall(r"\[([a-z-]+(?:/[a-z-]+)+)\]", stderr)
+    return found[-1].split("/") if found else None
+
+
+def _deploy(tmp_path, src, deploy_dir, project="monitoring", build_from=None, retire=None,
+            stop=None, files=("docker-compose.yml",), drivers="ppk2"):
+    """The commands of a default deployment from ``build_from`` (the clone ``src``).
+
+    ``retire``, then ``stop`` (a ``docker stop``), between the build and ``up
+    -d``; ``files``: the deployment's compose files, in order. Every ``up -d``
+    removes the orphans (ADR 0022 s4): a service no longer in the files, the
+    PTP container's after a move away from it.
+    """
+    compose = f"docker compose -p {project} " + " ".join(
+        f"-f {deploy_dir}/{name}" for name in files)
+    build = f"docker compose -f {build_from or src}/docker/docker-compose.yml build [DRIVERS={drivers}]"
+    clone = [] if build_from else [
+        f"git clone {REPO_URL} {src}",
+        f"git -C {src} submodule update --init --recursive -- "
+        f"{' '.join(DRIVERS[d].package for d in drivers.split(','))}"]
+    return [*clone, build, *([retire] if retire else []), *([stop] if stop else []),
+            f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+            f"{compose} ps [DRIVERS={drivers}]"]
+
+
+def _env_file(deploy_dir) -> dict[str, str]:
+    lines = (deploy_dir / ".env").read_text().splitlines()
+    return dict(line.split("=", 1) for line in lines if not line.startswith("#"))
+
+
+class TestPtpStack:
+    """--ptp (PTP_STACK) puts the whole PPS/PTP stack in the container or on the host (ADR 0016).
+
+    container is the default, the stack the container always ran; host
+    requires the three host units active, and the container runs none of the
+    stack. Never a mix: the container stack retires the host's units.
+    """
+
+    def _main(self, tmp_path, *args, env=None, **kwargs):
+        deploy_dir = tmp_path / "deploy"
+        result, commands, src = call(tmp_path, f"main {' '.join(args)}",
+                                     {"MONITORING_DOCKER_DIR": str(deploy_dir), **(env or {})},
+                                     **kwargs)
+        return result, commands, src, deploy_dir
+
+    def test_the_container_stack_is_the_default(self, tmp_path):
+        result, commands, src, deploy_dir = self._main(tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir)
+        assert _env_file(deploy_dir) == {
+            "COMPOSE_PROJECT_NAME": "monitoring", "MONITORING_IMAGE_NAME": "monitoring-service",
+            "MONITORING_CONTAINER": "monitoring-service", "MONITORING_PTP_STACK": "container"}
+
+    @pytest.mark.parametrize("args", [["--ptp", "host"], ["--ptp=host"]])
+    def test_the_host_stack_runs_on_the_active_host_units(self, tmp_path, args):
+        result, commands, src, deploy_dir = self._main(tmp_path, *args, active=HOST_UNITS)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir)
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "host"
+
+    def test_the_host_stack_is_refused_before_any_change_without_its_units(self, tmp_path):
+        result, commands, _, deploy_dir = self._main(tmp_path, "--ptp", "host",
+                                                     active=HOST_UNITS[:2])
+        assert (result.returncode, commands) == (1, [])
+        assert "not active: phc2sys-client.service" in result.stderr
+        assert "install.sh --ptp host" in result.stderr
+        assert not deploy_dir.exists()
+
+    def test_the_container_stack_beside_host_units_is_refused_without_a_terminal(self, tmp_path):
+        result, commands, _, _ = self._main(tmp_path, enabled=["pps-enable.service"])
+        assert (result.returncode, commands) == (1, [])
+        assert "STOP_HOST_PTP=1" in result.stderr
+
+    def test_the_container_stack_retires_the_host_units_before_it_starts(self, tmp_path):
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, env={"STOP_HOST_PTP": "1"}, active=HOST_UNITS[1:], enabled=HOST_UNITS[:1])
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, retire=(
+            "systemctl disable --now " + " ".join(HOST_UNITS)))
+
+    @pytest.mark.parametrize("args", [["--ptp", "both"], ["--ptp"], ["--bogus"]],
+                             ids=["unknown-stack", "missing-value", "unknown-option"])
+    def test_a_bad_option_is_refused_before_any_change(self, tmp_path, args):
+        result, commands, _, _ = self._main(tmp_path, *args)
+        assert (result.returncode, commands) == (1, [])
+
+    def test_a_terminal_is_asked(self, tmp_path):
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, b"host\n")
+            result, _, _, deploy_dir = self._main(tmp_path, active=HOST_UNITS, stdin=follower)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        assert result.returncode == 0, result.stderr
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "host"
+
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--ptp", "none"], {}), (["--ptp=none"], {}), ([], {"PTP_STACK": "none"}),
+    ], ids=["option", "option-equals", "environment"])
+    def test_no_stack_deploys_beside_the_host_units_untouched(self, tmp_path, args, env):
+        # A host without PPS/PTP (ADR 0019 s6): nothing to mix, so no refusal
+        # without a terminal, and no unit retired.
+        result, commands, src, deploy_dir = self._main(tmp_path, *args, env=env,
+                                                       active=HOST_UNITS, enabled=HOST_UNITS)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir)
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "none"
+
+    @pytest.mark.parametrize(("stack", "queried"), [("none", False), ("container", True)])
+    def test_no_stack_queries_no_unit(self, tmp_path, stack, queried):
+        calls = tmp_path / "systemctl.calls"
+        result, _, _ = call(tmp_path, f'systemctl() {{ echo "$*" >> {calls}; }}; '
+                                      f"PTP_STACK={stack}; check_ptp_stack; "
+                                      'echo "retire=${#RETIRE_HOST_PTP[@]}"')
+        assert result.returncode == 0, result.stderr
+        assert "retire=0" in result.stdout.splitlines()
+        # The container stack's check does query, so the stub would show it.
+        assert calls.exists() == queried
+
+    def test_an_unknown_stack_is_refused_naming_the_known_ones(self, tmp_path):
+        # The four, ptp-container among them (ADR 0022 s4).
+        result, commands, _, deploy_dir = self._main(tmp_path, "--ptp", "both")
+        assert (result.returncode, commands) == (1, [])
+        assert _known_stacks(result.stderr) == STACKS
+        assert not deploy_dir.exists()
+
+    def test_a_terminal_can_answer_none(self, tmp_path):
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, b"none\n")
+            result, commands, src, deploy_dir = self._main(tmp_path, active=HOST_UNITS,
+                                                           enabled=HOST_UNITS, stdin=follower)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir)
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "none"
+
+
+class TestNames:
+    """The image, container and compose project can be named: a test beside a deployment (ADR 0016)."""
+
+    def test_the_names_and_endpoints_reach_compose_and_its_env_file(self, tmp_path):
+        deploy_dir = tmp_path / "deploy"
+        env = {"MONITORING_DOCKER_DIR": str(deploy_dir), "MONITORING_PROJECT": "mon-test",
+               "MONITORING_IMAGE_NAME": "mon-test-image", "MONITORING_CONTAINER": "mon-test",
+               "MONITORING_CONTROL_ADDR": "127.0.0.1:9100",
+               "MONITORING_DATA_ADDR": "127.0.0.1:9101"}
+        result, commands, src = call(tmp_path, "main", env)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, project="mon-test")
+        assert _env_file(deploy_dir) == {
+            "COMPOSE_PROJECT_NAME": "mon-test", "MONITORING_IMAGE_NAME": "mon-test-image",
+            "MONITORING_CONTAINER": "mon-test", "MONITORING_PTP_STACK": "container",
+            "MONITORING_CONTROL_ADDR": "127.0.0.1:9100", "MONITORING_DATA_ADDR": "127.0.0.1:9101"}
+
+    @pytest.mark.parametrize("compose", ["docker-compose.yml", "docker-compose.deploy.yml"])
+    def test_the_compose_files_take_the_names_with_the_earlier_defaults(self, compose):
+        text = (INSTALL_DOCKER_SH.parent / "docker" / compose).read_text()
+        assert "image: ${MONITORING_IMAGE_NAME:-monitoring-service}" in text
+        assert "container_name: ${MONITORING_CONTAINER:-monitoring-service}" in text
+        assert "MONITORING_PTP_STACK=${MONITORING_PTP_STACK:-container}" in text
+
+
+CM4 = "Raspberry Pi Compute Module 4 Rev 1.1"
+CM5 = "Raspberry Pi Compute Module 5 Rev 1.0"
+PI4B = "Raspberry Pi 4 Model B Rev 1.4"
+PI5 = "Raspberry Pi 5 Model B Rev 1.0"
+
+
+def _logical_lines(path: Path) -> list[str]:
+    """``path``'s lines, those continued with a backslash joined."""
+    joined, current = [], ""
+    for line in path.read_text().splitlines():
+        if line.endswith("\\"):
+            current += line[:-1] + " "
+            continue
+        joined.append(current + line)
+        current = ""
+    return joined
+
+
+class TestGpioExtra:
+    """The image's GPIO extra follows the board, as install.sh's does (ADR 0019 s6)."""
+
+    def _resolve(self, tmp_path, model, env):
+        return call(tmp_path, f"board_model() {{ printf %s {shlex.quote(model)}; }}; "
+                              "resolve_gpio_extra; "
+                              """sh -c 'echo "GPIO=${MONITORING_GPIO_EXTRA-unset}"'""", env)[0]
+
+    @pytest.mark.parametrize(("model", "env", "expected"), [
+        (CM4, {}, "cm4"), (CM5, {}, "cm5"), (PI4B, {}, ""), (PI5, {}, ""), ("", {}, ""),
+        (CM4, {"GPIO_EXTRA": ""}, ""), ("", {"GPIO_EXTRA": "cm4"}, "cm4"),
+        (PI4B, {"GPIO_EXTRA": "cm5"}, "cm5"), (CM5, {"GPIO_EXTRA": "cm4"}, "cm4"),
+    ], ids=["cm4", "cm5", "pi4b", "pi5", "no-model", "cm4-given-empty", "given-cm4",
+            "pi4b-given-cm5", "cm5-given-cm4"])
+    def test_the_extra_is_exported_from_the_board_unless_given(self, tmp_path, model, env,
+                                                               expected):
+        # Exported: the sh child, as docker compose, sees it.
+        result = self._resolve(tmp_path, model, env)
+        assert result.returncode == 0, result.stderr
+        assert [line for line in result.stdout.splitlines() if line.startswith("GPIO=")] == [
+            f"GPIO={expected}"]
+
+    @pytest.mark.parametrize("value", ["cm3", "CM4", "pi4", "cm4 ", "none"])
+    def test_another_extra_is_refused(self, tmp_path, value):
+        result = self._resolve(tmp_path, CM4, {"GPIO_EXTRA": value})
+        assert result.returncode == 1
+        assert "GPIO=" not in result.stdout
+
+    def test_another_extra_is_refused_before_any_change(self, tmp_path):
+        result, commands, _ = call(tmp_path, "main", {"GPIO_EXTRA": "cm3",
+                                                      "MONITORING_DOCKER_DIR": str(tmp_path / "d")})
+        assert (result.returncode, commands) == (1, [])
+
+    @pytest.mark.parametrize(("model", "expected"), [(CM4, "cm4"), (CM5, "cm5"), (PI4B, "")],
+                             ids=["cm4", "cm5", "pi4b"])
+    def test_the_build_receives_it(self, tmp_path, model, expected):
+        probe = tmp_path / "probe-bin"
+        probe.mkdir()
+        (probe / "docker").write_text(
+            '#!/bin/sh\necho "+ docker $* [GPIO=${MONITORING_GPIO_EXTRA-unset}]"\n')
+        (probe / "docker").chmod(0o755)
+        result, commands, src = call(tmp_path, f"PATH={probe}:$PATH; "
+                                               f"board_model() {{ printf %s {shlex.quote(model)}; }}; main",
+                                     {"MONITORING_DOCKER_DIR": str(tmp_path / "deploy")})
+        assert result.returncode == 0, result.stderr
+        assert [c for c in commands if c.endswith(f"build [GPIO={expected}]")] == [
+            f"docker compose -f {src}/docker/docker-compose.yml build [GPIO={expected}]"]
+
+    def test_the_dockerfile_builds_the_extra_given_cm4_by_default(self):
+        lines = _logical_lines(INSTALL_DOCKER_SH.parent / "docker" / "Dockerfile")
+        arg = lines.index("ARG GPIO_EXTRA=cm4")
+        run = [i for i, line in enumerate(lines)
+               if line.startswith("RUN ") and "/opt/monitoring/install.sh" in line]
+        assert len(run) == 1
+        # Declared in the stage that runs install.sh: an ARG before its FROM
+        # would reach the RUN empty, an image without the extra.
+        stage = max(i for i, line in enumerate(lines[:run[0]]) if line.startswith("FROM "))
+        assert stage < arg < run[0]
+        assert 'FORCE_EXTRA="${GPIO_EXTRA}"' in lines[run[0]].split()
+        assert "FORCE_EXTRA=cm4" not in lines[run[0]]
+
+    def test_compose_passes_it_cm4_when_unset_empty_when_empty(self):
+        # ${VAR-default}: the default only when unset, so an empty value (no
+        # GPIO extra) reaches the build; ${VAR:-default} would make it cm4.
+        text = (INSTALL_DOCKER_SH.parent / "docker" / "docker-compose.yml").read_text()
+        assert _yaml_block(text, "build", "args").count(
+            "GPIO_EXTRA: ${MONITORING_GPIO_EXTRA-cm4}") == 1
+        assert "${MONITORING_GPIO_EXTRA:-" not in text
+
+
+def _yaml_block(text: str, *keys: str) -> list[str]:
+    """The stripped lines under the nested mapping keys ``keys`` (by indentation)."""
+    lines = text.splitlines()
+    for key in keys:
+        start = next(i for i, line in enumerate(lines) if line.strip() == f"{key}:")
+        indent = len(lines[start]) - len(lines[start].lstrip())
+        block = []
+        for line in lines[start + 1:]:
+            if line.strip() and not line.lstrip().startswith("#") and (
+                    len(line) - len(line.lstrip()) <= indent):
+                break
+            block.append(line)
+        lines = block
+    return [line.strip() for line in lines]
+
+
+class TestRepoUrl:
+    """REPO_URL in the environment is the repository cloned (docker/README.md).
+
+    Unset or set but empty, the GitHub HTTPS URL (TestDrivers, TestPtpStack);
+    with an archive, refused (TestArchive).
+    """
+
+    def test_the_default_url_is_the_github_https_one(self, tmp_path):
+        # The forge moved to GitHub (public repository: HTTPS, no credentials).
+        assert REPO_URL == "https://github.com/icube-inetlab/monitoring.git"
+        # The script's own default, not only this module's constant.
+        result, _, _ = call(tmp_path, 'printf "%s\\n" "${REPO_URL}"')
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "https://github.com/icube-inetlab/monitoring.git\n"
+
+    @pytest.mark.parametrize("env", [
+        {}, {"REPO_URL": ""}, {"REPO_URL": "file://{tmp}/mirror/monitoring.git"}],
+        ids=["default-url", "empty-url", "given-url"])
+    def test_the_ref_is_checked_out_before_the_drivers_submodules(self, tmp_path, env):
+        # REPO_REF is checked out after cloning (docker/README.md); the drivers'
+        # submodules are those that ref pins, so they come after it.
+        env = {key: value.format(tmp=tmp_path) for key, value in env.items()}
+        url = env.get("REPO_URL") or "https://github.com/icube-inetlab/monitoring.git"
+        result, commands, src = call(tmp_path, "resolve_drivers; fetch_source",
+                                     {**env, "REPO_REF": "v1.2", "DRIVERS": "ppk2,picoscope"})
+        assert result.returncode == 0, result.stderr
+        assert commands == [
+            f"git clone {url} {src}",
+            f"git -C {src} checkout v1.2",
+            f"git -C {src} submodule update --init --recursive -- ppk2 picoscope_mso",
+        ]
+
+    @pytest.mark.parametrize("given", [
+        "", "https://github.com/icube-inetlab/monitoring.git",
+        "https://forge.example.org/icube-inetlab/monitoring.git", "https://example.org/m.git"],
+        ids=["set-but-empty", "github", "other-forge", "other-host"])
+    def test_an_archive_never_clones_whatever_the_url(self, tmp_path, given):
+        # --archive replaces the clone (ADR 0016): no git call at all, even
+        # one whose output a command substitution would swallow.
+        archive = _archive(tmp_path)
+        result, _, _ = call(tmp_path, f"main --archive {archive}",
+                            {"REPO_URL": given, "MONITORING_DOCKER_DIR": str(tmp_path / "deploy")})
+        assert [c for c in stub_calls(tmp_path) if c.split()[0] == "git"] == [], result.stderr
+
+    @pytest.mark.parametrize("given", ["https://github.com/icube-inetlab/monitoring.git", ""],
+                             ids=["the-default", "set-but-empty"])
+    def test_an_explicit_url_is_refused_with_an_archive_even_the_default_one(self, tmp_path, given):
+        # Refused when set, whatever its value, empty included (docker/README.md:
+        # ARCHIVE is "refused with REPO_URL or REPO_REF"; set counts as given).
+        archive = _archive(tmp_path)
+        result, commands, _ = call(tmp_path, f"main --archive {archive}", {"REPO_URL": given})
+        assert (result.returncode, commands) == (1, [])
+        assert "cannot be given with an archive" in result.stderr
+
+    @pytest.mark.parametrize("env", [{}, {"REPO_URL": ""}], ids=["unset", "set-but-empty"])
+    def test_without_a_url_the_github_one_is_cloned(self, tmp_path, env):
+        deploy_dir = tmp_path / "deploy"
+        result, commands, src = call(tmp_path, "main",
+                                     {**env, "MONITORING_DOCKER_DIR": str(deploy_dir)})
+        assert result.returncode == 0, result.stderr
+        assert commands == [
+            f"git clone https://github.com/icube-inetlab/monitoring.git {src}",
+            f"git -C {src} submodule update --init --recursive -- ppk2",
+            *_deploy(tmp_path, src, deploy_dir)[2:]]
+
+    @pytest.mark.parametrize("given", [
+        # As the ADR 0013 bench runs did: a local mirror, over the default host.
+        "file://{tmp}/mirror/monitoring.git",
+        "{tmp}/mirror/monitoring.git",
+        # Another host, as given.
+        "https://example.org/monitoring.git",
+    ], ids=["file-url", "path", "other-host"])
+    def test_the_environment_selects_the_repository_cloned(self, tmp_path, given):
+        mirror = given.format(tmp=tmp_path)
+        deploy_dir = tmp_path / "deploy"
+        result, commands, src = call(tmp_path, "main",
+                                     {"REPO_URL": mirror, "MONITORING_DOCKER_DIR": str(deploy_dir)})
+        assert result.returncode == 0, result.stderr
+        assert commands == [f"git clone {mirror} {src}", *_deploy(tmp_path, src, deploy_dir)[1:]]
+
+    def test_the_drivers_submodules_come_from_the_given_clone(self, tmp_path):
+        # Their relative .gitmodules URLs resolve against the clone given.
+        mirror = f"file://{tmp_path}/mirror/monitoring.git"
+        result, commands, src = call(tmp_path, "resolve_drivers; fetch_source",
+                                     {"REPO_URL": mirror, "DRIVERS": "ppk2,mcp39f"})
+        assert result.returncode == 0, result.stderr
+        assert commands == [
+            f"git clone {mirror} {src}",
+            f"git -C {src} submodule update --init --recursive -- ppk2 mcp39f",
+        ]
+
+
+def _archive(tmp_path, *, docker=True, drivers=("ppk2",)) -> Path:
+    """A .tar.gz holding monitoring/ with monitor.py, docker/ and ``drivers``' submodules."""
+    import tarfile
+    root = tmp_path / "packed" / "monitoring"
+    (root / "docker").mkdir(parents=True)
+    (root / "monitor.py").write_text("# monitor\n")
+    if docker:
+        for name in ("Dockerfile", "docker-compose.yml", "docker-compose.deploy.yml"):
+            (root / "docker" / name).touch()
+    for driver in drivers:
+        (root / DRIVERS[driver].package).mkdir()
+        (root / DRIVERS[driver].package / "driver.py").write_text("# driver\n")
+    archive = tmp_path / "m.tar.gz"
+    with tarfile.open(archive, "w:gz") as packed:
+        packed.add(root, "monitoring")
+    return archive
+
+
+class TestArchive:
+    """--archive (ARCHIVE) builds from an archive instead of a clone (ADR 0016)."""
+
+    def test_the_image_is_built_from_the_unpacked_archive(self, tmp_path):
+        archive = _archive(tmp_path)
+        deploy_dir = tmp_path / "deploy"
+        result, commands, src = call(tmp_path, f"main --archive {archive}",
+                                     {"MONITORING_DOCKER_DIR": str(deploy_dir)})
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir,
+                                   build_from=src / "tree" / "monitoring")
+
+    @pytest.mark.parametrize(("env", "message"), [
+        ({"REPO_REF": "main"}, "cannot be given with an archive"),
+        ({"REPO_URL": "https://example.org/m.git"}, "cannot be given with an archive"),
+        ({"DRIVERS": "picoscope"}, "lacks the picoscope_mso driver"),
+    ], ids=["repo-ref", "repo-url", "missing-driver"])
+    def test_a_conflicting_or_incomplete_archive_is_refused(self, tmp_path, env, message):
+        archive = _archive(tmp_path)
+        result, commands, _ = call(tmp_path, f"main --archive {archive}", env)
+        assert (result.returncode, commands) == (1, [])
+        assert message in result.stderr
+
+    def test_an_archive_without_the_docker_support_is_refused(self, tmp_path):
+        archive = _archive(tmp_path, docker=False)
+        result, commands, _ = call(tmp_path, f"ARCHIVE={archive}; resolve_drivers; fetch_source")
+        assert (result.returncode, commands) == (1, [])
+        assert "does not contain the Docker support" in result.stderr
+
+
+# ------------------------------------------------------ the Adecwatts MV2 ----
+
+# The two overrides (ADR 0021 s7, docker/README.md "An Adecwatts MV2 host").
+MV2_ALONE = "docker-compose.adecwatts.yml"
+MV2_BESIDE = "docker-compose.adecwatts-privileged.yml"
+ENV_COMMENT = "# Written by install-docker.sh; docker compose reads it from this directory."
+
+
+@dataclass
+class Mv2:
+    """The host's Adecwatts TOML and the MV2's port, as a test host has them."""
+
+    toml: Path
+    content: bytes
+    port: Path
+
+    def env(self, drivers: str) -> dict[str, str]:
+        return {"DRIVERS": drivers, "ADECWATTS_CONFIG": str(self.toml),
+                "ADECWATTS_PORT": str(self.port)}
+
+
+@pytest.fixture
+def mv2(tmp_path) -> Mv2:
+    """A readable TOML, and a /dev/serial/by-id-like link to /dev/null, a character device."""
+    assert stat.S_ISCHR(os.stat("/dev/null").st_mode)
+    toml = tmp_path / "host" / "bench.toml"
+    toml.parent.mkdir()
+    content = b'# the bench\'s MV2\n[device]\nport = "/dev/serial/by-id/usb-mv2"\n'
+    toml.write_bytes(content)
+    port = tmp_path / "serial" / "by-id" / "usb-Silicon_Labs_CP2102_USB_to_UART_Bridge-if00-port0"
+    port.parent.mkdir(parents=True)
+    port.symlink_to("/dev/null")
+    return Mv2(toml, content, port)
+
+
+def _probe_docker(tmp_path, deploy_dir) -> str:
+    """Statements putting first on PATH a docker stub that behaves as call()'s (its
+    container table included), and also copies the deployment directory as the
+    first ``up`` finds it into ``at-up``, and logs
+    ``<args>|<ADECWATTS_PORT>|<MCP39F_PORT>`` per run (``docker-env.log``)."""
+    probe = tmp_path / "probe-bin"
+    probe.mkdir()
+    write_docker_stub(probe, probe, calls=tmp_path / CALLS_LOG, containers=tmp_path / CONTAINERS,
+                      other="print", env_log=tmp_path / "docker-env.log",
+                      snapshot=[deploy_dir, tmp_path / "at-up"])
+    return f"PATH={shlex.quote(str(probe))}:$PATH; "
+
+
+def _tree(directory: Path) -> dict[str, bytes]:
+    """``directory``'s entries and their contents; a symbolic link shows as one."""
+    return {entry.name: b"<symlink>" if entry.is_symlink() else entry.read_bytes()
+            for entry in sorted(directory.iterdir())}
+
+
+def _changes(tmp_path) -> list[str]:
+    """The stubbed calls but systemctl's read-only queries: any docker, git, curl or
+    apt call, a unit change, a temporary directory."""
+    return [command for command in stub_calls(tmp_path)
+            if command.split()[:2] not in (["systemctl", "is-active"], ["systemctl", "is-enabled"])]
+
+
+def _down_hints(stdout: str) -> list[list[str]]:
+    """The words of each printed line that ends with ``down`` (the hint)."""
+    return [line.split() for line in stdout.splitlines() if line.rstrip().endswith(" down")]
+
+
+def _ports_seen(tmp_path, variable: str = "ADECWATTS_PORT") -> dict[str, str]:
+    """The ``variable`` (ADECWATTS_PORT or MCP39F_PORT) each deployment compose run
+    (``-p ...``) saw, by its last word; ``unset`` when not in its environment."""
+    log = tmp_path / "docker-env.log"
+    seen = {}
+    for line in log.read_text().splitlines() if log.exists() else []:
+        args, adecwatts, mcp39f = line.rsplit("|", 2)
+        if args.startswith("compose -p "):
+            words = args.split()
+            seen["up" if "up" in words else words[-1]] = {
+                "ADECWATTS_PORT": adecwatts, "MCP39F_PORT": mcp39f}[variable]
+    return seen
+
+
+class TestAdecwatts:
+    """DRIVERS with adecwatts: its TOML and port, and its compose override (ADR 0021 s7).
+
+    docker/README.md, "An Adecwatts MV2 host", and the script's header:
+    ADECWATTS_CONFIG and ADECWATTS_PORT are required with adecwatts and refused
+    without it, both before any change. The MV2 alone deploys
+    docker-compose.adecwatts.yml (unprivileged: the PPS/PTP stack none by
+    default, host accepted, container refused); beside another driver
+    docker-compose.adecwatts-privileged.yml, the stack chosen as before. The
+    override and the TOML (as adecwatts.toml) are copied beside the manifest
+    before ``up -d``, named in the .env (COMPOSE_FILE, ADECWATTS_PORT) and in
+    every compose command.
+    """
+
+    def _main(self, tmp_path, *args, env=None, **kwargs):
+        deploy_dir = tmp_path / "deploy"
+        result, commands, src = call(
+            tmp_path, _probe_docker(tmp_path, deploy_dir) + f"main {shlex.join(args)}",
+            {"MONITORING_DOCKER_DIR": str(deploy_dir), **(env or {})}, **kwargs)
+        return result, commands, src, deploy_dir
+
+    def _refused_before_any_change(self, tmp_path, result, commands, deploy_dir):
+        assert (result.returncode, commands) == (1, []), result.stderr
+        assert _changes(tmp_path) == []
+        assert not deploy_dir.exists()
+        assert not (tmp_path / "at-up").exists()
+
+    def _assert_deployed(self, tmp_path, result, commands, deploy_dir, mv2, override, stack,
+                         drivers, ptp=False):
+        # ``ptp``: the PTP container's file too, after the override (ADR 0022 s4).
+        assert result.returncode == 0, result.stderr
+        names = ["docker-compose.yml", override, *([PTP_FILE] if ptp else [])]
+        files = [word for name in names for word in ("-f", f"{deploy_dir}/{name}")]
+        compose = f"docker compose -p monitoring {' '.join(files)}"
+        assert [command for command in commands if command.startswith("docker compose -p")] == [
+            f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+            f"{compose} ps [DRIVERS={drivers}]"]
+        assert commands[-2:] == [f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+                                 f"{compose} ps [DRIVERS={drivers}]"]
+        env_lines = (deploy_dir / ".env").read_text().splitlines()
+        assert env_lines[0] == ENV_COMMENT
+        assert sorted(env_lines[1:]) == sorted([
+            "COMPOSE_PROJECT_NAME=monitoring", "MONITORING_IMAGE_NAME=monitoring-service",
+            "MONITORING_CONTAINER=monitoring-service", f"MONITORING_PTP_STACK={stack}",
+            f"COMPOSE_FILE={':'.join(names)}", f"ADECWATTS_PORT={mv2.port}"])
+        tree = _tree(deploy_dir)
+        # The manifest as docker-compose.yml, the override under its own name,
+        # the TOML's content (a copy, not a link) as adecwatts.toml.
+        assert tree == {
+            ".env": (deploy_dir / ".env").read_bytes(),
+            "adecwatts.toml": mv2.content,
+            "docker-compose.yml": stand_in("docker-compose.deploy.yml").encode(),
+            override: stand_in(override).encode(),
+            **({PTP_FILE: stand_in(PTP_FILE).encode()} if ptp else {})}
+        # All of it in place when `up -d` ran.
+        assert _tree(tmp_path / "at-up") == tree
+        # Exported: compose interpolates it into the override.
+        assert _ports_seen(tmp_path) == {"up": str(mv2.port), "ps": str(mv2.port)}
+        assert _down_hints(result.stdout) == [
+            ["[INFO]", "docker", "compose", "-p", "monitoring", *files, "down"]]
+
+    # ---- without adecwatts
+
+    @pytest.mark.parametrize("given", ["config", "port", "both"])
+    @pytest.mark.parametrize("drivers", [None, "ppk2", "picoscope", "ppk2,picoscope"],
+                             ids=["default", "ppk2", "picoscope", "ppk2-picoscope"])
+    def test_its_settings_without_the_driver_are_refused_before_any_change(self, tmp_path, mv2,
+                                                                           drivers, given):
+        # Valid settings: refused for the driver they lack, not for themselves.
+        env = {} if drivers is None else {"DRIVERS": drivers}
+        if given in ("config", "both"):
+            env["ADECWATTS_CONFIG"] = str(mv2.toml)
+        if given in ("port", "both"):
+            env["ADECWATTS_PORT"] = str(mv2.port)
+        result, commands, _, deploy_dir = self._main(tmp_path, env=env)
+        self._refused_before_any_change(tmp_path, result, commands, deploy_dir)
+        assert "apply with the adecwatts driver only" in result.stderr
+
+    @pytest.mark.parametrize(("drivers", "submodules"), [
+        (None, "ppk2"), ("ppk2,picoscope", "ppk2 picoscope_mso"),
+    ], ids=["default", "ppk2-picoscope"])
+    def test_without_it_the_deployment_is_the_earlier_one(self, tmp_path, drivers, submodules):
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, env={} if drivers is None else {"DRIVERS": drivers})
+        assert result.returncode == 0, result.stderr
+        built = drivers or "ppk2"
+        compose = f"docker compose -p monitoring -f {deploy_dir}/docker-compose.yml"
+        assert commands == [
+            f"git clone {REPO_URL} {src}",
+            f"git -C {src} submodule update --init --recursive -- {submodules}",
+            f"docker compose -f {src}/docker/docker-compose.yml build [DRIVERS={built}]",
+            f"{compose} up -d --remove-orphans [DRIVERS={built}]",
+            f"{compose} ps [DRIVERS={built}]"]
+        assert (deploy_dir / ".env").read_text() == "\n".join([
+            ENV_COMMENT, "COMPOSE_PROJECT_NAME=monitoring",
+            "MONITORING_IMAGE_NAME=monitoring-service", "MONITORING_CONTAINER=monitoring-service",
+            "MONITORING_PTP_STACK=container", ""])
+        tree = _tree(deploy_dir)
+        assert tree == {".env": (deploy_dir / ".env").read_bytes(),
+                        "docker-compose.yml": stand_in("docker-compose.deploy.yml").encode()}
+        assert _tree(tmp_path / "at-up") == tree
+        assert _down_hints(result.stdout) == [
+            ["[INFO]", "docker", "compose", "-p", "monitoring", "-f",
+             f"{deploy_dir}/docker-compose.yml", "down"]]
+
+    @pytest.mark.parametrize("empty", [("ADECWATTS_CONFIG",), ("ADECWATTS_PORT",),
+                                       ("ADECWATTS_CONFIG", "ADECWATTS_PORT")],
+                             ids=["config", "port", "both"])
+    @pytest.mark.parametrize("drivers", [None, "ppk2"], ids=["default", "ppk2"])
+    def test_without_it_a_setting_set_but_empty_counts_as_unset(self, tmp_path, drivers, empty):
+        # Set but empty is unset (as setup.sh, which never passes an empty one):
+        # not refused, and the earlier deployment, no Adecwatts line in its .env.
+        env = {name: "" for name in empty}
+        if drivers is not None:
+            env["DRIVERS"] = drivers
+        result, commands, src, deploy_dir = self._main(tmp_path, env=env)
+        assert result.returncode == 0, result.stderr
+        assert "adecwatts" not in result.stderr.lower()
+        assert commands == _deploy(tmp_path, src, deploy_dir)
+        assert (deploy_dir / ".env").read_text() == "\n".join([
+            ENV_COMMENT, "COMPOSE_PROJECT_NAME=monitoring",
+            "MONITORING_IMAGE_NAME=monitoring-service", "MONITORING_CONTAINER=monitoring-service",
+            "MONITORING_PTP_STACK=container", ""])
+        assert _tree(deploy_dir) == {
+            ".env": (deploy_dir / ".env").read_bytes(),
+            "docker-compose.yml": stand_in("docker-compose.deploy.yml").encode()}
+
+    def test_the_call_log_sees_calls_whose_output_is_swallowed(self, tmp_path):
+        # The positive control of the "before any change" checks: a deployment
+        # shows docker's --version and compose's version calls, which the
+        # command list misses (command substitution, /dev/null).
+        result, commands, _, _ = self._main(tmp_path)
+        assert result.returncode == 0, result.stderr
+        changes = _changes(tmp_path)
+        assert "docker --version" in changes and "docker compose version" in changes
+        assert "docker --version" not in commands and "docker compose version" not in commands
+
+    # ---- with adecwatts: its settings
+
+    @pytest.mark.parametrize("config", [
+        "unset", "empty", "directory", "directory-with-a-space", "missing",
+        pytest.param("unreadable", marks=pytest.mark.skipif(
+            os.geteuid() == 0, reason="root reads a file whatever its mode")),
+    ])
+    @pytest.mark.parametrize("drivers", ["adecwatts", "ppk2,adecwatts"])
+    def test_a_config_that_is_not_a_readable_file_is_refused_before_any_change(
+            self, tmp_path, mv2, drivers, config):
+        env = mv2.env(drivers)
+        if config == "unset":
+            del env["ADECWATTS_CONFIG"]
+        elif config == "empty":
+            env["ADECWATTS_CONFIG"] = ""
+        elif config == "directory":
+            env["ADECWATTS_CONFIG"] = str(mv2.toml.parent)
+        elif config == "directory-with-a-space":
+            # One word, as setup.sh passes it: a test word-split would pass it.
+            (tmp_path / "my benches").mkdir()
+            env["ADECWATTS_CONFIG"] = str(tmp_path / "my benches")
+        elif config == "missing":
+            env["ADECWATTS_CONFIG"] = str(mv2.toml.parent / "missing.toml")
+        else:
+            mv2.toml.chmod(0)
+        result, commands, _, deploy_dir = self._main(tmp_path, env=env)
+        self._refused_before_any_change(tmp_path, result, commands, deploy_dir)
+        assert "ADECWATTS_CONFIG" in result.stderr
+        # The port is fine: the refusal names the setting at fault only.
+        assert "ADECWATTS_PORT" not in result.stderr
+
+    @pytest.mark.parametrize("port", [
+        "unset", "empty", "missing", "regular-file", "directory", "link-to-a-file",
+        "dangling-link"])
+    @pytest.mark.parametrize("drivers", ["adecwatts", "ppk2,adecwatts"])
+    def test_a_port_that_is_not_a_character_device_is_refused_before_any_change(
+            self, tmp_path, mv2, drivers, port):
+        env = mv2.env(drivers)
+        regular = tmp_path / "ttyUSB-file"
+        regular.write_text("not a device\n")
+        by_id = mv2.port.parent
+        values = {"empty": "", "missing": str(by_id / "usb-unplugged-if00-port0"),
+                  "regular-file": str(regular), "directory": str(by_id)}
+        if port == "link-to-a-file":
+            (by_id / "usb-file-link").symlink_to(regular)
+            values[port] = str(by_id / "usb-file-link")
+        elif port == "dangling-link":
+            (by_id / "usb-gone").symlink_to(tmp_path / "ttyUSB-gone")
+            values[port] = str(by_id / "usb-gone")
+        if port == "unset":
+            del env["ADECWATTS_PORT"]
+        else:
+            env["ADECWATTS_PORT"] = values[port]
+        result, commands, _, deploy_dir = self._main(tmp_path, env=env)
+        self._refused_before_any_change(tmp_path, result, commands, deploy_dir)
+        assert "ADECWATTS_PORT" in result.stderr
+        assert "ADECWATTS_CONFIG" not in result.stderr
+
+    def test_neither_given_is_refused_before_any_change(self, tmp_path):
+        result, commands, _, deploy_dir = self._main(tmp_path, env={"DRIVERS": "adecwatts"})
+        self._refused_before_any_change(tmp_path, result, commands, deploy_dir)
+        assert "ADECWATTS_" in result.stderr
+
+    @pytest.mark.parametrize("device", ["character-device", "link-to-it"])
+    def test_the_port_is_a_character_device_or_a_link_to_one(self, tmp_path, mv2, device):
+        # Kept as given in the .env, a /dev/serial/by-id link included, not
+        # resolved: the container maps it at the same path, as the TOML names it.
+        if device == "character-device":
+            mv2.port = Path("/dev/null")
+        result, _, _, deploy_dir = self._main(tmp_path, env=mv2.env("adecwatts"))
+        assert result.returncode == 0, result.stderr
+        assert _env_file(deploy_dir)["ADECWATTS_PORT"] == str(mv2.port)
+
+    # ---- the MV2 alone
+
+    @pytest.mark.parametrize("drivers", ["adecwatts", "adecwatts,adecwatts"])
+    def test_the_mv2_alone_deploys_the_unprivileged_override(self, tmp_path, mv2, drivers):
+        result, commands, src, deploy_dir = self._main(tmp_path, env=mv2.env(drivers))
+        self._assert_deployed(tmp_path, result, commands, deploy_dir, mv2, MV2_ALONE, "none",
+                              drivers)
+        if drivers == "adecwatts":
+            assert commands[:3] == [
+                f"git clone {REPO_URL} {src}",
+                f"git -C {src} submodule update --init --recursive -- adecwatts",
+                f"docker compose -f {src}/docker/docker-compose.yml build [DRIVERS=adecwatts]"]
+            assert len(commands) == 5
+
+    @pytest.mark.parametrize(("args", "env", "stack"), [
+        ([], {}, "none"), ([], {"PTP_STACK": ""}, "none"), (["--ptp", "none"], {}, "none"),
+        ([], {"PTP_STACK": "none"}, "none"), (["--ptp", "host"], {}, "host"),
+        (["--ptp=host"], {}, "host"), ([], {"PTP_STACK": "host"}, "host"),
+    ], ids=["unset", "empty", "option-none", "env-none", "option-host", "option-equals-host",
+            "env-host"])
+    def test_the_mv2_alone_runs_no_stack_by_default_or_the_hosts(self, tmp_path, mv2, args, env,
+                                                                  stack):
+        # The host's three units active and enabled, no terminal: none and host
+        # deploy beside them, neither refused nor retired.
+        result, commands, _, deploy_dir = self._main(
+            tmp_path, *args, env={**mv2.env("adecwatts"), **env},
+            active=HOST_UNITS, enabled=HOST_UNITS)
+        assert result.returncode == 0, result.stderr
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == stack
+        assert not [command for command in commands if command.startswith("systemctl")]
+
+    @pytest.mark.parametrize("args", [["--ptp", "host"], ["--ptp=host"]])
+    @pytest.mark.parametrize("active", [[], HOST_UNITS[:2]], ids=["none-active", "two-active"])
+    def test_the_mv2_alone_keeps_the_host_stack_s_check(self, tmp_path, mv2, active, args):
+        # host is accepted as it always was: on the host's three units active
+        # only (ADR 0016), refused before any change otherwise.
+        result, commands, _, deploy_dir = self._main(tmp_path, *args, env=mv2.env("adecwatts"),
+                                                     active=active)
+        self._refused_before_any_change(tmp_path, result, commands, deploy_dir)
+        assert "not active: " in result.stderr
+        assert "install.sh --ptp host" in result.stderr
+
+    def test_a_toml_path_with_a_space_is_copied(self, tmp_path, mv2):
+        # setup.sh passes such a path as one word (test_setup_sh.MV2_SETTINGS).
+        spaced = tmp_path / "my bench" / "mv2 bench.toml"
+        spaced.parent.mkdir()
+        shutil.copy(mv2.toml, spaced)
+        mv2.toml = spaced
+        result, commands, _, deploy_dir = self._main(tmp_path, env=mv2.env("adecwatts"))
+        self._assert_deployed(tmp_path, result, commands, deploy_dir, mv2, MV2_ALONE, "none",
+                              "adecwatts")
+
+    def test_the_mv2_alone_asks_no_stack_on_a_terminal(self, tmp_path, mv2):
+        # An answer waits on the terminal: asked, it would give host.
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, b"host\n")
+            result, _, _, deploy_dir = self._main(tmp_path, env=mv2.env("adecwatts"),
+                                                  active=HOST_UNITS, stdin=follower)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        assert result.returncode == 0, result.stderr
+        assert "[container/host/none]" not in result.stderr
+        assert _asked_stacks(result.stderr) is None, result.stderr
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "none"
+
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--ptp", "container"], {}), (["--ptp=container"], {}), ([], {"PTP_STACK": "container"}),
+    ], ids=["option", "option-equals", "environment"])
+    @pytest.mark.parametrize("drivers", ["adecwatts", "adecwatts,adecwatts"])
+    def test_the_mv2_alone_refuses_the_container_stack_before_any_change(self, tmp_path, mv2,
+                                                                         drivers, args, env):
+        result, commands, _, deploy_dir = self._main(tmp_path, *args,
+                                                     env={**mv2.env(drivers), **env})
+        self._refused_before_any_change(tmp_path, result, commands, deploy_dir)
+        assert "[ERROR]" in result.stderr
+
+    # ---- beside another driver
+
+    @pytest.mark.parametrize(("drivers", "submodules"), [
+        ("ppk2,adecwatts", "ppk2 adecwatts"), ("adecwatts,picoscope", "adecwatts picoscope_mso"),
+        ("ppk2,picoscope,adecwatts", "ppk2 picoscope_mso adecwatts"),
+    ], ids=["ppk2", "picoscope-after", "all-three"])
+    def test_beside_another_driver_the_privileged_override_and_the_container_stack(
+            self, tmp_path, mv2, drivers, submodules):
+        result, commands, src, deploy_dir = self._main(tmp_path, env=mv2.env(drivers))
+        self._assert_deployed(tmp_path, result, commands, deploy_dir, mv2, MV2_BESIDE,
+                              "container", drivers)
+        assert commands[:3] == [
+            f"git clone {REPO_URL} {src}",
+            f"git -C {src} submodule update --init --recursive -- {submodules}",
+            f"docker compose -f {src}/docker/docker-compose.yml build [DRIVERS={drivers}]"]
+        assert len(commands) == 5
+
+    @pytest.mark.parametrize(("args", "env", "stack"), [
+        (["--ptp", "container"], {}, "container"), ([], {"PTP_STACK": "container"}, "container"),
+        (["--ptp", "none"], {}, "none"),
+    ], ids=["option-container", "env-container", "option-none"])
+    def test_beside_another_driver_the_stack_is_chosen_as_before(self, tmp_path, mv2, args, env,
+                                                                 stack):
+        result, _, _, deploy_dir = self._main(tmp_path, *args,
+                                              env={**mv2.env("ppk2,adecwatts"), **env})
+        assert result.returncode == 0, result.stderr
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == stack
+        assert _env_file(deploy_dir)["COMPOSE_FILE"] == f"docker-compose.yml:{MV2_BESIDE}"
+
+    def test_beside_another_driver_a_terminal_is_asked(self, tmp_path, mv2):
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, b"host\n")
+            result, _, _, deploy_dir = self._main(tmp_path, env=mv2.env("ppk2,adecwatts"),
+                                                  active=HOST_UNITS, stdin=follower)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        assert result.returncode == 0, result.stderr
+        # The question lists the four places, ptp-container among them (ADR
+        # 0022 s4; before, "[container/host/none]").
+        assert set(_asked_stacks(result.stderr)) == STACKS, result.stderr
+        assert len(_asked_stacks(result.stderr)) == 4
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "host"
+
+    def test_beside_another_driver_the_container_stack_beside_host_units_is_refused(
+            self, tmp_path, mv2):
+        # As before: no terminal, the host's units in use, no STOP_HOST_PTP.
+        result, commands, _, deploy_dir = self._main(tmp_path, env=mv2.env("ppk2,adecwatts"),
+                                                     enabled=["pps-enable.service"])
+        self._refused_before_any_change(tmp_path, result, commands, deploy_dir)
+        assert "STOP_HOST_PTP=1" in result.stderr
+
+
+# ------------------------------------------------- the PTP container ----
+
+class TestDockerStub:
+    """docker_stub_support's docker answers as the real CLI does (Docker 29.7).
+
+    The control of the stop-before-up checks: a name filter is a search, so
+    only an anchored one tells the monitoring container from the PTP one.
+    """
+
+    def _docker(self, tmp_path, *args, containers=()):
+        result, _, _ = call(tmp_path, f"docker {shlex.join(args)}", containers=containers)
+        return result
+
+    TABLE = [("monitoring-service", "running"), ("monitoring-service-ptp", "running"),
+             ("old", "exited")]
+
+    @pytest.mark.parametrize(("args", "out"), [
+        (["ps", "--format", "{{.Names}}"], ["monitoring-service", "monitoring-service-ptp"]),
+        (["ps", "-a", "--format", "{{.Names}} {{.State}}"],
+         ["monitoring-service running", "monitoring-service-ptp running", "old exited"]),
+        (["ps", "--filter", "name=monitoring-service", "--format", "{{.Names}}"],
+         ["monitoring-service", "monitoring-service-ptp"]),
+        (["ps", "--filter", "name=^monitoring-service$", "--format", "{{.Names}}"],
+         ["monitoring-service"]),
+        (["ps", "--filter", "name=^/monitoring-service$", "--format", "{{.Names}}"],
+         ["monitoring-service"]),
+        (["ps", "--filter", "status=exited", "--format", "{{.Names}}"], ["old"]),
+        (["container", "ls", "-a", "--filter", "name=old", "--filter", "status=running",
+          "--format", "{{.Names}}"], []),
+        (["inspect", "-f", "{{.State.Running}}", "monitoring-service"], ["true"]),
+        (["container", "inspect", "--format", "{{.State.Status}}", "old"], ["exited"]),
+    ], ids=["running", "all", "name-searched", "name-anchored", "name-with-slash",
+            "status-lists-stopped", "filters-anded", "inspect-running", "inspect-status"])
+    def test_queries(self, tmp_path, args, out):
+        result = self._docker(tmp_path, *args, containers=self.TABLE)
+        assert (result.returncode, result.stdout.splitlines()) == (0, out), result.stderr
+        assert stub_calls(tmp_path) == [f"docker {' '.join(args)}"]
+
+    def test_a_missing_container_and_an_unknown_flag_fail(self, tmp_path):
+        missing = self._docker(tmp_path, "inspect", "-f", "{{.State.Running}}", "gone")
+        assert (missing.returncode, missing.stdout) == (1, "\n")
+        assert "no such object: gone" in missing.stderr
+        second = tmp_path / "second"
+        second.mkdir()
+        assert self._docker(second, "ps", "--bogus").returncode == 125
+
+    def test_a_change_is_traced_and_stop_leaves_the_container_exited(self, tmp_path):
+        result, commands, _ = call(tmp_path, "docker stop monitoring-service; "
+                                             "docker ps -a --format '{{.Names}} {{.State}}'",
+                                   {"DRIVERS": "ppk2"}, containers=self.TABLE[:1])
+        assert result.returncode == 0, result.stderr
+        assert commands == ["docker stop monitoring-service [DRIVERS=ppk2]"]
+        assert "monitoring-service exited" in result.stdout.splitlines()
+
+
+def _old_deployment(deploy_dir: Path, stack: str | None, container: str = "monitoring-service",
+                    project: str = "monitoring", extra: tuple[str, ...] = ()) -> dict[str, bytes]:
+    """A deployment directory an earlier run left: its manifest and the .env it wrote,
+    recording ``stack`` (no MONITORING_PTP_STACK line when None); its tree."""
+    deploy_dir.mkdir(parents=True)
+    (deploy_dir / "docker-compose.yml").write_text("# the earlier manifest\n")
+    lines = [ENV_COMMENT, f"COMPOSE_PROJECT_NAME={project}",
+             "MONITORING_IMAGE_NAME=monitoring-service", f"MONITORING_CONTAINER={container}",
+             *([f"MONITORING_PTP_STACK={stack}"] if stack is not None else []), *extra]
+    (deploy_dir / ".env").write_text("\n".join(lines) + "\n")
+    return _tree(deploy_dir)
+
+
+class TestPtpContainer:
+    """--ptp ptp-container: the stack in a container of its own, beside the service's (ADR 0022 s4).
+
+    Taken as an option, PTP_STACK or the terminal's answer; the host's units in
+    use retired under container's rule (consent on a terminal, STOP_HOST_PTP=1
+    without one, refused otherwise before any change); accepted with the MV2
+    alone. Deployed: docker-compose.ptp.yml beside the manifest, after the
+    Adecwatts override if any, in that order in ``up -d`` and the .env's
+    COMPOSE_FILE; every ``up -d`` removes the orphans. A deployment in place
+    whose .env (read before it is rewritten) records the container's stack has
+    that container stopped, when it runs, after the build and the units'
+    retirement and before ``up -d``: two stacks never run at once.
+    """
+
+    def _main(self, tmp_path, *args, env=None, root=True, **kwargs):
+        deploy_dir = tmp_path / "deploy"
+        refuse = ('require_root() { echo "[ERROR] This script must be run as root (sudo) on Linux." >&2; '
+                  "exit 1; }; ")
+        result, commands, src = call(
+            tmp_path, _probe_docker(tmp_path, deploy_dir) + ("" if root else refuse)
+            + f"main {shlex.join(args)}",
+            {"MONITORING_DOCKER_DIR": str(deploy_dir), **(env or {})}, **kwargs)
+        return result, commands, src, deploy_dir
+
+    @staticmethod
+    def _refused(tmp_path, result, commands, deploy_dir, before=None):
+        """Refused before any change: no docker or systemctl call (but the units'
+        queries), the deployment directory as it was (absent when ``before`` is None)."""
+        assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
+        assert _changes(tmp_path) == []
+        if before is None:
+            assert not deploy_dir.exists()
+        else:
+            assert _tree(deploy_dir) == before
+        assert not (tmp_path / "at-up").exists()
+
+    @staticmethod
+    def _env_lines(deploy_dir) -> list[str]:
+        lines = (deploy_dir / ".env").read_text().splitlines()
+        assert lines[0] == ENV_COMMENT
+        return sorted(lines[1:])
+
+    DEFAULT_ENV = ["COMPOSE_PROJECT_NAME=monitoring", "MONITORING_IMAGE_NAME=monitoring-service",
+                   "MONITORING_CONTAINER=monitoring-service"]
+
+    # ---- chosen
+
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--ptp", "ptp-container"], {}), (["--ptp=ptp-container"], {}),
+        ([], {"PTP_STACK": "ptp-container"}),
+        # The option over the variable, as for the other stacks.
+        (["--ptp", "ptp-container"], {"PTP_STACK": "container"}),
+    ], ids=["option", "option-equals", "environment", "option-over-environment"])
+    def test_it_deploys_the_ptp_file_beside_the_manifest(self, tmp_path, args, env):
+        result, commands, src, deploy_dir = self._main(tmp_path, *args, env=env)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=("docker-compose.yml", PTP_FILE))
+        assert self._env_lines(deploy_dir) == sorted([
+            *self.DEFAULT_ENV, "MONITORING_PTP_STACK=ptp-container",
+            f"COMPOSE_FILE=docker-compose.yml:{PTP_FILE}"])
+        tree = _tree(deploy_dir)
+        assert tree == {".env": (deploy_dir / ".env").read_bytes(),
+                        "docker-compose.yml": stand_in("docker-compose.deploy.yml").encode(),
+                        PTP_FILE: stand_in(PTP_FILE).encode()}
+        assert _tree(tmp_path / "at-up") == tree
+        assert _down_hints(result.stdout) == [
+            ["[INFO]", "docker", "compose", "-p", "monitoring", "-f",
+             f"{deploy_dir}/docker-compose.yml", "-f", f"{deploy_dir}/{PTP_FILE}", "down"]]
+
+    def test_the_names_reach_it(self, tmp_path):
+        # The PTP container is named after MONITORING_CONTAINER by its file.
+        env = {"PTP_STACK": "ptp-container", "MONITORING_PROJECT": "mon-test",
+               "MONITORING_IMAGE_NAME": "mon-image", "MONITORING_CONTAINER": "mon-test"}
+        result, commands, src, deploy_dir = self._main(tmp_path, env=env)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, project="mon-test",
+                                   files=("docker-compose.yml", PTP_FILE))
+        assert self._env_lines(deploy_dir) == sorted([
+            "COMPOSE_PROJECT_NAME=mon-test", "MONITORING_IMAGE_NAME=mon-image",
+            "MONITORING_CONTAINER=mon-test", "MONITORING_PTP_STACK=ptp-container",
+            f"COMPOSE_FILE=docker-compose.yml:{PTP_FILE}"])
+
+    def test_a_terminal_lists_it_and_can_answer_it(self, tmp_path):
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, b"ptp-container\n")
+            result, commands, src, deploy_dir = self._main(tmp_path, stdin=follower)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        assert result.returncode == 0, result.stderr
+        assert sorted(_asked_stacks(result.stderr)) == sorted(STACKS)
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=("docker-compose.yml", PTP_FILE))
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "ptp-container"
+
+    @pytest.mark.parametrize(("args", "env"), [
+        ([], {"PTP_STACK": ""}), (["--ptp="], {}), (["--ptp", ""], {}),
+    ], ids=["variable-empty", "option-equals-empty", "option-empty"])
+    def test_set_but_empty_is_the_default_container(self, tmp_path, args, env):
+        result, commands, src, deploy_dir = self._main(tmp_path, *args, env=env)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir)
+        assert self._env_lines(deploy_dir) == sorted([*self.DEFAULT_ENV,
+                                                      "MONITORING_PTP_STACK=container"])
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize("given", ["option", "environment"])
+    @pytest.mark.parametrize("value", ["ptp", "PTP-container", "ptp_container", "ptp-containers",
+                                       "ptp-container ", "container-ptp"])
+    def test_a_near_miss_is_refused_before_any_change(self, tmp_path, value, given, root):
+        args = ["--ptp", value] if given == "option" else []
+        env = {"PTP_STACK": value} if given == "environment" else {}
+        result, commands, _, deploy_dir = self._main(tmp_path, *args, env=env, root=root)
+        self._refused(tmp_path, result, commands, deploy_dir)
+        if root:
+            assert _known_stacks(result.stderr, value) == STACKS, result.stderr
+
+    # ---- the host's units, as container's rule
+
+    @pytest.mark.parametrize(("active", "enabled", "in_use"), [
+        ([], ["pps-enable.service"], ["pps-enable.service"]),
+        (HOST_UNITS[1:], [], HOST_UNITS[1:]),
+        (HOST_UNITS, HOST_UNITS, HOST_UNITS),
+    ], ids=["one-enabled", "two-active", "all"])
+    @pytest.mark.parametrize("stop", [None, "0", ""], ids=["unset", "zero", "empty"])
+    def test_units_in_use_are_refused_without_a_terminal_or_consent(self, tmp_path, active,
+                                                                    enabled, in_use, stop):
+        env = {} if stop is None else {"STOP_HOST_PTP": stop}
+        result, commands, _, deploy_dir = self._main(tmp_path, "--ptp", "ptp-container", env=env,
+                                                     active=active, enabled=enabled)
+        self._refused(tmp_path, result, commands, deploy_dir)
+        assert "STOP_HOST_PTP=1" in result.stderr
+
+    @pytest.mark.parametrize(("active", "enabled", "in_use"), [
+        ([], ["pps-enable.service"], ["pps-enable.service"]),
+        (HOST_UNITS[1:], HOST_UNITS[:1], HOST_UNITS),
+    ], ids=["one-enabled", "all-three"])
+    def test_stop_host_ptp_retires_them_after_the_build_before_up(self, tmp_path, active,
+                                                                  enabled, in_use):
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container", env={"STOP_HOST_PTP": "1"},
+            active=active, enabled=enabled)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir,
+                                   retire="systemctl disable --now " + " ".join(in_use),
+                                   files=("docker-compose.yml", PTP_FILE))
+
+    @pytest.mark.parametrize(("answer", "retired"), [(b"y\n", True), (b"\n", True),
+                                                      (b"n\n", False)],
+                             ids=["yes", "default-yes", "no"])
+    def test_a_terminal_is_asked_the_consent(self, tmp_path, answer, retired):
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, answer)
+            result, commands, src, deploy_dir = self._main(
+                tmp_path, "--ptp", "ptp-container", enabled=["ptp4l-client.service"],
+                stdin=follower)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        if retired:
+            assert result.returncode == 0, result.stderr
+            assert commands == _deploy(tmp_path, src, deploy_dir,
+                                       retire="systemctl disable --now ptp4l-client.service",
+                                       files=("docker-compose.yml", PTP_FILE))
+        else:
+            self._refused(tmp_path, result, commands, deploy_dir)
+
+    def test_no_unit_in_use_none_retired(self, tmp_path):
+        result, commands, _, _ = self._main(tmp_path, "--ptp", "ptp-container")
+        assert result.returncode == 0, result.stderr
+        assert not [command for command in _changes(tmp_path) if command.startswith("systemctl")]
+
+    # ---- the Adecwatts MV2
+
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--ptp", "ptp-container"], {}), ([], {"PTP_STACK": "ptp-container"}),
+    ], ids=["option", "environment"])
+    @pytest.mark.parametrize(("drivers", "override"), [
+        ("adecwatts", MV2_ALONE), ("adecwatts,adecwatts", MV2_ALONE),
+        ("ppk2,adecwatts", MV2_BESIDE), ("adecwatts,picoscope", MV2_BESIDE),
+    ], ids=["alone", "alone-twice", "beside-ppk2", "before-picoscope"])
+    def test_with_the_mv2_the_ptp_file_comes_after_its_override(self, tmp_path, mv2, drivers,
+                                                                override, args, env):
+        # The MV2 alone is the point of it: its unprivileged container cannot
+        # run the stack, the PTP container can.
+        result, commands, _, deploy_dir = self._main(tmp_path, *args,
+                                                     env={**mv2.env(drivers), **env})
+        TestAdecwatts()._assert_deployed(tmp_path, result, commands, deploy_dir, mv2, override,
+                                         "ptp-container", drivers, ptp=True)
+
+    def test_with_the_mv2_alone_units_in_use_are_refused_without_consent(self, tmp_path, mv2):
+        result, commands, _, deploy_dir = self._main(tmp_path, "--ptp", "ptp-container",
+                                                     env=mv2.env("adecwatts"),
+                                                     enabled=["pps-enable.service"])
+        self._refused(tmp_path, result, commands, deploy_dir)
+        assert "STOP_HOST_PTP=1" in result.stderr
+
+    # ---- COMPOSE_FILE and up -d, in every combination
+
+    @pytest.mark.parametrize(("drivers", "stack", "names"), [
+        ("ppk2", "container", None),
+        ("ppk2", "host", None),
+        ("ppk2", "none", None),
+        ("ppk2", "ptp-container", ["docker-compose.yml", PTP_FILE]),
+        ("adecwatts", "none", ["docker-compose.yml", MV2_ALONE]),
+        ("adecwatts", "host", ["docker-compose.yml", MV2_ALONE]),
+        ("adecwatts", "ptp-container", ["docker-compose.yml", MV2_ALONE, PTP_FILE]),
+        ("ppk2,adecwatts", "container", ["docker-compose.yml", MV2_BESIDE]),
+        ("ppk2,adecwatts", "none", ["docker-compose.yml", MV2_BESIDE]),
+        ("ppk2,adecwatts", "ptp-container", ["docker-compose.yml", MV2_BESIDE, PTP_FILE]),
+        ("ppk2,picoscope", "ptp-container", ["docker-compose.yml", PTP_FILE]),
+    ], ids=["container", "host", "none", "ptp", "mv2-alone-none", "mv2-alone-host",
+            "mv2-alone-ptp", "mv2-beside-container", "mv2-beside-none", "mv2-beside-ptp",
+            "picoscope-ptp"])
+    def test_the_compose_files_in_order(self, tmp_path, mv2, drivers, stack, names):
+        # COMPOSE_FILE whenever more than the manifest is used, the files of
+        # up -d (with --remove-orphans), ps and the down hint the same, in
+        # that order; none of the files not used.
+        env = {"DRIVERS": drivers, **(mv2.env(drivers) if "adecwatts" in drivers else {})}
+        result, commands, _, deploy_dir = self._main(
+            tmp_path, "--ptp", stack, env=env,
+            **({"active": HOST_UNITS} if stack == "host" else {}))
+        assert result.returncode == 0, result.stderr
+        settings = _env_file(deploy_dir)
+        assert settings.get("COMPOSE_FILE") == (":".join(names) if names else None)
+        used = names or ["docker-compose.yml"]
+        files = " ".join(f"-f {deploy_dir}/{name}" for name in used)
+        compose = f"docker compose -p monitoring {files}"
+        assert [command for command in commands if command.startswith("docker compose -p")] == [
+            f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+            f"{compose} ps [DRIVERS={drivers}]"]
+        assert _down_hints(result.stdout) == [
+            ["[INFO]", *compose.split(), "down"]]
+        assert sorted(name for name in _tree(deploy_dir) if name.startswith("docker-compose")) == (
+            sorted(used))
+        assert settings["MONITORING_PTP_STACK"] == stack
+
+    # ---- moving the stack: never two at once
+
+    STOP = "docker stop monitoring-service [DRIVERS=ppk2]"
+
+    @pytest.mark.parametrize("extra", [(), ("MONITORING_CONTROL_ADDR=0.0.0.0:9000",)],
+                             ids=["names-only", "with-endpoints"])
+    def test_the_container_running_the_stack_is_stopped_before_up(self, tmp_path, extra):
+        # Compose may start the new ptp service before it recreates
+        # monitoring (ADR 0022 s4). The .env read before it is rewritten.
+        _old_deployment(tmp_path / "deploy", "container", extra=extra)
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container",
+            containers=[("monitoring-service", "running")])
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, stop=self.STOP,
+                                   files=("docker-compose.yml", PTP_FILE))
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "ptp-container"
+
+    def test_the_order_is_build_retire_stop_up(self, tmp_path):
+        _old_deployment(tmp_path / "deploy", "container")
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container", env={"STOP_HOST_PTP": "1"},
+            enabled=["pps-enable.service"], containers=[("monitoring-service", "running")])
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir,
+                                   retire="systemctl disable --now pps-enable.service",
+                                   stop=self.STOP, files=("docker-compose.yml", PTP_FILE))
+
+    def test_a_pulled_image_then_the_stop(self, tmp_path):
+        # MONITORING_IMAGE: pulled and tagged in place of the build, then the stop.
+        _old_deployment(tmp_path / "deploy", "container")
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container", env={"MONITORING_IMAGE": "registry.test/mon:1"},
+            containers=[("monitoring-service", "running")])
+        assert result.returncode == 0, result.stderr
+        deployed = _deploy(tmp_path, src, deploy_dir, stop=self.STOP,
+                           files=("docker-compose.yml", PTP_FILE))
+        assert commands == [*deployed[:2], "docker pull registry.test/mon:1 [DRIVERS=ppk2]",
+                            "docker tag registry.test/mon:1 monitoring-service [DRIVERS=ppk2]",
+                            *deployed[3:]]
+
+    def test_with_the_mv2_beside_another_driver_too(self, tmp_path, mv2):
+        _old_deployment(tmp_path / "deploy", "container", extra=(
+            f"COMPOSE_FILE=docker-compose.yml:{MV2_BESIDE}", f"ADECWATTS_PORT={mv2.port}"))
+        result, commands, _, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container", env=mv2.env("ppk2,adecwatts"),
+            containers=[("monitoring-service", "running")])
+        assert result.returncode == 0, result.stderr
+        stops = [command for command in commands if command.startswith("docker stop")]
+        assert stops == ["docker stop monitoring-service [DRIVERS=ppk2,adecwatts]"]
+        assert commands.index(stops[0]) == len(commands) - 3
+
+    def test_the_deployment_s_own_container_by_its_name(self, tmp_path):
+        # A test deployment beside the default one: its container only.
+        _old_deployment(tmp_path / "deploy", "container", container="mon-test", project="mon-test")
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container",
+            env={"MONITORING_CONTAINER": "mon-test", "MONITORING_PROJECT": "mon-test"},
+            containers=[("monitoring-service", "running"), ("mon-test", "running")])
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, project="mon-test",
+                                   stop="docker stop mon-test [DRIVERS=ppk2]",
+                                   files=("docker-compose.yml", PTP_FILE))
+
+    @pytest.mark.parametrize(("old", "containers"), [
+        # The deployment in place records another stack, or none.
+        ("host", [("monitoring-service", "running")]),
+        ("none", [("monitoring-service", "running")]),
+        ("ptp-container", [("monitoring-service", "running"),
+                           ("monitoring-service-ptp", "running")]),
+        ("no-line", [("monitoring-service", "running")]),
+        ("no-env", [("monitoring-service", "running")]),
+        ("no-deployment", [("monitoring-service", "running")]),
+        # It records the container's stack, but that container does not run.
+        ("container", [("monitoring-service", "exited")]),
+        ("container", [("monitoring-service", "created")]),
+        ("container", []),
+        # ... while others whose names hold its own do.
+        ("container", [("monitoring-service", "exited"), ("monitoring-service-ptp", "running")]),
+        ("container", [("monitoring-service-old", "running"), ("old-monitoring-service", "running")]),
+    ], ids=["host", "none", "ptp-container", "no-stack-line", "no-env", "no-deployment",
+            "exited", "created", "absent", "only-the-ptp-one-runs", "lookalikes-run"])
+    def test_nothing_is_stopped_otherwise(self, tmp_path, old, containers):
+        deploy_dir = tmp_path / "deploy"
+        if old == "no-env":
+            deploy_dir.mkdir()
+            (deploy_dir / "docker-compose.yml").write_text("# the earlier manifest\n")
+        elif old != "no-deployment":
+            _old_deployment(deploy_dir, None if old == "no-line" else old)
+        result, commands, src, _ = self._main(tmp_path, "--ptp", "ptp-container",
+                                              containers=containers)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=("docker-compose.yml", PTP_FILE))
+
+    @pytest.mark.parametrize("stack", ["container", "host", "none"])
+    def test_another_stack_chosen_stops_nothing(self, tmp_path, stack):
+        # host, container and none deploy as before (ADR 0022 s1): the
+        # recreate replaces the container's stack, the host's needs none.
+        _old_deployment(tmp_path / "deploy", "container")
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", stack, containers=[("monitoring-service", "running")],
+            **({"active": HOST_UNITS} if stack == "host" else {}))
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir)
+
+    def test_a_refusal_with_a_deployment_in_place_stops_nothing(self, tmp_path):
+        before = _old_deployment(tmp_path / "deploy", "container")
+        result, commands, _, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container", enabled=["pps-enable.service"],
+            containers=[("monitoring-service", "running")])
+        self._refused(tmp_path, result, commands, deploy_dir, before)
+
+    @pytest.mark.parametrize(("lines", "stopped"), [
+        # Two lines of its own (a .env edited by hand): docker compose reads
+        # the last (checked on Compose v5.5).
+        (("MONITORING_PTP_STACK=host", "MONITORING_PTP_STACK=container"), True),
+        (("MONITORING_PTP_STACK=container", "MONITORING_PTP_STACK=host"), False),
+        # A comment, an empty line or another variable whose name holds it
+        # records nothing (docker compose reads none of them).
+        (("MONITORING_PTP_STACK=container", "", "#MONITORING_PTP_STACK=host",
+          "# MONITORING_PTP_STACK=none"), True),
+        (("MONITORING_PTP_STACK=host", "#MONITORING_PTP_STACK=container",
+          "OLD_MONITORING_PTP_STACK=container", "MONITORING_PTP_STACK_OLD=container"), False),
+        (("#MONITORING_PTP_STACK=container", "", "X_MONITORING_PTP_STACK=container"), False),
+    ], ids=["host-then-container", "container-then-host", "container-then-comments",
+            "host-then-lookalikes", "lookalikes-only"])
+    def test_the_env_s_last_own_line_records_the_stack(self, tmp_path, lines, stopped):
+        _old_deployment(tmp_path / "deploy", None, extra=lines)
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container", containers=[("monitoring-service", "running")])
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, stop=self.STOP if stopped else None,
+                                   files=("docker-compose.yml", PTP_FILE))
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "ptp-container"
+
+    # ---- --ptp-only: the PTP container alone, for a bare-metal host
+
+    @staticmethod
+    def _ptp_only(src, deploy_dir, project="monitoring", retire=None, stop=None, drivers="ppk2"):
+        # ``drivers``: DRIVERS as given, the image built with them and their
+        # submodules fetched, in that order.
+        compose = f"docker compose -p {project} -f {deploy_dir}/{PTP_FILE}"
+        submodules = " ".join(DRIVERS[driver].package for driver in drivers.split(","))
+        return [f"git clone {REPO_URL} {src}",
+                f"git -C {src} submodule update --init --recursive -- {submodules}",
+                f"docker compose -f {src}/docker/docker-compose.yml build [DRIVERS={drivers}]",
+                *([retire] if retire else []), *([stop] if stop else []),
+                f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+                f"{compose} ps [DRIVERS={drivers}]"]
+
+    PTP_ONLY_ENV = {"COMPOSE_PROJECT_NAME": "monitoring",
+                    "MONITORING_IMAGE_NAME": "monitoring-service",
+                    "MONITORING_CONTAINER": "monitoring-service",
+                    "MONITORING_PTP_STACK": "ptp-container", "COMPOSE_FILE": PTP_FILE}
+
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--ptp-only"], {}), ([], {"PTP_ONLY": "1"}),
+        (["--ptp-only", "--ptp", "ptp-container"], {}), (["--ptp=ptp-container", "--ptp-only"], {}),
+        ([], {"PTP_ONLY": "1", "PTP_STACK": "ptp-container"}),
+        (["--ptp-only"], {"PTP_STACK": ""}),
+        (["--ptp-only"], {"ADECWATTS_CONFIG": "", "ADECWATTS_PORT": ""}),
+    ], ids=["option", "environment", "with-ptp-option", "with-ptp-equals-first",
+            "with-ptp-variable", "ptp-variable-empty", "adecwatts-set-but-empty"])
+    def test_ptp_only_deploys_the_ptp_container_alone(self, tmp_path, args, env):
+        result, commands, src, deploy_dir = self._main(tmp_path, *args, env=env)
+        assert result.returncode == 0, result.stderr
+        assert commands == self._ptp_only(src, deploy_dir)
+        # No manifest: no monitoring container.
+        tree = _tree(deploy_dir)
+        assert tree == {".env": (deploy_dir / ".env").read_bytes(),
+                        PTP_FILE: stand_in(PTP_FILE).encode()}
+        assert _tree(tmp_path / "at-up") == tree
+        assert _env_file(deploy_dir) == self.PTP_ONLY_ENV
+        # Its header first, as every deployment's .env, then the settings only.
+        assert self._env_lines(deploy_dir) == sorted(
+            f"{name}={value}" for name, value in self.PTP_ONLY_ENV.items())
+        assert _down_hints(result.stdout) == [
+            ["[INFO]", "docker", "compose", "-p", "monitoring", "-f", f"{deploy_dir}/{PTP_FILE}",
+             "down"]]
+
+    def test_ptp_only_takes_the_names(self, tmp_path):
+        env = {"MONITORING_PROJECT": "mon-ptp", "MONITORING_IMAGE_NAME": "mon-image",
+               "MONITORING_CONTAINER": "mon-node"}
+        result, commands, src, deploy_dir = self._main(tmp_path, "--ptp-only", env=env)
+        assert result.returncode == 0, result.stderr
+        assert commands == self._ptp_only(src, deploy_dir, project="mon-ptp")
+        assert _env_file(deploy_dir) == {
+            **self.PTP_ONLY_ENV, "COMPOSE_PROJECT_NAME": "mon-ptp",
+            "MONITORING_IMAGE_NAME": "mon-image", "MONITORING_CONTAINER": "mon-node"}
+
+    def test_ptp_only_pulls_a_given_image(self, tmp_path):
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp-only", env={"MONITORING_IMAGE": "registry.test/mon:1"})
+        assert result.returncode == 0, result.stderr
+        expected = self._ptp_only(src, deploy_dir)
+        assert commands == [*expected[:2], "docker pull registry.test/mon:1 [DRIVERS=ppk2]",
+                            "docker tag registry.test/mon:1 monitoring-service [DRIVERS=ppk2]",
+                            *expected[3:]]
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--ptp-only", "--ptp", "container"], {}), (["--ptp-only", "--ptp=host"], {}),
+        (["--ptp", "none", "--ptp-only"], {}), (["--ptp-only"], {"PTP_STACK": "container"}),
+        ([], {"PTP_ONLY": "1", "PTP_STACK": "host"}), ([], {"PTP_ONLY": "1", "PTP_STACK": "none"}),
+        (["--ptp-only", "--ptp", "bogus"], {}),
+    ], ids=["container", "host", "none-before", "variable-container", "both-variables-host",
+            "both-variables-none", "unknown"])
+    def test_ptp_only_refuses_another_place_before_any_change(self, tmp_path, args, env, root):
+        # The host's three units active: host's own check would pass; with
+        # STOP_HOST_PTP=1, so would ptp-container's (the value given is not
+        # overridden by it either).
+        result, commands, _, deploy_dir = self._main(tmp_path, *args,
+                                                     env={"STOP_HOST_PTP": "1", **env},
+                                                     root=root, active=HOST_UNITS)
+        self._refused(tmp_path, result, commands, deploy_dir)
+        assert "[ERROR]" in result.stderr
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize("settings", ["both-adecwatts", "both-beside", "config", "port"])
+    def test_ptp_only_refuses_the_mv2_s_settings_before_any_change(self, tmp_path, mv2,
+                                                                  settings, root):
+        # Valid ones: they need the monitoring container.
+        env = {"both-adecwatts": mv2.env("adecwatts"), "both-beside": mv2.env("ppk2,adecwatts"),
+               "config": {"ADECWATTS_CONFIG": str(mv2.toml)},
+               "port": {"ADECWATTS_PORT": str(mv2.port)}}[settings]
+        result, commands, _, deploy_dir = self._main(tmp_path, "--ptp-only", env=env, root=root)
+        self._refused(tmp_path, result, commands, deploy_dir)
+        assert "[ERROR]" in result.stderr
+
+    def test_ptp_only_refuses_units_in_use_without_consent(self, tmp_path):
+        result, commands, _, deploy_dir = self._main(tmp_path, "--ptp-only",
+                                                     enabled=["phc2sys-client.service"])
+        self._refused(tmp_path, result, commands, deploy_dir)
+        assert "STOP_HOST_PTP=1" in result.stderr
+
+    def test_ptp_only_retires_units_in_use_after_the_build(self, tmp_path):
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp-only", env={"STOP_HOST_PTP": "1"}, active=HOST_UNITS)
+        assert result.returncode == 0, result.stderr
+        assert commands == self._ptp_only(
+            src, deploy_dir, retire="systemctl disable --now " + " ".join(HOST_UNITS))
+
+    @pytest.mark.parametrize(("old", "units", "stopped"), [
+        ("container", {}, True),
+        ("container", {"enabled": ["pps-enable.service"]}, True),
+        ("host", {}, False),
+        ("ptp-container", {}, False),
+    ], ids=["container", "container-units-retired", "host", "ptp-container"])
+    def test_ptp_only_over_the_container_s_stack_stops_it_before_up(self, tmp_path, old, units,
+                                                                   stopped):
+        # --ptp-only implies ptp-container (ADR 0022 s4), and so its rule: the
+        # deployment in place running the stack in its container (its .env
+        # says container) has it stopped after the build and the units'
+        # retirement, before up -d, which removes it as an orphan.
+        _old_deployment(tmp_path / "deploy", old)
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp-only", env={"STOP_HOST_PTP": "1"} if units else {},
+            containers=[("monitoring-service", "running"), ("monitoring-service-ptp", "running")],
+            **units)
+        assert result.returncode == 0, result.stderr
+        assert commands == self._ptp_only(
+            src, deploy_dir, retire="systemctl disable --now pps-enable.service" if units else None,
+            stop=self.STOP if stopped else None)
+        assert _env_file(deploy_dir) == self.PTP_ONLY_ENV
+
+    @pytest.mark.parametrize(("units", "answer", "retire"), [
+        ({}, b"container\n", None),
+        ({"enabled": ["pps-enable.service"]}, b"y\n", "systemctl disable --now pps-enable.service"),
+    ], ids=["no-units-a-stack-answer-waiting", "units-consent"])
+    def test_ptp_only_asks_no_stack_on_a_terminal(self, tmp_path, units, answer, retire):
+        # An answer waits on the terminal: asked for a stack, it would give
+        # container. Only the units' consent is a question here.
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, answer)
+            result, commands, src, deploy_dir = self._main(tmp_path, "--ptp-only", stdin=follower,
+                                                           **units)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        assert result.returncode == 0, result.stderr
+        assert _asked_stacks(result.stderr) is None, result.stderr
+        assert commands == self._ptp_only(src, deploy_dir, retire=retire)
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "ptp-container"
+
+    @pytest.mark.parametrize("value", ["", "0"])
+    def test_ptp_only_off_is_the_usual_deployment(self, tmp_path, value):
+        result, commands, src, deploy_dir = self._main(tmp_path, env={"PTP_ONLY": value})
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir)
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "container"
+
+    def test_usage_and_header_document_it(self, tmp_path):
+        # The usage: ptp-container among --ptp's values, --ptp-only an option
+        # of its own (a line of its own, as --archive and --ptp).
+        result, _, _ = call(tmp_path, "main --help")
+        assert result.returncode == 0, result.stderr
+        assert "ptp-container" in result.stdout, result.stdout
+        assert re.search(r"^\s+--ptp-only\b", result.stdout, re.MULTILINE), result.stdout
+        # The header: both, and PTP_ONLY an entry of its environment
+        # overrides, as PTP_STACK's.
+        lines = INSTALL_DOCKER_SH.read_text().splitlines()
+        header = lines[1:next(i for i, line in enumerate(lines[1:], 1)
+                              if line and not line.startswith("#") and line != "set -euo pipefail")]
+        for word in ("--ptp-only", "ptp-container"):
+            assert word in "\n".join(header), word
+        assert [line for line in header if line.startswith("#   PTP_ONLY")], header
+        stack = next(line for line in header if line.startswith("#   PTP_STACK"))
+        assert "ptp-container" in stack, stack
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize(("args", "drivers", "services"), [
+        (["--ptp", "ptp-container"], None, ["monitoring", "ptp"]),
+        (["--ptp", "ptp-container"], "adecwatts", ["monitoring", "ptp"]),
+        (["--ptp-only"], None, ["ptp"]),
+    ], ids=["beside-the-manifest", "beside-the-mv2-alone", "ptp-only"])
+    def test_a_bare_compose_run_in_a_ptp_deployment_uses_its_files(self, tmp_path, mv2, args,
+                                                                   drivers, services):
+        # As TestAdecwattsOverrides' bare run, with the PTP container's file
+        # (ADR 0022 s3, s4): the .env's COMPOSE_FILE names every file, the PTP
+        # container's included; the stand-ins swapped for the shipped files.
+        deploy_dir = tmp_path / "deploy"
+        env = {"MONITORING_DOCKER_DIR": str(deploy_dir),
+               **(mv2.env(drivers) if drivers else {})}
+        result, _, _ = call(tmp_path, f"main {shlex.join(args)}", env)
+        assert result.returncode == 0, result.stderr
+        for name in [PTP_FILE, *([MV2_ALONE] if drivers else [])]:
+            assert (deploy_dir / name).read_text() == stand_in(name)
+            shutil.copy(DOCKER_DIR / name, deploy_dir / name)
+        if "monitoring" in services:
+            shutil.copy(DOCKER_DIR / "docker-compose.deploy.yml", deploy_dir / "docker-compose.yml")
+        merged = _compose_config(deploy_dir)
+        assert merged.returncode == 0, merged.stderr
+        rendered = json.loads(merged.stdout)
+        assert rendered["name"] == "monitoring"
+        assert sorted(rendered["services"]) == services
+        assert rendered["services"]["ptp"]["container_name"] == "monitoring-service-ptp"
+        assert rendered["services"]["ptp"]["environment"] == {
+            "PTP_IFACE": "eth0", "MONITORING_ROLE": "ptp"}
+        if "monitoring" in services:
+            monitoring = rendered["services"]["monitoring"]
+            assert monitoring["environment"]["MONITORING_PTP_STACK"] == "ptp-container"
+            assert bool(monitoring.get("privileged", False)) == (drivers is None)
+
+
+# A root check that cannot pass: a refusal made after it exits 17, not 1.
+NOT_ROOT = "require_root() { exit 17; }; "
+# The MV2's refusals, today's texts (ADR 0023 keeps every MV2 installer behavior).
+MV2_NEEDS_CONFIG = ("[ERROR] DRIVERS={} needs ADECWATTS_CONFIG, the host's Adecwatts TOML: "
+                    "a readable file (see adecwatts/examples).")
+MV2_NEEDS_PORT = ("[ERROR] DRIVERS={} needs ADECWATTS_PORT, the MV2's serial port as the TOML "
+                  "names it (/dev/serial/by-id/...), present on this host.")
+MV2_WITHOUT_IT = ("[ERROR] ADECWATTS_CONFIG and ADECWATTS_PORT apply with the adecwatts driver "
+                  "only (DRIVERS={}).")
+PTP_ONLY_MV2 = ("[ERROR] --ptp-only deploys no monitoring container: ADECWATTS_CONFIG and "
+                "ADECWATTS_PORT do not apply.")
+
+
+def _errors(stderr: str) -> list[str]:
+    """The ``[ERROR]`` lines of ``stderr``, in order."""
+    return [line for line in stderr.splitlines() if line.startswith("[ERROR]")]
+
+
+@pytest.fixture
+def installer_copy(tmp_path, monkeypatch) -> Path:
+    """install-docker.sh copied beside the test's stubs (in tmp_path): call() sources the copy."""
+    copied = tmp_path / "install-docker.sh"
+    shutil.copyfile(INSTALL_DOCKER_SH, copied)
+    monkeypatch.setitem(globals(), "INSTALL_DOCKER_SH", copied)
+    return copied
+
+
+@pytest.mark.usefixtures("installer_copy")
+class TestPtpOnlyRecordsSettings:
+    """--ptp-only needs no records driver's settings (maintainer).
+
+    --ptp-only deploys no monitoring container (ADR 0022 s4). With adecwatts in
+    DRIVERS, alone or beside the PPK2, and ADECWATTS_CONFIG and ADECWATTS_PORT
+    unset or set but empty, it deploys the PTP container as any --ptp-only run
+    does: the image built with the drivers given, docker-compose.ptp.yml alone,
+    no Adecwatts file, no ADECWATTS_PORT line. A non-empty one is still refused
+    before any change, as root and not. Without --ptp-only (ptp-container
+    included) the MV2 still needs both.
+    """
+
+    # --ptp-only as an option or a variable.
+    HOW = {"flag": (["--ptp-only"], {}), "environment": ([], {"PTP_ONLY": "1"})}
+
+    def _main(self, tmp_path, *args, env=None, root=True, **kwargs):
+        """main with docker's probe (``at-up``, its environment log); ``root``
+        False: a root check that exits 17."""
+        deploy_dir = tmp_path / "deploy"
+        result, commands, src = call(
+            tmp_path, _probe_docker(tmp_path, deploy_dir) + ("" if root else NOT_ROOT)
+            + f"main {shlex.join(args)}",
+            {"MONITORING_DOCKER_DIR": str(deploy_dir), **(env or {})}, **kwargs)
+        return result, commands, src, deploy_dir
+
+    @staticmethod
+    def _assert_ptp_only(tmp_path, result, commands, src, deploy_dir, drivers):
+        """The PTP-only deployment (TestPtpContainer's), DRIVERS ``drivers``."""
+        assert result.returncode == 0, result.stderr
+        assert _errors(result.stderr) == [], result.stderr
+        assert "needs ADECWATTS_" not in result.stdout + result.stderr
+        assert commands == TestPtpContainer._ptp_only(src, deploy_dir, drivers=drivers)
+        tree = _tree(deploy_dir)
+        assert tree == {".env": (deploy_dir / ".env").read_bytes(),
+                        PTP_FILE: stand_in(PTP_FILE).encode()}
+        assert _tree(tmp_path / "at-up") == tree
+        # Its header, then exactly the PTP-only settings: no ADECWATTS_PORT.
+        assert _env_file(deploy_dir) == TestPtpContainer.PTP_ONLY_ENV
+        assert TestPtpContainer._env_lines(deploy_dir) == sorted(
+            f"{name}={value}" for name, value in TestPtpContainer.PTP_ONLY_ENV.items())
+        assert _down_hints(result.stdout) == [
+            ["[INFO]", "docker", "compose", "-p", "monitoring", "-f", f"{deploy_dir}/{PTP_FILE}",
+             "down"]]
+
+    @pytest.mark.parametrize("settings", ["unset", "config-empty", "port-empty", "both-empty"])
+    @pytest.mark.parametrize("how", ["flag", "environment"])
+    @pytest.mark.parametrize("drivers", ["adecwatts", "ppk2,adecwatts", "adecwatts,ppk2"])
+    def test_accepted_without_the_mv2_s_settings(self, tmp_path, drivers, how, settings):
+        args, env = self.HOW[how]
+        env = {**env, "DRIVERS": drivers}
+        if settings in ("config-empty", "both-empty"):
+            env["ADECWATTS_CONFIG"] = ""
+        if settings in ("port-empty", "both-empty"):
+            env["ADECWATTS_PORT"] = ""
+        result, commands, src, deploy_dir = self._main(tmp_path, *args, env=env)
+        self._assert_ptp_only(tmp_path, result, commands, src, deploy_dir, drivers)
+
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--ptp-only", "--ptp", "ptp-container"], {}), (["--ptp-only"], {"PTP_STACK": ""}),
+        ([], {"PTP_ONLY": "1", "PTP_STACK": "ptp-container"}),
+    ], ids=["with-ptp-option", "ptp-variable-empty", "with-ptp-variable"])
+    def test_accepted_with_its_stack_named_or_empty(self, tmp_path, args, env):
+        # The MV2 alone would default to none; --ptp-only's stack stays
+        # ptp-container (the .env's MONITORING_PTP_STACK).
+        result, commands, src, deploy_dir = self._main(tmp_path, *args,
+                                                       env={**env, "DRIVERS": "adecwatts"})
+        self._assert_ptp_only(tmp_path, result, commands, src, deploy_dir, "adecwatts")
+
+    @pytest.mark.parametrize("drivers", ["adecwatts", "ppk2,adecwatts", "adecwatts,ppk2"])
+    def test_no_stack_is_asked_on_a_terminal(self, tmp_path, drivers):
+        # An answer waits on the terminal: asked for a stack (beside the PPK2,
+        # as a usual deployment would be), it would give container.
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, b"container\n")
+            result, commands, src, deploy_dir = self._main(
+                tmp_path, "--ptp-only", env={"DRIVERS": drivers}, stdin=follower)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        assert _asked_stacks(result.stderr) is None, result.stderr
+        self._assert_ptp_only(tmp_path, result, commands, src, deploy_dir, drivers)
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize("other", ["other-unset", "other-empty"])
+    @pytest.mark.parametrize("given", ["config", "port"])
+    @pytest.mark.parametrize("how", ["flag", "environment"])
+    @pytest.mark.parametrize("drivers", ["adecwatts", "ppk2,adecwatts", "adecwatts,ppk2"])
+    def test_a_non_empty_setting_alone_is_still_refused_before_any_change(
+            self, tmp_path, mv2, drivers, how, given, other, root):
+        # Valid values, refused because no monitoring container would use
+        # them. As root over a deployment in place running the container's
+        # stack (left as it was, its container not stopped), as non-root on a
+        # new host (no directory made).
+        args, env = self.HOW[how]
+        settings = {"config": ("ADECWATTS_CONFIG", str(mv2.toml)),
+                    "port": ("ADECWATTS_PORT", str(mv2.port))}
+        name, value = settings[given]
+        env = {**env, "DRIVERS": drivers, name: value}
+        if other == "other-empty":
+            env[settings["port" if given == "config" else "config"][0]] = ""
+        deploy_dir = tmp_path / "deploy"
+        before = _old_deployment(deploy_dir, "container") if root else None
+        result, commands, _, _ = self._main(tmp_path, *args, env=env, root=root,
+                                            containers=[("monitoring-service", "running")])
+        TestPtpContainer._refused(tmp_path, result, commands, deploy_dir, before)
+        assert _errors(result.stderr) == [PTP_ONLY_MV2]
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize("missing", ["both", "port"])
+    @pytest.mark.parametrize(("args", "env"), [
+        ([], {}), ([], {"PTP_ONLY": ""}), ([], {"PTP_ONLY": "0"}), ([], {"PTP_ONLY": "true"}),
+        (["--ptp", "ptp-container"], {}), ([], {"PTP_STACK": "ptp-container"}),
+    ], ids=["unset", "ptp-only-empty", "ptp-only-zero", "ptp-only-true", "ptp-container-option",
+            "ptp-container-variable"])
+    @pytest.mark.parametrize("drivers", ["adecwatts", "ppk2,adecwatts"])
+    def test_without_ptp_only_the_mv2_still_needs_its_settings(self, tmp_path, mv2, drivers,
+                                                               args, env, missing, root):
+        # The PTP container beside the monitoring container is not
+        # --ptp-only: the MV2's container needs its TOML, then its port. Nor
+        # is PTP_ONLY other than 1 ("set to 1", the header): the usual
+        # deployment, as for "" and 0, never a monitoring container without
+        # the MV2's settings.
+        env = {**env, "DRIVERS": drivers}
+        if missing == "port":
+            env["ADECWATTS_CONFIG"] = str(mv2.toml)
+        result, commands, _, deploy_dir = self._main(tmp_path, *args, env=env, root=root)
+        TestPtpContainer._refused(tmp_path, result, commands, deploy_dir)
+        expected = MV2_NEEDS_CONFIG if missing == "both" else MV2_NEEDS_PORT
+        assert _errors(result.stderr) == [expected.format(drivers)]
+
+
+# ------------------------------------------------------ the MCP39F511N ----
+
+# Its two overrides, as the MV2's: records drivers only, beside a samples driver.
+MCP39F_ALONE = "docker-compose.mcp39f.yml"
+MCP39F_BESIDE = "docker-compose.mcp39f-privileged.yml"
+# Its refusals ({} is DRIVERS), and the unprivileged container's ({} names the
+# records drivers: "adecwatts driver" is today's MV2 text).
+MCP39F_WITHOUT_IT = ("[ERROR] MCP39F_CONFIG and MCP39F_PORT apply with the mcp39f driver only "
+                     "(DRIVERS={}).")
+MCP39F_NEEDS_CONFIG = ("[ERROR] DRIVERS={} needs MCP39F_CONFIG, the host's MCP39F TOML: "
+                       "a readable file (see mcp39f/examples).")
+MCP39F_NEEDS_PORT = ("[ERROR] DRIVERS={} needs MCP39F_PORT, the meter's serial port as the TOML "
+                     "names it (/dev/serial/by-id/...), present on this host.")
+PTP_ONLY_MCP39F = ("[ERROR] --ptp-only deploys no monitoring container: MCP39F_CONFIG and "
+                   "MCP39F_PORT do not apply.")
+UNPRIVILEGED_STACK = ("[ERROR] With the {} alone the container runs unprivileged and cannot run "
+                      "the PPS/PTP stack: choose host, ptp-container or none.")
+BOTH_RECORDS_DRIVERS = "adecwatts and mcp39f drivers"
+
+
+@dataclass
+class Meter:
+    """The host's MCP39F TOML and the meter's port, as a test host has them."""
+
+    toml: Path
+    content: bytes
+    port: Path
+
+    def env(self, drivers: str) -> dict[str, str]:
+        return {"DRIVERS": drivers, "MCP39F_CONFIG": str(self.toml),
+                "MCP39F_PORT": str(self.port)}
+
+
+@pytest.fixture
+def meter(tmp_path) -> Meter:
+    """A readable TOML (not the MV2's), and a by-id-like link to /dev/null, a
+    character device; apart from ``mv2``'s files, so that a test can take both."""
+    assert stat.S_ISCHR(os.stat("/dev/null").st_mode)
+    toml = tmp_path / "meter-host" / "mcp39f.toml"
+    toml.parent.mkdir()
+    content = b'# the bench\'s MCP39F511N\n[device]\nport = "/dev/serial/by-id/usb-mcp2221"\n'
+    toml.write_bytes(content)
+    port = (tmp_path / "meter-serial" / "by-id"
+            / "usb-Microchip_Technology_Inc._MCP2221_USB-I2C_UART_Combo-if00")
+    port.parent.mkdir(parents=True)
+    port.symlink_to("/dev/null")
+    return Meter(toml, content, port)
+
+
+def _records_env(drivers: str, mv2: Mv2, meter: Meter) -> dict[str, str]:
+    """DRIVERS and the (valid) settings of each records driver it names."""
+    names = drivers.split(",")
+    return {"DRIVERS": drivers,
+            **({"ADECWATTS_CONFIG": str(mv2.toml), "ADECWATTS_PORT": str(mv2.port)}
+               if "adecwatts" in names else {}),
+            **({"MCP39F_CONFIG": str(meter.toml), "MCP39F_PORT": str(meter.port)}
+               if "mcp39f" in names else {})}
+
+
+@pytest.mark.usefixtures("installer_copy")
+class TestMcp39f:
+    """DRIVERS with mcp39f: its TOML and port, and its compose override, as the MV2's.
+
+    MCP39F_CONFIG (a readable file, deployed as mcp39f.toml) and MCP39F_PORT (a
+    character device, kept as given) are required with mcp39f, refused without
+    it (set but empty: unset), refused by --ptp-only, which needs none; every
+    refusal before the root check and any change. Records drivers only
+    (adecwatts, mcp39f) deploy the unprivileged overrides (the stack none by
+    default and never asked, container refused); beside a samples driver, the
+    privileged ones. COMPOSE_FILE: the manifest, the MV2's override, the
+    MCP39F's, the PTP container's; MCP39F_PORT the .env's last line.
+    """
+
+    def _main(self, tmp_path, *args, env=None, root=True, deploy_dir=None, **kwargs):
+        """main with docker's probe (``at-up``, its environment log); ``root``
+        False: a root check that exits 17."""
+        deploy_dir = deploy_dir or tmp_path / "deploy"
+        result, commands, src = call(
+            tmp_path, _probe_docker(tmp_path, deploy_dir) + ("" if root else NOT_ROOT)
+            + f"main {shlex.join(args)}",
+            {"MONITORING_DOCKER_DIR": str(deploy_dir), **(env or {})}, **kwargs)
+        return result, commands, src, deploy_dir
+
+    def _refused_main(self, tmp_path, *args, env, root):
+        """main refused before any change: as root over a deployment in place
+        running the container's stack (left as it was, its container not
+        stopped), as non-root (a root check exiting 17) on a new host."""
+        deploy_dir = tmp_path / "deploy"
+        before = _old_deployment(deploy_dir, "container") if root else None
+        result, commands, _, _ = self._main(tmp_path, *args, env=env, root=root,
+                                            containers=[("monitoring-service", "running")])
+        TestPtpContainer._refused(tmp_path, result, commands, deploy_dir, before)
+        return result
+
+    @staticmethod
+    def _assert_deployed(tmp_path, result, commands, src, deploy_dir, meter, override, stack,
+                         drivers, mv2=None, mv2_override=None, ptp=False):
+        """Deployed with the MCP39F's ``override`` (after ``mv2_override`` with
+        ``mv2``; the PTP container's file last with ``ptp``), nothing else run."""
+        assert result.returncode == 0, result.stderr
+        assert _errors(result.stderr) == [], result.stderr
+        names = ["docker-compose.yml", *([mv2_override] if mv2 else []), override,
+                 *([PTP_FILE] if ptp else [])]
+        files = [word for name in names for word in ("-f", f"{deploy_dir}/{name}")]
+        compose = f"docker compose -p monitoring {' '.join(files)}"
+        # Cloned with the drivers' submodules, built with DRIVERS as given,
+        # started: nothing else (no unit retired, no container stopped).
+        assert commands[0] == f"git clone {REPO_URL} {src}"
+        fetch, _, fetched = commands[1].partition(" -- ")
+        assert fetch == f"git -C {src} submodule update --init --recursive"
+        wanted = [DRIVERS[driver].package for driver in drivers.split(",")]
+        if len(set(wanted)) == len(wanted):
+            assert fetched.split() == wanted
+        else:
+            assert set(fetched.split()) == set(wanted)
+        assert commands[2:] == [
+            f"docker compose -f {src}/docker/docker-compose.yml build [DRIVERS={drivers}]",
+            f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+            f"{compose} ps [DRIVERS={drivers}]"]
+        lines = (deploy_dir / ".env").read_text().splitlines()
+        assert lines[0] == ENV_COMMENT
+        # MCP39F_PORT as given, last (after ADECWATTS_PORT with the MV2).
+        assert lines[-1] == f"MCP39F_PORT={meter.port}"
+        assert sorted(lines[1:]) == sorted([
+            "COMPOSE_PROJECT_NAME=monitoring", "MONITORING_IMAGE_NAME=monitoring-service",
+            "MONITORING_CONTAINER=monitoring-service", f"MONITORING_PTP_STACK={stack}",
+            f"COMPOSE_FILE={':'.join(names)}",
+            *([f"ADECWATTS_PORT={mv2.port}"] if mv2 else []), f"MCP39F_PORT={meter.port}"])
+        tree = _tree(deploy_dir)
+        # The overrides under their own names, each TOML's content (a copy).
+        assert tree == {
+            ".env": (deploy_dir / ".env").read_bytes(),
+            "docker-compose.yml": stand_in("docker-compose.deploy.yml").encode(),
+            override: stand_in(override).encode(), "mcp39f.toml": meter.content,
+            **({mv2_override: stand_in(mv2_override).encode(), "adecwatts.toml": mv2.content}
+               if mv2 else {}),
+            **({PTP_FILE: stand_in(PTP_FILE).encode()} if ptp else {})}
+        assert _tree(tmp_path / "at-up") == tree
+        # In compose's environment as given: it interpolates the override.
+        assert _ports_seen(tmp_path, "MCP39F_PORT") == {"up": str(meter.port),
+                                                        "ps": str(meter.port)}
+        if mv2:
+            assert _ports_seen(tmp_path) == {"up": str(mv2.port), "ps": str(mv2.port)}
+        assert _down_hints(result.stdout) == [["[INFO]", *compose.split(), "down"]]
+
+    # ---- without mcp39f
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize("given", ["config", "port", "both"])
+    @pytest.mark.parametrize("drivers", [None, "", "ppk2", "picoscope", "ppk2,picoscope",
+                                         "adecwatts", "ppk2,adecwatts"],
+                             ids=["default", "empty", "ppk2", "picoscope", "ppk2-picoscope",
+                                  "mv2", "mv2-beside"])
+    def test_its_settings_without_the_driver_are_refused_before_any_change(
+            self, tmp_path, mv2, meter, drivers, given, root):
+        # Valid settings, refused for the driver they lack (the MV2's own
+        # settings given with it, the default and empty DRIVERS the PPK2's).
+        env = {} if drivers is None else _records_env(drivers, mv2, meter)
+        if given in ("config", "both"):
+            env["MCP39F_CONFIG"] = str(meter.toml)
+        if given in ("port", "both"):
+            env["MCP39F_PORT"] = str(meter.port)
+        result = self._refused_main(tmp_path, env=env, root=root)
+        assert _errors(result.stderr) == [MCP39F_WITHOUT_IT.format(drivers or "ppk2")]
+
+    @pytest.mark.parametrize("empty", ["config", "port", "both"])
+    @pytest.mark.parametrize("drivers", [None, "ppk2", "adecwatts", "ppk2,adecwatts"],
+                             ids=["default", "ppk2", "mv2", "mv2-beside"])
+    def test_without_it_a_setting_set_but_empty_counts_as_unset(self, tmp_path, mv2, meter,
+                                                                drivers, empty):
+        # No effect at all: the deployment without them, the MV2's included.
+        env = {} if drivers is None else _records_env(drivers, mv2, meter)
+        env.update({name: "" for name in {"config": ["MCP39F_CONFIG"], "port": ["MCP39F_PORT"],
+                                          "both": ["MCP39F_CONFIG", "MCP39F_PORT"]}[empty]})
+        result, commands, src, deploy_dir = self._main(tmp_path, env=env)
+        assert result.returncode == 0, result.stderr
+        assert "mcp39f" not in result.stderr.lower()
+        if drivers in (None, "ppk2"):
+            assert commands == _deploy(tmp_path, src, deploy_dir)
+            assert (deploy_dir / ".env").read_text() == "\n".join([
+                ENV_COMMENT, "COMPOSE_PROJECT_NAME=monitoring",
+                "MONITORING_IMAGE_NAME=monitoring-service",
+                "MONITORING_CONTAINER=monitoring-service", "MONITORING_PTP_STACK=container", ""])
+            assert _tree(deploy_dir) == {
+                ".env": (deploy_dir / ".env").read_bytes(),
+                "docker-compose.yml": stand_in("docker-compose.deploy.yml").encode()}
+            assert _down_hints(result.stdout) == [
+                ["[INFO]", "docker", "compose", "-p", "monitoring", "-f",
+                 f"{deploy_dir}/docker-compose.yml", "down"]]
+        else:
+            alone = drivers == "adecwatts"
+            TestAdecwatts()._assert_deployed(
+                tmp_path, result, commands, deploy_dir, mv2, MV2_ALONE if alone else MV2_BESIDE,
+                "none" if alone else "container", drivers)
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize("given", ["config", "port", "both"])
+    @pytest.mark.parametrize("drivers", ["mcp39f", "ppk2,mcp39f"])
+    def test_the_mv2_s_settings_without_its_driver_are_refused_beside_it(
+            self, tmp_path, mv2, meter, drivers, given, root):
+        # The MCP39F configured, the MV2's settings stray: the MV2's refusal.
+        env = meter.env(drivers)
+        if given in ("config", "both"):
+            env["ADECWATTS_CONFIG"] = str(mv2.toml)
+        if given in ("port", "both"):
+            env["ADECWATTS_PORT"] = str(mv2.port)
+        result = self._refused_main(tmp_path, env=env, root=root)
+        assert _errors(result.stderr) == [MV2_WITHOUT_IT.format(drivers)]
+
+    @pytest.mark.parametrize("empty", ["config", "port", "both"])
+    @pytest.mark.parametrize(("drivers", "override", "stack"), [
+        ("mcp39f", MCP39F_ALONE, "none"), ("ppk2,mcp39f", MCP39F_BESIDE, "container"),
+    ], ids=["alone", "beside-ppk2"])
+    def test_the_mv2_s_settings_set_but_empty_count_as_unset(self, tmp_path, meter, drivers,
+                                                             override, stack, empty):
+        env = meter.env(drivers)
+        env.update({name: "" for name in {"config": ["ADECWATTS_CONFIG"],
+                                          "port": ["ADECWATTS_PORT"],
+                                          "both": ["ADECWATTS_CONFIG", "ADECWATTS_PORT"]}[empty]})
+        result, commands, src, deploy_dir = self._main(tmp_path, env=env)
+        self._assert_deployed(tmp_path, result, commands, src, deploy_dir, meter, override, stack,
+                              drivers)
+        assert "adecwatts" not in result.stderr.lower()
+
+    # ---- with mcp39f: its settings
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize("config", [
+        "unset", "empty", "directory", "directory-with-a-space", "missing",
+        pytest.param("unreadable", marks=pytest.mark.skipif(
+            os.geteuid() == 0, reason="root reads a file whatever its mode")),
+    ])
+    @pytest.mark.parametrize("drivers", ["mcp39f", "ppk2,mcp39f", "adecwatts,mcp39f"])
+    def test_a_config_that_is_not_a_readable_file_is_refused_before_any_change(
+            self, tmp_path, mv2, meter, drivers, config, root):
+        # The port is fine (and the MV2's settings with it): the refusal names
+        # the MCP39F's TOML only.
+        env = _records_env(drivers, mv2, meter)
+        if config == "unset":
+            del env["MCP39F_CONFIG"]
+        elif config == "empty":
+            env["MCP39F_CONFIG"] = ""
+        elif config == "directory":
+            env["MCP39F_CONFIG"] = str(meter.toml.parent)
+        elif config == "directory-with-a-space":
+            # One word: a test word-split would pass it.
+            (tmp_path / "my meters").mkdir()
+            env["MCP39F_CONFIG"] = str(tmp_path / "my meters")
+        elif config == "missing":
+            env["MCP39F_CONFIG"] = str(meter.toml.parent / "missing.toml")
+        else:
+            meter.toml.chmod(0)
+        result = self._refused_main(tmp_path, env=env, root=root)
+        assert _errors(result.stderr) == [MCP39F_NEEDS_CONFIG.format(drivers)]
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize("port", ["unset", "empty", "missing", "regular-file", "directory",
+                                      "link-to-a-file", "dangling-link"])
+    @pytest.mark.parametrize("drivers", ["mcp39f", "ppk2,mcp39f", "adecwatts,mcp39f"])
+    def test_a_port_that_is_not_a_character_device_is_refused_before_any_change(
+            self, tmp_path, mv2, meter, drivers, port, root):
+        env = _records_env(drivers, mv2, meter)
+        regular = tmp_path / "ttyACM-file"
+        regular.write_text("not a device\n")
+        by_id = meter.port.parent
+        values = {"empty": "", "missing": str(by_id / "usb-unplugged-if00"),
+                  "regular-file": str(regular), "directory": str(by_id)}
+        if port == "link-to-a-file":
+            (by_id / "usb-file-link").symlink_to(regular)
+            values[port] = str(by_id / "usb-file-link")
+        elif port == "dangling-link":
+            (by_id / "usb-gone").symlink_to(tmp_path / "ttyACM-gone")
+            values[port] = str(by_id / "usb-gone")
+        if port == "unset":
+            del env["MCP39F_PORT"]
+        else:
+            env["MCP39F_PORT"] = values[port]
+        result = self._refused_main(tmp_path, env=env, root=root)
+        assert _errors(result.stderr) == [MCP39F_NEEDS_PORT.format(drivers)]
+
+    @pytest.mark.parametrize("given", ["unset", "empty", "both-wrong"])
+    @pytest.mark.parametrize("drivers", ["mcp39f", "ppk2,mcp39f", "mcp39f,ppk2"])
+    def test_its_config_is_checked_before_its_port(self, tmp_path, meter, drivers, given):
+        env = {"DRIVERS": drivers}
+        if given == "empty":
+            env.update(MCP39F_CONFIG="", MCP39F_PORT="")
+        elif given == "both-wrong":
+            regular = tmp_path / "ttyACM-file"
+            regular.write_text("not a device\n")
+            env.update(MCP39F_CONFIG=str(meter.toml.parent), MCP39F_PORT=str(regular))
+        result = self._refused_main(tmp_path, env=env, root=False)
+        assert _errors(result.stderr) == [MCP39F_NEEDS_CONFIG.format(drivers)]
+
+    @pytest.mark.parametrize("mv2_missing", ["config", "port"])
+    @pytest.mark.parametrize("drivers", ["adecwatts,mcp39f", "mcp39f,adecwatts",
+                                         "mcp39f,ppk2,adecwatts"])
+    def test_with_the_mv2_its_checks_come_first(self, tmp_path, mv2, drivers, mv2_missing):
+        # The MCP39F's settings missing too, whatever DRIVERS' order.
+        env = {"DRIVERS": drivers}
+        if mv2_missing == "port":
+            env["ADECWATTS_CONFIG"] = str(mv2.toml)
+        result = self._refused_main(tmp_path, env=env, root=False)
+        expected = MV2_NEEDS_CONFIG if mv2_missing == "config" else MV2_NEEDS_PORT
+        assert _errors(result.stderr) == [expected.format(drivers)]
+
+    @pytest.mark.parametrize(("drivers", "given", "expected"), [
+        # The MV2's settings without its driver, the MCP39F's missing (or its
+        # port): the MV2's refusal.
+        ("mcp39f", ("ADECWATTS_CONFIG",), MV2_WITHOUT_IT),
+        ("ppk2,mcp39f", ("ADECWATTS_PORT",), MV2_WITHOUT_IT),
+        ("mcp39f", ("ADECWATTS_CONFIG", "MCP39F_CONFIG"), MV2_WITHOUT_IT),
+        # The MCP39F's settings without its driver, the MV2's missing (or its
+        # port): the MV2's refusal too.
+        ("adecwatts", ("MCP39F_CONFIG",), MV2_NEEDS_CONFIG),
+        ("ppk2,adecwatts", ("MCP39F_PORT",), MV2_NEEDS_CONFIG),
+        ("adecwatts", ("ADECWATTS_CONFIG", "MCP39F_PORT"), MV2_NEEDS_PORT),
+    ], ids=["mv2-stray-meter-missing", "mv2-stray-beside-meter-missing",
+            "mv2-stray-meter-port-missing", "meter-stray-mv2-missing",
+            "meter-stray-beside-mv2-missing", "meter-stray-mv2-port-missing"])
+    def test_with_the_mv2_its_checks_come_first_stray_settings_included(
+            self, tmp_path, mv2, meter, drivers, given, expected):
+        # A setting given without its driver is one of that driver's checks:
+        # the MV2's, refused or required, come before the MCP39F's.
+        values = {"ADECWATTS_CONFIG": str(mv2.toml), "ADECWATTS_PORT": str(mv2.port),
+                  "MCP39F_CONFIG": str(meter.toml), "MCP39F_PORT": str(meter.port)}
+        env = {"DRIVERS": drivers, **{name: values[name] for name in given}}
+        result = self._refused_main(tmp_path, env=env, root=False)
+        assert _errors(result.stderr) == [expected.format(drivers)]
+
+    @pytest.mark.parametrize("device", ["character-device", "link-to-it", "relative-link",
+                                        "through-a-linked-directory"])
+    @pytest.mark.parametrize("drivers", ["mcp39f", "ppk2,mcp39f"])
+    def test_the_port_is_a_character_device_or_a_link_to_one_kept_as_given(
+            self, tmp_path, meter, drivers, device):
+        # Never resolved: the container maps it at the same path, as the TOML
+        # names it (a by-id link, relative as udev makes it, or reached
+        # through a linked directory).
+        if device == "character-device":
+            meter.port = Path("/dev/null")
+        elif device == "relative-link":
+            dev = tmp_path / "dev"
+            (dev / "serial" / "by-id").mkdir(parents=True)
+            (dev / "ttyACM0").symlink_to("/dev/null")
+            meter.port = dev / "serial" / "by-id" / meter.port.name
+            meter.port.symlink_to("../../ttyACM0")
+        elif device == "through-a-linked-directory":
+            (tmp_path / "serial-alias").symlink_to(meter.port.parent.parent)
+            meter.port = tmp_path / "serial-alias" / "by-id" / meter.port.name
+        result, _, _, deploy_dir = self._main(tmp_path, env=meter.env(drivers))
+        assert result.returncode == 0, result.stderr
+        assert (deploy_dir / ".env").read_text().splitlines()[-1] == f"MCP39F_PORT={meter.port}"
+        assert _ports_seen(tmp_path, "MCP39F_PORT") == {"up": str(meter.port),
+                                                        "ps": str(meter.port)}
+
+    def test_a_toml_path_with_a_space_is_copied(self, tmp_path, meter):
+        spaced = tmp_path / "my meter" / "mcp39f bench.toml"
+        spaced.parent.mkdir()
+        shutil.copy(meter.toml, spaced)
+        meter.toml = spaced
+        result, commands, src, deploy_dir = self._main(tmp_path, env=meter.env("mcp39f"))
+        self._assert_deployed(tmp_path, result, commands, src, deploy_dir, meter, MCP39F_ALONE,
+                              "none", "mcp39f")
+
+    @pytest.mark.parametrize("link", ["absolute", "relative"])
+    @pytest.mark.parametrize(("drivers", "override", "mv2_override", "stack"), [
+        ("mcp39f", MCP39F_ALONE, None, "none"),
+        ("adecwatts,mcp39f", MCP39F_ALONE, MV2_ALONE, "none"),
+        ("ppk2,adecwatts,mcp39f", MCP39F_BESIDE, MV2_BESIDE, "container"),
+    ], ids=["alone", "records", "beside"])
+    def test_a_toml_given_through_a_link_is_deployed_as_a_copy(
+            self, tmp_path, mv2, meter, drivers, override, mv2_override, stack, link):
+        # A readable file reached through a link (a host keeping
+        # /etc/monitoring/<name>.toml pointing at its bench's TOML): each
+        # <driver>.toml beside the manifest holds the TOML's content, a file
+        # of its own (a copy of the link would follow its target, or dangle
+        # there once relative), as for a TOML given directly.
+        links = tmp_path / "etc-monitoring"
+        links.mkdir()
+        for holder in (meter, mv2):
+            link_path = links / holder.toml.name
+            link_path.symlink_to(holder.toml if link == "absolute"
+                                 else os.path.relpath(holder.toml, links))
+            assert link_path.is_symlink() and link_path.read_bytes() == holder.content
+            holder.toml = link_path
+        result, commands, src, deploy_dir = self._main(tmp_path,
+                                                       env=_records_env(drivers, mv2, meter))
+        self._assert_deployed(tmp_path, result, commands, src, deploy_dir, meter, override, stack,
+                              drivers, mv2=mv2 if mv2_override else None,
+                              mv2_override=mv2_override)
+
+    # ---- --ptp-only: none of its settings
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize("given", ["config", "port", "config-port-empty",
+                                       "port-config-empty"])
+    @pytest.mark.parametrize("how", ["flag", "environment"])
+    @pytest.mark.parametrize("drivers", [None, "mcp39f", "ppk2,mcp39f", "adecwatts,mcp39f"],
+                             ids=["default", "mcp39f", "ppk2-mcp39f", "adecwatts-mcp39f"])
+    def test_ptp_only_refuses_a_non_empty_setting_before_any_change(
+            self, tmp_path, meter, drivers, how, given, root):
+        args, env = TestPtpOnlyRecordsSettings.HOW[how]
+        env = {**env, **({} if drivers is None else {"DRIVERS": drivers})}
+        if given.startswith("config"):
+            env["MCP39F_CONFIG"] = str(meter.toml)
+        else:
+            env["MCP39F_PORT"] = str(meter.port)
+        if given == "config-port-empty":
+            env["MCP39F_PORT"] = ""
+        elif given == "port-config-empty":
+            env["MCP39F_CONFIG"] = ""
+        result = self._refused_main(tmp_path, *args, env=env, root=root)
+        assert _errors(result.stderr) == [PTP_ONLY_MCP39F]
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize("given", [
+        ("ADECWATTS_CONFIG", "MCP39F_CONFIG"), ("ADECWATTS_PORT", "MCP39F_CONFIG"),
+        ("ADECWATTS_CONFIG", "MCP39F_PORT"),
+        ("ADECWATTS_CONFIG", "ADECWATTS_PORT", "MCP39F_CONFIG", "MCP39F_PORT"),
+    ], ids=["configs", "mv2-port-meter-config", "mv2-config-meter-port", "all-four"])
+    @pytest.mark.parametrize("how", ["flag", "environment"])
+    @pytest.mark.parametrize("drivers", [None, "adecwatts,mcp39f", "mcp39f,adecwatts"],
+                             ids=["default", "mv2-first", "mcp39f-first"])
+    def test_ptp_only_refuses_the_mv2_s_settings_first(self, tmp_path, mv2, meter, drivers, how,
+                                                       given, root):
+        # Both drivers' settings given (valid ones): the MV2's checks come
+        # before the MCP39F's, whatever DRIVERS' order, so its refusal alone.
+        args, env = TestPtpOnlyRecordsSettings.HOW[how]
+        env = {**env, **({} if drivers is None else {"DRIVERS": drivers})}
+        values = {"ADECWATTS_CONFIG": str(mv2.toml), "ADECWATTS_PORT": str(mv2.port),
+                  "MCP39F_CONFIG": str(meter.toml), "MCP39F_PORT": str(meter.port)}
+        env.update({name: values[name] for name in given})
+        result = self._refused_main(tmp_path, *args, env=env, root=root)
+        assert _errors(result.stderr) == [PTP_ONLY_MV2]
+
+    @pytest.mark.parametrize("settings", ["unset", "config-empty", "port-empty", "all-empty"])
+    @pytest.mark.parametrize("how", ["flag", "environment"])
+    @pytest.mark.parametrize("drivers", [None, "mcp39f", "ppk2,mcp39f", "mcp39f,ppk2",
+                                         "adecwatts,mcp39f", "mcp39f,adecwatts"],
+                             ids=["default", "mcp39f", "ppk2-mcp39f", "mcp39f-ppk2",
+                                  "adecwatts-mcp39f", "mcp39f-adecwatts"])
+    def test_ptp_only_needs_none_of_its_settings(self, tmp_path, drivers, how, settings):
+        # all-empty: the MV2's two settings set but empty as well.
+        args, env = TestPtpOnlyRecordsSettings.HOW[how]
+        env = {**env, **({} if drivers is None else {"DRIVERS": drivers})}
+        if settings in ("config-empty", "all-empty"):
+            env["MCP39F_CONFIG"] = ""
+        if settings in ("port-empty", "all-empty"):
+            env["MCP39F_PORT"] = ""
+        if settings == "all-empty":
+            env.update(ADECWATTS_CONFIG="", ADECWATTS_PORT="")
+        result, commands, src, deploy_dir = self._main(tmp_path, *args, env=env)
+        TestPtpOnlyRecordsSettings._assert_ptp_only(tmp_path, result, commands, src, deploy_dir,
+                                                    drivers or "ppk2")
+        assert "MCP39F" not in (deploy_dir / ".env").read_text()
+
+    @pytest.mark.parametrize("drivers", ["mcp39f", "adecwatts,mcp39f", "ppk2,mcp39f"])
+    def test_ptp_only_over_the_container_s_stack_stops_it_before_up(self, tmp_path, drivers):
+        # --ptp-only implies ptp-container, and so its rule (ADR 0022 s4).
+        _old_deployment(tmp_path / "deploy", "container")
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp-only", env={"DRIVERS": drivers},
+            containers=[("monitoring-service", "running")])
+        assert result.returncode == 0, result.stderr
+        assert commands == TestPtpContainer._ptp_only(
+            src, deploy_dir, stop=f"docker stop monitoring-service [DRIVERS={drivers}]",
+            drivers=drivers)
+        assert _env_file(deploy_dir) == TestPtpContainer.PTP_ONLY_ENV
+
+    @pytest.mark.parametrize("drivers", ["mcp39f", "adecwatts,mcp39f"])
+    def test_ptp_only_refuses_units_in_use_without_consent(self, tmp_path, drivers):
+        result, commands, _, deploy_dir = self._main(tmp_path, "--ptp-only",
+                                                     env={"DRIVERS": drivers},
+                                                     enabled=["phc2sys-client.service"])
+        TestPtpContainer._refused(tmp_path, result, commands, deploy_dir)
+        assert "STOP_HOST_PTP=1" in result.stderr
+
+    # ---- records drivers only
+
+    @pytest.mark.parametrize(("drivers", "mv2_override"), [
+        ("mcp39f", None), ("mcp39f,mcp39f", None), ("adecwatts,mcp39f", MV2_ALONE),
+        ("mcp39f,adecwatts", MV2_ALONE)], ids=["mcp39f", "twice", "mv2-first", "mv2-after"])
+    def test_records_drivers_only_deploy_the_unprivileged_overrides(self, tmp_path, mv2, meter,
+                                                                    drivers, mv2_override):
+        result, commands, src, deploy_dir = self._main(tmp_path,
+                                                       env=_records_env(drivers, mv2, meter))
+        self._assert_deployed(tmp_path, result, commands, src, deploy_dir, meter, MCP39F_ALONE,
+                              "none", drivers, mv2=mv2 if mv2_override else None,
+                              mv2_override=mv2_override)
+
+    @pytest.mark.parametrize(("args", "env", "stack"), [
+        ([], {}, "none"), ([], {"PTP_STACK": ""}, "none"), (["--ptp", "none"], {}, "none"),
+        ([], {"PTP_STACK": "none"}, "none"), (["--ptp", "host"], {}, "host"),
+        (["--ptp=host"], {}, "host"), ([], {"PTP_STACK": "host"}, "host"),
+    ], ids=["unset", "empty", "option-none", "env-none", "option-host", "option-equals-host",
+            "env-host"])
+    @pytest.mark.parametrize("drivers", ["mcp39f", "adecwatts,mcp39f", "mcp39f,adecwatts"])
+    def test_records_drivers_only_run_no_stack_by_default_or_the_hosts(
+            self, tmp_path, mv2, meter, drivers, args, env, stack):
+        # The host's three units active and enabled, no terminal: none and
+        # host deploy beside them, neither refused nor retired.
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, *args, env={**_records_env(drivers, mv2, meter), **env},
+            active=HOST_UNITS, enabled=HOST_UNITS)
+        self._assert_deployed(tmp_path, result, commands, src, deploy_dir, meter, MCP39F_ALONE,
+                              stack, drivers, mv2=mv2 if "adecwatts" in drivers else None,
+                              mv2_override=MV2_ALONE)
+
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--ptp", "ptp-container"], {}), ([], {"PTP_STACK": "ptp-container"}),
+    ], ids=["option", "environment"])
+    @pytest.mark.parametrize("drivers", ["mcp39f", "adecwatts,mcp39f", "mcp39f,adecwatts"])
+    def test_records_drivers_only_accept_the_ptp_container(self, tmp_path, mv2, meter, drivers,
+                                                           args, env):
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, *args, env={**_records_env(drivers, mv2, meter), **env})
+        self._assert_deployed(tmp_path, result, commands, src, deploy_dir, meter, MCP39F_ALONE,
+                              "ptp-container", drivers,
+                              mv2=mv2 if "adecwatts" in drivers else None,
+                              mv2_override=MV2_ALONE, ptp=True)
+
+    def test_the_mcp39f_alone_with_the_ptp_container_refuses_units_in_use_without_consent(
+            self, tmp_path, meter):
+        result, commands, _, deploy_dir = self._main(tmp_path, "--ptp", "ptp-container",
+                                                     env=meter.env("mcp39f"),
+                                                     enabled=["pps-enable.service"])
+        TestPtpContainer._refused(tmp_path, result, commands, deploy_dir)
+        assert "STOP_HOST_PTP=1" in result.stderr
+
+    @pytest.mark.parametrize("drivers", ["mcp39f", "adecwatts,mcp39f", "mcp39f,adecwatts"])
+    def test_records_drivers_only_ask_no_stack_on_a_terminal(self, tmp_path, mv2, meter, drivers):
+        # An answer waits on the terminal: asked, it would give host.
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, b"host\n")
+            result, _, _, deploy_dir = self._main(tmp_path, env=_records_env(drivers, mv2, meter),
+                                                  active=HOST_UNITS, stdin=follower)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        assert result.returncode == 0, result.stderr
+        assert _asked_stacks(result.stderr) is None, result.stderr
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "none"
+
+    @pytest.mark.parametrize("args", [["--ptp", "host"], ["--ptp=host"]])
+    @pytest.mark.parametrize("active", [[], HOST_UNITS[:2]], ids=["none-active", "two-active"])
+    @pytest.mark.parametrize("drivers", ["mcp39f", "adecwatts,mcp39f", "mcp39f,adecwatts"])
+    def test_records_drivers_only_keep_the_host_stack_s_check(self, tmp_path, mv2, meter,
+                                                              drivers, active, args):
+        result, commands, _, deploy_dir = self._main(
+            tmp_path, *args, env=_records_env(drivers, mv2, meter), active=active)
+        TestPtpContainer._refused(tmp_path, result, commands, deploy_dir)
+        assert "not active: " in result.stderr
+        assert "install.sh --ptp host" in result.stderr
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--ptp", "container"], {}), (["--ptp=container"], {}), ([], {"PTP_STACK": "container"}),
+    ], ids=["option", "option-equals", "environment"])
+    @pytest.mark.parametrize(("drivers", "label"), [
+        ("mcp39f", "mcp39f driver"), ("mcp39f,mcp39f", "mcp39f driver"),
+        ("adecwatts,mcp39f", BOTH_RECORDS_DRIVERS), ("mcp39f,adecwatts", BOTH_RECORDS_DRIVERS),
+        ("mcp39f,adecwatts,mcp39f", BOTH_RECORDS_DRIVERS),
+        # The MV2 alone, today's text byte for byte.
+        ("adecwatts", "adecwatts driver"), ("adecwatts,adecwatts", "adecwatts driver"),
+    ], ids=["mcp39f", "mcp39f-twice", "mv2-first", "mv2-after", "mv2-between", "mv2",
+            "mv2-twice"])
+    def test_records_drivers_only_refuse_the_container_stack_before_any_change(
+            self, tmp_path, mv2, meter, drivers, label, args, env, root):
+        result = self._refused_main(tmp_path, *args, env={**_records_env(drivers, mv2, meter),
+                                                          **env}, root=root)
+        assert _errors(result.stderr) == [UNPRIVILEGED_STACK.format(label)]
+
+    @pytest.mark.parametrize("stack", ["container", "host"])
+    @pytest.mark.parametrize(("drivers", "missing", "expected"), [
+        ("mcp39f", "MCP39F_CONFIG", MCP39F_NEEDS_CONFIG),
+        ("mcp39f", "MCP39F_PORT", MCP39F_NEEDS_PORT),
+        ("adecwatts,mcp39f", "MCP39F_CONFIG", MCP39F_NEEDS_CONFIG),
+        ("mcp39f,adecwatts", "ADECWATTS_PORT", MV2_NEEDS_PORT),
+    ], ids=["mcp39f-config", "mcp39f-port", "both-mcp39f-config", "both-mv2-port"])
+    def test_their_settings_are_checked_before_the_stack(self, tmp_path, mv2, meter, drivers,
+                                                         missing, expected, stack):
+        # container (refused for them) and host (its units inactive): the
+        # missing setting is what refuses.
+        env = _records_env(drivers, mv2, meter)
+        del env[missing]
+        result = self._refused_main(tmp_path, "--ptp", stack, env=env, root=False)
+        assert _errors(result.stderr) == [expected.format(drivers)]
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize(("drivers", "stray", "expected"), [
+        ("adecwatts", "MCP39F_CONFIG", MCP39F_WITHOUT_IT),
+        ("adecwatts", "MCP39F_PORT", MCP39F_WITHOUT_IT),
+        ("mcp39f", "ADECWATTS_CONFIG", MV2_WITHOUT_IT),
+        ("mcp39f", "ADECWATTS_PORT", MV2_WITHOUT_IT),
+    ], ids=["mv2-meter-config", "mv2-meter-port", "meter-mv2-config", "meter-mv2-port"])
+    def test_a_stray_setting_is_refused_before_the_stack(self, tmp_path, mv2, meter, drivers,
+                                                         stray, expected, root):
+        # A records driver alone, configured, with container (refused for it)
+        # and the other driver's setting given: a settings check, so refused
+        # first, not the unprivileged container's refusal.
+        values = {"ADECWATTS_CONFIG": str(mv2.toml), "ADECWATTS_PORT": str(mv2.port),
+                  "MCP39F_CONFIG": str(meter.toml), "MCP39F_PORT": str(meter.port)}
+        env = {**_records_env(drivers, mv2, meter), stray: values[stray]}
+        result = self._refused_main(tmp_path, "--ptp", "container", env=env, root=root)
+        assert _errors(result.stderr) == [expected.format(drivers)]
+
+    # ---- beside a samples driver
+
+    @pytest.mark.parametrize(("drivers", "mv2_override"), [
+        ("ppk2,mcp39f", None), ("mcp39f,ppk2", None), ("picoscope,mcp39f", None),
+        ("ppk2,adecwatts,mcp39f", MV2_BESIDE), ("mcp39f,adecwatts,ppk2", MV2_BESIDE),
+    ], ids=["ppk2", "ppk2-after", "picoscope", "all-three", "all-three-reversed"])
+    def test_beside_a_samples_driver_the_privileged_overrides_and_the_container_stack(
+            self, tmp_path, mv2, meter, drivers, mv2_override):
+        result, commands, src, deploy_dir = self._main(tmp_path,
+                                                       env=_records_env(drivers, mv2, meter))
+        self._assert_deployed(tmp_path, result, commands, src, deploy_dir, meter, MCP39F_BESIDE,
+                              "container", drivers, mv2=mv2 if mv2_override else None,
+                              mv2_override=mv2_override)
+
+    @pytest.mark.parametrize(("args", "env", "stack"), [
+        (["--ptp", "container"], {}, "container"), ([], {"PTP_STACK": "container"}, "container"),
+        (["--ptp", "none"], {}, "none"), (["--ptp", "ptp-container"], {}, "ptp-container"),
+    ], ids=["option-container", "env-container", "option-none", "option-ptp-container"])
+    @pytest.mark.parametrize("drivers", ["ppk2,mcp39f", "ppk2,adecwatts,mcp39f"])
+    def test_beside_a_samples_driver_the_stack_is_chosen_as_before(self, tmp_path, mv2, meter,
+                                                                   drivers, args, env, stack):
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, *args, env={**_records_env(drivers, mv2, meter), **env})
+        self._assert_deployed(tmp_path, result, commands, src, deploy_dir, meter, MCP39F_BESIDE,
+                              stack, drivers, mv2=mv2 if "adecwatts" in drivers else None,
+                              mv2_override=MV2_BESIDE, ptp=stack == "ptp-container")
+
+    @pytest.mark.parametrize("drivers", ["ppk2,mcp39f", "picoscope,mcp39f",
+                                         "ppk2,adecwatts,mcp39f"])
+    def test_beside_a_samples_driver_a_terminal_is_asked(self, tmp_path, mv2, meter, drivers):
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, b"host\n")
+            result, _, _, deploy_dir = self._main(tmp_path, env=_records_env(drivers, mv2, meter),
+                                                  active=HOST_UNITS, stdin=follower)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        assert result.returncode == 0, result.stderr
+        assert sorted(_asked_stacks(result.stderr) or []) == sorted(STACKS), result.stderr
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "host"
+
+    def test_beside_a_samples_driver_units_in_use_are_refused_without_consent(self, tmp_path,
+                                                                            meter):
+        # The container's stack, as before: no terminal, no STOP_HOST_PTP.
+        result, commands, _, deploy_dir = self._main(tmp_path, env=meter.env("ppk2,mcp39f"),
+                                                     enabled=["pps-enable.service"])
+        TestPtpContainer._refused(tmp_path, result, commands, deploy_dir)
+        assert "STOP_HOST_PTP=1" in result.stderr
+
+    # ---- the compose files, the .env, moving the stack
+
+    @pytest.mark.parametrize(("drivers", "stack", "names"), [
+        ("mcp39f", "none", [MCP39F_ALONE]),
+        ("mcp39f", "host", [MCP39F_ALONE]),
+        ("mcp39f", "ptp-container", [MCP39F_ALONE, PTP_FILE]),
+        ("adecwatts,mcp39f", "none", [MV2_ALONE, MCP39F_ALONE]),
+        ("mcp39f,adecwatts", "host", [MV2_ALONE, MCP39F_ALONE]),
+        ("mcp39f,adecwatts", "ptp-container", [MV2_ALONE, MCP39F_ALONE, PTP_FILE]),
+        ("ppk2,mcp39f", "container", [MCP39F_BESIDE]),
+        ("mcp39f,ppk2", "none", [MCP39F_BESIDE]),
+        ("ppk2,mcp39f", "ptp-container", [MCP39F_BESIDE, PTP_FILE]),
+        ("ppk2,adecwatts,mcp39f", "container", [MV2_BESIDE, MCP39F_BESIDE]),
+        ("mcp39f,picoscope,adecwatts", "ptp-container", [MV2_BESIDE, MCP39F_BESIDE, PTP_FILE]),
+    ], ids=["alone-none", "alone-host", "alone-ptp", "records-none", "records-reversed-host",
+            "records-reversed-ptp", "beside-container", "beside-reversed-none", "beside-ptp",
+            "three-container", "three-reversed-ptp"])
+    def test_the_compose_files_in_order(self, tmp_path, mv2, meter, drivers, stack, names):
+        # The MV2's override before the MCP39F's whatever DRIVERS' order, the
+        # PTP container's last: in COMPOSE_FILE, up -d, ps and the down hint.
+        result, commands, _, deploy_dir = self._main(
+            tmp_path, "--ptp", stack, env=_records_env(drivers, mv2, meter),
+            **({"active": HOST_UNITS} if stack == "host" else {}))
+        assert result.returncode == 0, result.stderr
+        used = ["docker-compose.yml", *names]
+        settings = _env_file(deploy_dir)
+        assert settings["COMPOSE_FILE"] == ":".join(used)
+        assert settings["MONITORING_PTP_STACK"] == stack
+        compose = "docker compose -p monitoring " + " ".join(
+            f"-f {deploy_dir}/{name}" for name in used)
+        assert [command for command in commands if command.startswith("docker compose -p")] == [
+            f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+            f"{compose} ps [DRIVERS={drivers}]"]
+        assert _down_hints(result.stdout) == [["[INFO]", *compose.split(), "down"]]
+        assert sorted(name for name in _tree(deploy_dir) if name.startswith("docker-compose")) == (
+            sorted(used))
+        assert (deploy_dir / ".env").read_text().splitlines()[-1] == f"MCP39F_PORT={meter.port}"
+
+    def test_moving_to_the_ptp_container_stops_the_container_s_stack_before_up(self, tmp_path,
+                                                                               meter):
+        # Beside the PPK2 the container may run the stack: moved to the PTP
+        # container, it stops first (ADR 0022 s4).
+        _old_deployment(tmp_path / "deploy", "container", extra=(
+            f"COMPOSE_FILE=docker-compose.yml:{MCP39F_BESIDE}", f"MCP39F_PORT={meter.port}"))
+        result, commands, _, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container", env=meter.env("ppk2,mcp39f"),
+            containers=[("monitoring-service", "running")])
+        assert result.returncode == 0, result.stderr
+        stops = [command for command in commands if command.startswith("docker stop")]
+        assert stops == ["docker stop monitoring-service [DRIVERS=ppk2,mcp39f]"]
+        assert commands.index(stops[0]) == len(commands) - 3
+
+    @pytest.mark.parametrize("second", ["mcp39f", "mv2"])
+    def test_a_second_deployment_leaves_the_first_alone(self, tmp_path, mv2, meter, second):
+        # Two deployments on one host (maintainer): the MV2's deployment
+        # and the MCP39F's, each under its own directory, project, image,
+        # container and endpoints; either installed beside the other.
+        names = {
+            "mv2": {"dir": tmp_path / "mv2-deploy", "name": "monitoring-service",
+                    "project": "monitoring", "control": "127.0.0.1:9000",
+                    "data": "127.0.0.1:9001", "env": mv2.env("adecwatts"),
+                    "override": MV2_ALONE, "toml": ("adecwatts.toml", mv2.content),
+                    "port": ("ADECWATTS_PORT", mv2.port)},
+            "mcp39f": {"dir": tmp_path / "mcp39f-deploy", "name": "monitoring-mcp39f",
+                       "project": "monitoring-mcp39f", "control": "127.0.0.1:9100",
+                       "data": "127.0.0.1:9101", "env": meter.env("mcp39f"),
+                       "override": MCP39F_ALONE, "toml": ("mcp39f.toml", meter.content),
+                       "port": ("MCP39F_PORT", meter.port)}}
+        new, old = names[second], names["mv2" if second == "mcp39f" else "mcp39f"]
+        old["dir"].mkdir()
+        (old["dir"] / "docker-compose.yml").write_text("# the earlier manifest\n")
+        (old["dir"] / old["override"]).write_text("# the earlier override\n")
+        (old["dir"] / old["toml"][0]).write_bytes(old["toml"][1])
+        (old["dir"] / ".env").write_text("\n".join([
+            ENV_COMMENT, f"COMPOSE_PROJECT_NAME={old['project']}",
+            f"MONITORING_IMAGE_NAME={old['name']}", f"MONITORING_CONTAINER={old['name']}",
+            "MONITORING_PTP_STACK=none", f"MONITORING_CONTROL_ADDR={old['control']}",
+            f"MONITORING_DATA_ADDR={old['data']}",
+            f"COMPOSE_FILE=docker-compose.yml:{old['override']}",
+            f"{old['port'][0]}={old['port'][1]}", ""]))
+        before = _tree(old["dir"])
+        env = {**new["env"], "MONITORING_PROJECT": new["project"],
+               "MONITORING_IMAGE_NAME": new["name"], "MONITORING_CONTAINER": new["name"],
+               "MONITORING_CONTROL_ADDR": new["control"], "MONITORING_DATA_ADDR": new["data"]}
+        result, commands, _, deploy_dir = self._main(
+            tmp_path, "--ptp", "none", env=env, deploy_dir=new["dir"],
+            containers=[(old["name"], "running")])
+        assert result.returncode == 0, result.stderr
+        assert _tree(old["dir"]) == before
+        # Its container still runs: never stopped nor removed.
+        assert f"{old['name']} running" in (tmp_path / CONTAINERS).read_text().splitlines()
+        docker = [call_ for call_ in stub_calls(tmp_path) if call_.startswith("docker ")]
+        assert [call_ for call_ in docker if " up -d " in call_]
+        for call_ in docker:
+            words = call_.split()
+            assert old["project"] not in words and str(old["dir"]) not in call_, call_
+            assert not [word for word in words if old["name"] in word], call_
+            if "-p" in words:
+                assert words[words.index("-p") + 1] == new["project"], call_
+        lines = (new["dir"] / ".env").read_text().splitlines()
+        assert lines[0] == ENV_COMMENT
+        if second == "mcp39f":
+            assert lines[-1] == f"MCP39F_PORT={meter.port}"
+        assert sorted(lines[1:]) == sorted([
+            f"COMPOSE_PROJECT_NAME={new['project']}", f"MONITORING_IMAGE_NAME={new['name']}",
+            f"MONITORING_CONTAINER={new['name']}", "MONITORING_PTP_STACK=none",
+            f"MONITORING_CONTROL_ADDR={new['control']}", f"MONITORING_DATA_ADDR={new['data']}",
+            f"COMPOSE_FILE=docker-compose.yml:{new['override']}",
+            f"{new['port'][0]}={new['port'][1]}"])
+        assert sorted(_tree(new["dir"])) == sorted(
+            [".env", "docker-compose.yml", new["override"], new["toml"][0]])
+
+    def test_the_header_documents_it(self):
+        lines = INSTALL_DOCKER_SH.read_text().splitlines()
+        header = lines[1:next(i for i, line in enumerate(lines[1:], 1)
+                              if line and not line.startswith("#") and line != "set -euo pipefail")]
+        # An entry runs from its "#   NAME" line to the next one.
+        starts = [i for i, line in enumerate(header) if re.match(r"#   \S", line)]
+
+        def entry(name: str) -> str:
+            """The entry's text; empty when the header has none."""
+            start = next((i for i in starts if re.match(rf"#   {name}\b", header[i])), None)
+            if start is None:
+                return ""
+            end = next((i for i in starts if i > start), len(header))
+            return " ".join(line.lstrip("#").strip() for line in header[start:end])
+
+        assert re.search(r"(?<![\w-])mcp39f(?![\w-])", entry("DRIVERS")), entry("DRIVERS")
+        for name in ("MCP39F_CONFIG", "MCP39F_PORT"):
+            assert entry(name), name
+        # No sentence about mcp39f says this installer defers it or does not
+        # support it (today's "mcp39f is deferred: use a bare-metal CLI install").
+        text = " ".join(line.lstrip("#").strip() for line in header)
+        for sentence in re.split(r"(?<=[.:;])\s+", text):
+            if "mcp39f" in sentence.lower():
+                assert not re.search(r"defer|unsupported|not supported|bare-metal CLI",
+                                     sentence, re.IGNORECASE), sentence
+
+
+def _unquote(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    assert not value.startswith(("'", '"')), value
+    return value
+
+
+def _compose(path: Path) -> dict:
+    """A compose file's block mappings and sequences of scalars, comments dropped.
+
+    PyYAML is not a dependency: enough YAML to read the two overrides, refusing
+    what it does not read (tabs, flow collections, anchors, block scalars,
+    inline comments, a list item at its key's indentation).
+    """
+    root: dict = {}
+    stack: list[tuple[int, dict | list]] = [(-1, root)]
+    lines = [line for line in path.read_text().splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    for number, line in enumerate(lines):
+        content = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+        assert "\t" not in line and " #" not in content, line
+        assert not content.startswith(("{", "[", "&", "*", "|", ">", "? ")), line
+        while stack[-1][0] >= indent:
+            stack.pop()
+        parent = stack[-1][1]
+        if content.startswith("- "):
+            assert isinstance(parent, list), line
+            parent.append(_unquote(content[2:].strip()))
+            continue
+        assert isinstance(parent, dict), line
+        key, sep, value = content.partition(":")
+        assert sep and key and key not in parent, line
+        value = value.strip()
+        assert not value.startswith(("{", "[", "&", "*", "|", ">")), line
+        if value:
+            parent[key] = _unquote(value)
+            continue
+        following = lines[number + 1].strip() if number + 1 < len(lines) else ""
+        child: dict | list = [] if following.startswith("- ") else {}
+        parent[key] = child
+        stack.append((indent, child))
+    return root
+
+
+@pytest.fixture(scope="module")
+def compose_cli() -> None:
+    """``docker compose`` to merge the files (``config`` changes nothing, needs no daemon)."""
+    if shutil.which("docker") is None:
+        pytest.skip("docker not installed")
+    probe = subprocess.run(["docker", "compose", "version"], capture_output=True, text=True,
+                           check=False, timeout=60)
+    if probe.returncode != 0:
+        pytest.skip("docker compose not available")
+
+
+def _compose_config(cwd: Path, *files: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    """``docker compose [-f FILE...] config`` as JSON in ``cwd``; only PATH, HOME and ``env``."""
+    return subprocess.run(
+        ["docker", "compose", *[word for name in files for word in ("-f", name)],
+         "config", "--format", "json"],
+        cwd=cwd, env={"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/"),
+                      **(env or {})},
+        capture_output=True, text=True, check=False, timeout=60)
+
+
+def _service(result: subprocess.CompletedProcess) -> dict:
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)["services"]["monitoring"]
+
+
+def _beside_the_manifest(tmp_path, override: str) -> Path:
+    """A deployment directory as install-docker.sh fills it, from the shipped files."""
+    shutil.copy(DOCKER_DIR / "docker-compose.deploy.yml", tmp_path / "docker-compose.yml")
+    shutil.copy(DOCKER_DIR / override, tmp_path / override)
+    (tmp_path / "adecwatts.toml").write_text("# the host's TOML\n")
+    return tmp_path
+
+
+PORT = "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0"
+TOML_MOUNT = "./adecwatts.toml:/etc/monitoring/adecwatts.toml:ro"
+TOML_ENV = "MONITORING_ADECWATTS_CONFIG=/etc/monitoring/adecwatts.toml"
+
+
+class TestAdecwattsOverrides:
+    """The two overrides, read, then merged over the deployment manifest (ADR 0021 s7)."""
+
+    def test_the_mv2_alone_is_unprivileged_with_its_port_its_toml_and_nothing_else(self):
+        compose = _compose(DOCKER_DIR / MV2_ALONE)
+        assert list(compose) == ["services"]
+        assert list(compose["services"]) == ["monitoring"]
+        service = compose["services"]["monitoring"]
+        assert sorted(service) == ["devices", "environment", "privileged", "volumes"]
+        assert service["privileged"] == "false"
+        # One mapping, the port at the same path; unset or empty, compose refuses (:?).
+        assert len(service["devices"]) == 1
+        assert re.fullmatch(r"\$\{ADECWATTS_PORT:\?[^}]*\}:\$\{ADECWATTS_PORT(:\?[^}]*)?\}",
+                            service["devices"][0]), service["devices"]
+        assert service["volumes"] == [TOML_MOUNT]
+        assert service["environment"] == [TOML_ENV]
+
+    def test_beside_another_driver_it_stays_privileged_and_mounts_dev_serial(self):
+        compose = _compose(DOCKER_DIR / MV2_BESIDE)
+        assert list(compose) == ["services"]
+        assert list(compose["services"]) == ["monitoring"]
+        service = compose["services"]["monitoring"]
+        # No privileged (the manifest's true stays), no devices.
+        assert sorted(service) == ["environment", "volumes"]
+        assert sorted(service["volumes"]) == sorted(["/dev/serial:/dev/serial:ro", TOML_MOUNT])
+        assert service["environment"] == [TOML_ENV]
+
+    def test_the_reader_refuses_what_it_does_not_read(self, tmp_path):
+        # The reader's positive control: a list item at its key's indentation
+        # (valid YAML it would misread) and an inline comment are refused.
+        for text in ("services:\n  monitoring:\n    devices:\n    - /dev/x:/dev/x\n",
+                     "services:\n  monitoring:\n    privileged: true  # no\n"):
+            path = tmp_path / "x.yml"
+            path.write_text(text)
+            with pytest.raises(AssertionError):
+                _compose(path)
+        path.write_text("services:\n  monitoring:\n    devices:\n      - \"/dev/x:/dev/x\"\n")
+        assert _compose(path) == {"services": {"monitoring": {"devices": ["/dev/x:/dev/x"]}}}
+
+    @pytest.mark.usefixtures("compose_cli")
+    def test_merged_the_mv2_alone_maps_its_port_at_the_same_path_unprivileged(self, tmp_path):
+        directory = _beside_the_manifest(tmp_path, MV2_ALONE)
+        service = _service(_compose_config(directory, "docker-compose.yml", MV2_ALONE,
+                                           env={"ADECWATTS_PORT": PORT}))
+        assert not service.get("privileged", False)
+        assert [(device["source"], device["target"]) for device in service["devices"]] == [
+            (PORT, PORT)]
+        toml = [volume for volume in service["volumes"]
+                if volume["target"] == "/etc/monitoring/adecwatts.toml"]
+        assert [(volume["type"], volume["source"], volume.get("read_only")) for volume in toml] == [
+            ("bind", str(directory / "adecwatts.toml"), True)]
+        assert "/dev/serial" not in [volume["target"] for volume in service["volumes"]]
+        assert service["environment"]["MONITORING_ADECWATTS_CONFIG"] == (
+            "/etc/monitoring/adecwatts.toml")
+        assert service["network_mode"] == "host"
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize("port", [None, ""], ids=["unset", "empty"])
+    def test_merged_the_mv2_alone_refuses_a_missing_port(self, tmp_path, port):
+        directory = _beside_the_manifest(tmp_path, MV2_ALONE)
+        result = _compose_config(directory, "docker-compose.yml", MV2_ALONE,
+                                 env={} if port is None else {"ADECWATTS_PORT": port})
+        assert result.returncode != 0
+        assert "ADECWATTS_PORT" in result.stderr
+
+    @pytest.mark.usefixtures("compose_cli")
+    def test_merged_beside_another_driver_it_is_privileged_with_dev_serial(self, tmp_path):
+        directory = _beside_the_manifest(tmp_path, MV2_BESIDE)
+        service = _service(_compose_config(directory, "docker-compose.yml", MV2_BESIDE))
+        assert service["privileged"] is True
+        assert not service.get("devices")
+        mounts = {volume["target"]: (volume["type"], volume["source"], volume.get("read_only"))
+                  for volume in service["volumes"]}
+        assert mounts["/dev/serial"] == ("bind", "/dev/serial", True)
+        assert mounts["/etc/monitoring/adecwatts.toml"] == (
+            "bind", str(directory / "adecwatts.toml"), True)
+        assert service["environment"]["MONITORING_ADECWATTS_CONFIG"] == (
+            "/etc/monitoring/adecwatts.toml")
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize(("drivers", "override", "stack"), [
+        ("adecwatts", MV2_ALONE, "none"), ("ppk2,adecwatts", MV2_BESIDE, "container"),
+    ], ids=["alone", "beside"])
+    def test_a_bare_compose_run_in_the_deployment_uses_both_files(self, tmp_path, mv2, drivers,
+                                                                  override, stack):
+        # install-docker.sh's .env, read by `docker compose` run in that
+        # directory without -f nor ADECWATTS_PORT in its environment: both
+        # files, the port and the stack from it. The stand-ins the stubbed run
+        # deployed (checked by TestAdecwatts) are swapped for the shipped files.
+        deploy_dir = tmp_path / "deploy"
+        result, _, _ = call(tmp_path, "main", {**mv2.env(drivers),
+                                               "MONITORING_DOCKER_DIR": str(deploy_dir)})
+        assert result.returncode == 0, result.stderr
+        assert (deploy_dir / override).read_text() == stand_in(override)
+        shutil.copy(DOCKER_DIR / "docker-compose.deploy.yml", deploy_dir / "docker-compose.yml")
+        shutil.copy(DOCKER_DIR / override, deploy_dir / override)
+        merged = _compose_config(deploy_dir)
+        assert merged.returncode == 0, merged.stderr
+        assert json.loads(merged.stdout)["name"] == "monitoring"
+        service = _service(merged)
+        assert service["environment"]["MONITORING_PTP_STACK"] == stack
+        assert service["environment"]["MONITORING_ADECWATTS_CONFIG"] == (
+            "/etc/monitoring/adecwatts.toml")
+        if override == MV2_ALONE:
+            assert not service.get("privileged", False)
+            assert [(device["source"], device["target"]) for device in service["devices"]] == [
+                (str(mv2.port), str(mv2.port))]
+        else:
+            assert service["privileged"] is True
+            assert "/dev/serial" in [volume["target"] for volume in service["volumes"]]
+
+
+# The PTP container's service (ADR 0022 s3), as its file gives it.
+PTP_ENVIRONMENT = {"PTP_IFACE": "eth0", "MONITORING_ROLE": "ptp"}
+PTP_KEYS = {"image", "container_name", "network_mode", "init", "restart", "cap_add", "devices",
+            "environment"}
+# What would widen its privileges, never in its service once rendered.
+PTP_NEVER = ("privileged", "depends_on", "volumes", "pid", "ipc", "security_opt", "userns_mode",
+             "device_cgroup_rules", "group_add", "cap_drop", "user", "ports")
+
+
+def _environment(value) -> dict[str, str]:
+    """A service's environment, a list of NAME=value or a mapping, as a mapping."""
+    if isinstance(value, dict):
+        return dict(value)
+    pairs = [item.split("=", 1) for item in value]
+    assert all(len(pair) == 2 for pair in pairs), value
+    assert len({name for name, _ in pairs}) == len(pairs), value
+    return dict(pairs)
+
+
+class TestPtpCompose:
+    """docker/docker-compose.ptp.yml: the service ptp, alone or beside the others (ADR 0022 s3).
+
+    The monitoring image in role ptp, container ``${MONITORING_CONTAINER}-ptp``,
+    the host network, init, restart unless-stopped, not privileged: SYS_TIME and
+    NET_ADMIN only, the device /dev/ptp0 only; PTP_IFACE=eth0 and
+    MONITORING_ROLE=ptp. It names no other service and depends on none, so it
+    stands alone (--ptp-only); beside the manifest and an Adecwatts override,
+    the monitoring service keeps its own settings.
+    """
+
+    def test_the_file_defines_the_ptp_service_alone(self):
+        compose = _compose(DOCKER_DIR / PTP_FILE)
+        assert list(compose) == ["services"]
+        assert list(compose["services"]) == ["ptp"]
+        service = compose["services"]["ptp"]
+        # Not privileged: absent, or false.
+        assert service.pop("privileged", "false") == "false"
+        assert set(service) == PTP_KEYS
+        assert service["image"] == "${MONITORING_IMAGE_NAME:-monitoring-service}"
+        assert service["container_name"] == "${MONITORING_CONTAINER:-monitoring-service}-ptp"
+        assert (service["network_mode"], service["init"], service["restart"]) == (
+            "host", "true", "unless-stopped")
+        assert sorted(service["cap_add"]) == ["NET_ADMIN", "SYS_TIME"]
+        assert service["devices"] == ["/dev/ptp0:/dev/ptp0"]
+        assert _environment(service["environment"]) == PTP_ENVIRONMENT
+
+    @staticmethod
+    def _assert_ptp(service: dict, image: str = "monitoring-service",
+                    container: str = "monitoring-service-ptp") -> None:
+        assert (service["image"], service["container_name"]) == (image, container)
+        assert (service["network_mode"], service["init"], service["restart"]) == (
+            "host", True, "unless-stopped")
+        assert sorted(service["cap_add"]) == ["NET_ADMIN", "SYS_TIME"]
+        assert [(device["source"], device["target"]) for device in service["devices"]] == [
+            ("/dev/ptp0", "/dev/ptp0")]
+        assert service["environment"] == PTP_ENVIRONMENT
+        assert not [key for key in PTP_NEVER if service.get(key)], service
+
+    @staticmethod
+    def _directory(tmp_path, *names: str) -> Path:
+        """A deployment directory holding the shipped files ``names`` (the manifest as
+        docker-compose.yml)."""
+        for name in names:
+            target = "docker-compose.yml" if name == "docker-compose.deploy.yml" else name
+            shutil.copy(DOCKER_DIR / name, tmp_path / target)
+        (tmp_path / "adecwatts.toml").write_text("# the host's TOML\n")
+        return tmp_path
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize(("env", "image", "container"), [
+        ({}, "monitoring-service", "monitoring-service-ptp"),
+        ({"MONITORING_IMAGE_NAME": "mon-image", "MONITORING_CONTAINER": "mon-test"},
+         "mon-image", "mon-test-ptp"),
+    ], ids=["defaults", "names"])
+    def test_rendered_alone(self, tmp_path, env, image, container):
+        directory = self._directory(tmp_path, PTP_FILE)
+        result = _compose_config(directory, PTP_FILE, env=env)
+        assert result.returncode == 0, result.stderr
+        # No variable it does not set: compose would warn.
+        assert result.stderr == ""
+        rendered = json.loads(result.stdout)
+        assert list(rendered["services"]) == ["ptp"]
+        self._assert_ptp(rendered["services"]["ptp"], image, container)
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize("stack", [None, "ptp-container"], ids=["unset", "ptp-container"])
+    def test_rendered_beside_the_manifest(self, tmp_path, stack):
+        directory = self._directory(tmp_path, "docker-compose.deploy.yml", PTP_FILE)
+        result = _compose_config(directory, "docker-compose.yml", PTP_FILE,
+                                 env={} if stack is None else {"MONITORING_PTP_STACK": stack})
+        assert result.returncode == 0, result.stderr
+        services = json.loads(result.stdout)["services"]
+        assert sorted(services) == ["monitoring", "ptp"]
+        self._assert_ptp(services["ptp"])
+        monitoring = services["monitoring"]
+        # Its own settings: privileged, its name, its stack; not role ptp.
+        assert monitoring["privileged"] is True
+        assert monitoring["container_name"] == "monitoring-service"
+        assert monitoring["environment"]["MONITORING_PTP_STACK"] == (stack or "container")
+        assert "MONITORING_ROLE" not in monitoring["environment"]
+        assert "depends_on" not in monitoring
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize("override", [MV2_ALONE, MV2_BESIDE])
+    def test_rendered_beside_the_manifest_and_an_adecwatts_override(self, tmp_path, override):
+        directory = self._directory(tmp_path, "docker-compose.deploy.yml", override, PTP_FILE)
+        result = _compose_config(directory, "docker-compose.yml", override, PTP_FILE,
+                                 env={"ADECWATTS_PORT": PORT,
+                                      "MONITORING_PTP_STACK": "ptp-container"})
+        assert result.returncode == 0, result.stderr
+        services = json.loads(result.stdout)["services"]
+        assert sorted(services) == ["monitoring", "ptp"]
+        # The PTP container gets neither the MV2's port nor its mounts.
+        self._assert_ptp(services["ptp"])
+        monitoring = services["monitoring"]
+        if override == MV2_ALONE:
+            assert not monitoring.get("privileged", False)
+            assert [(device["source"], device["target"]) for device in monitoring["devices"]] == [
+                (PORT, PORT)]
+        else:
+            assert monitoring["privileged"] is True
+            assert "/dev/serial" in [volume["target"] for volume in monitoring["volumes"]]
+        assert monitoring["environment"]["MONITORING_ADECWATTS_CONFIG"] == (
+            "/etc/monitoring/adecwatts.toml")
+        assert monitoring["environment"]["MONITORING_PTP_STACK"] == "ptp-container"
+
+
+METER_PORT = "/dev/serial/by-id/usb-Microchip_Technology_Inc._MCP2221_USB-I2C_UART_Combo-if00"
+METER_MOUNT = "./mcp39f.toml:/etc/monitoring/mcp39f.toml:ro"
+METER_ENV = "MONITORING_MCP39F_CONFIG=/etc/monitoring/mcp39f.toml"
+# The unprivileged override's device, an unset or empty port refused by compose.
+METER_DEVICE = "${MCP39F_PORT:?set MCP39F_PORT to the MCP39F's serial port}:${MCP39F_PORT}"
+METER_REFUSAL = "set MCP39F_PORT to the MCP39F's serial port"
+
+
+class TestMcp39fOverrides:
+    """The MCP39F's two overrides, read, then merged over the manifest (as the MV2's).
+
+    Records drivers only: not privileged, the meter's port at the same path,
+    its TOML read-only, MONITORING_MCP39F_CONFIG; beside a samples driver:
+    /dev/serial read-only instead of the device. With the MV2's matching
+    override, each keeps its own port, TOML and variable; the PTP container
+    gets none of them.
+    """
+
+    def test_records_drivers_only_unprivileged_with_its_port_its_toml_and_nothing_else(self):
+        assert _compose(DOCKER_DIR / MCP39F_ALONE) == {"services": {"monitoring": {
+            "privileged": "false", "devices": [METER_DEVICE], "volumes": [METER_MOUNT],
+            "environment": [METER_ENV]}}}
+
+    def test_beside_a_samples_driver_it_stays_privileged_and_mounts_dev_serial(self):
+        # No privileged (the manifest's true stays), no devices.
+        assert _compose(DOCKER_DIR / MCP39F_BESIDE) == {"services": {"monitoring": {
+            "volumes": ["/dev/serial:/dev/serial:ro", METER_MOUNT],
+            "environment": [METER_ENV]}}}
+
+    @staticmethod
+    def _render(tmp_path, *names: str, env: dict | None = None) -> dict:
+        """The services of the manifest (as docker-compose.yml) and the shipped
+        files ``names`` merged by ``docker compose config``, both TOMLs beside
+        them; a positive render: no warning."""
+        shutil.copy(DOCKER_DIR / "docker-compose.deploy.yml", tmp_path / "docker-compose.yml")
+        for name in names:
+            shutil.copy(DOCKER_DIR / name, tmp_path / name)
+        (tmp_path / "adecwatts.toml").write_text("# the host's MV2 TOML\n")
+        (tmp_path / "mcp39f.toml").write_text("# the host's MCP39F TOML\n")
+        result = _compose_config(tmp_path, "docker-compose.yml", *names, env=env)
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        services = json.loads(result.stdout)["services"]
+        assert sorted(services) == ["monitoring", *(["ptp"] if PTP_FILE in names else [])]
+        if PTP_FILE in names:
+            TestPtpCompose._assert_ptp(services["ptp"])
+        return services
+
+    @staticmethod
+    def _tomls(service: dict) -> dict[str, tuple]:
+        """The service's mounts under /etc/monitoring: target -> (type, source, read_only)."""
+        return {volume["target"]: (volume["type"], volume["source"], volume.get("read_only"))
+                for volume in service["volumes"] if volume["target"].startswith("/etc/monitoring")}
+
+    PTP = {"MONITORING_PTP_STACK": "ptp-container"}
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize("ptp", [False, True], ids=["alone", "beside-the-ptp-container"])
+    def test_merged_records_drivers_only_map_the_meter_s_port_unprivileged(self, tmp_path, ptp):
+        services = self._render(tmp_path, MCP39F_ALONE, *([PTP_FILE] if ptp else []),
+                                env={"MCP39F_PORT": METER_PORT, **(self.PTP if ptp else {})})
+        service = services["monitoring"]
+        assert not service.get("privileged", False)
+        assert [(device["source"], device["target"]) for device in service["devices"]] == [
+            (METER_PORT, METER_PORT)]
+        assert self._tomls(service) == {
+            "/etc/monitoring/mcp39f.toml": ("bind", str(tmp_path / "mcp39f.toml"), True)}
+        assert "/dev/serial" not in [volume["target"] for volume in service["volumes"]]
+        assert service["environment"]["MONITORING_MCP39F_CONFIG"] == "/etc/monitoring/mcp39f.toml"
+        assert "MONITORING_ADECWATTS_CONFIG" not in service["environment"]
+        assert service["network_mode"] == "host"
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize("ptp", [False, True], ids=["alone", "beside-the-ptp-container"])
+    def test_merged_both_records_drivers_map_both_ports_unprivileged(self, tmp_path, ptp):
+        services = self._render(tmp_path, MV2_ALONE, MCP39F_ALONE, *([PTP_FILE] if ptp else []),
+                                env={"ADECWATTS_PORT": PORT, "MCP39F_PORT": METER_PORT,
+                                     **(self.PTP if ptp else {})})
+        service = services["monitoring"]
+        assert not service.get("privileged", False)
+        assert sorted((device["source"], device["target"]) for device in service["devices"]) == (
+            sorted([(PORT, PORT), (METER_PORT, METER_PORT)]))
+        assert self._tomls(service) == {
+            "/etc/monitoring/adecwatts.toml": ("bind", str(tmp_path / "adecwatts.toml"), True),
+            "/etc/monitoring/mcp39f.toml": ("bind", str(tmp_path / "mcp39f.toml"), True)}
+        assert "/dev/serial" not in [volume["target"] for volume in service["volumes"]]
+        assert service["environment"]["MONITORING_ADECWATTS_CONFIG"] == (
+            "/etc/monitoring/adecwatts.toml")
+        assert service["environment"]["MONITORING_MCP39F_CONFIG"] == "/etc/monitoring/mcp39f.toml"
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize("ptp", [False, True], ids=["alone", "beside-the-ptp-container"])
+    def test_merged_beside_a_samples_driver_it_is_privileged_with_dev_serial(self, tmp_path, ptp):
+        services = self._render(tmp_path, MCP39F_BESIDE, *([PTP_FILE] if ptp else []),
+                                env=self.PTP if ptp else {})
+        service = services["monitoring"]
+        assert service["privileged"] is True
+        assert not service.get("devices")
+        serial = [volume for volume in service["volumes"] if volume["target"] == "/dev/serial"]
+        assert [(volume["type"], volume["source"], volume.get("read_only"))
+                for volume in serial] == [("bind", "/dev/serial", True)]
+        assert self._tomls(service) == {
+            "/etc/monitoring/mcp39f.toml": ("bind", str(tmp_path / "mcp39f.toml"), True)}
+        assert service["environment"]["MONITORING_MCP39F_CONFIG"] == "/etc/monitoring/mcp39f.toml"
+        assert "MONITORING_ADECWATTS_CONFIG" not in service["environment"]
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize("ptp", [False, True], ids=["alone", "beside-the-ptp-container"])
+    def test_merged_with_the_mv2_s_privileged_override_dev_serial_is_mounted_once(self, tmp_path,
+                                                                                  ptp):
+        services = self._render(tmp_path, MV2_BESIDE, MCP39F_BESIDE, *([PTP_FILE] if ptp else []),
+                                env=self.PTP if ptp else {})
+        service = services["monitoring"]
+        assert service["privileged"] is True
+        assert not service.get("devices")
+        serial = [volume for volume in service["volumes"] if volume["target"] == "/dev/serial"]
+        assert [(volume["type"], volume["source"], volume.get("read_only"))
+                for volume in serial] == [("bind", "/dev/serial", True)]
+        assert self._tomls(service) == {
+            "/etc/monitoring/adecwatts.toml": ("bind", str(tmp_path / "adecwatts.toml"), True),
+            "/etc/monitoring/mcp39f.toml": ("bind", str(tmp_path / "mcp39f.toml"), True)}
+        assert service["environment"]["MONITORING_ADECWATTS_CONFIG"] == (
+            "/etc/monitoring/adecwatts.toml")
+        assert service["environment"]["MONITORING_MCP39F_CONFIG"] == "/etc/monitoring/mcp39f.toml"
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize("port", [None, ""], ids=["unset", "empty"])
+    @pytest.mark.parametrize("with_mv2", [False, True], ids=["alone", "with-the-mv2"])
+    def test_merged_a_missing_meter_port_is_refused_naming_it(self, tmp_path, port, with_mv2):
+        names = [*([MV2_ALONE] if with_mv2 else []), MCP39F_ALONE]
+        shutil.copy(DOCKER_DIR / "docker-compose.deploy.yml", tmp_path / "docker-compose.yml")
+        for name in names:
+            shutil.copy(DOCKER_DIR / name, tmp_path / name)
+        (tmp_path / "adecwatts.toml").write_text("# the host's MV2 TOML\n")
+        (tmp_path / "mcp39f.toml").write_text("# the host's MCP39F TOML\n")
+        env = {**({"ADECWATTS_PORT": PORT} if with_mv2 else {}),
+               **({} if port is None else {"MCP39F_PORT": port})}
+        result = _compose_config(tmp_path, "docker-compose.yml", *names, env=env)
+        assert result.returncode != 0
+        assert METER_REFUSAL in result.stderr
+        assert "ADECWATTS_PORT" not in result.stderr
+
+    @pytest.mark.usefixtures("compose_cli", "installer_copy")
+    @pytest.mark.parametrize(("drivers", "args", "names", "stack"), [
+        ("mcp39f", [], [MCP39F_ALONE], "none"),
+        ("adecwatts,mcp39f", [], [MV2_ALONE, MCP39F_ALONE], "none"),
+        ("mcp39f", ["--ptp", "ptp-container"], [MCP39F_ALONE, PTP_FILE], "ptp-container"),
+        ("ppk2,mcp39f", [], [MCP39F_BESIDE], "container"),
+        ("ppk2,adecwatts,mcp39f", ["--ptp", "ptp-container"],
+         [MV2_BESIDE, MCP39F_BESIDE, PTP_FILE], "ptp-container"),
+    ], ids=["alone", "records", "alone-ptp", "beside", "three-ptp"])
+    def test_a_bare_compose_run_in_the_deployment_uses_its_files(self, tmp_path, mv2, meter,
+                                                                 drivers, args, names, stack):
+        # install-docker.sh's .env, read by `docker compose` run in that
+        # directory without -f nor a port in its environment: every file, the
+        # ports and the stack from it. The stand-ins the stubbed run deployed
+        # are swapped for the shipped files.
+        deploy_dir = tmp_path / "deploy"
+        result, _, _ = call(tmp_path, f"main {shlex.join(args)}",
+                            {**_records_env(drivers, mv2, meter),
+                             "MONITORING_DOCKER_DIR": str(deploy_dir)})
+        assert result.returncode == 0, result.stderr
+        for name in names:
+            assert (deploy_dir / name).read_text() == stand_in(name)
+            shutil.copy(DOCKER_DIR / name, deploy_dir / name)
+        shutil.copy(DOCKER_DIR / "docker-compose.deploy.yml", deploy_dir / "docker-compose.yml")
+        merged = _compose_config(deploy_dir)
+        assert merged.returncode == 0, merged.stderr
+        assert merged.stderr == ""
+        rendered = json.loads(merged.stdout)
+        assert rendered["name"] == "monitoring"
+        assert sorted(rendered["services"]) == ["monitoring", *(["ptp"] if PTP_FILE in names
+                                                                else [])]
+        service = rendered["services"]["monitoring"]
+        assert service["environment"]["MONITORING_PTP_STACK"] == stack
+        assert service["environment"]["MONITORING_MCP39F_CONFIG"] == "/etc/monitoring/mcp39f.toml"
+        assert ("MONITORING_ADECWATTS_CONFIG" in service["environment"]) == ("adecwatts" in drivers)
+        if MCP39F_ALONE in names:
+            assert not service.get("privileged", False)
+            ports = [str(meter.port), *([str(mv2.port)] if "adecwatts" in drivers else [])]
+            assert sorted((device["source"], device["target"]) for device in service["devices"]) == (
+                sorted((port, port) for port in ports))
+        else:
+            assert service["privileged"] is True
+            assert "/dev/serial" in [volume["target"] for volume in service["volumes"]]

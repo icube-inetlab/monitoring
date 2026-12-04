@@ -1,0 +1,12 @@
+[submodule "ppk2"]
+	path = ppk2
+	url = ../ppk2-api-python.git
+[submodule "picoscope_mso"]
+	path = picoscope_mso
+	url = ../picoscope-api-python.git
+[submodule "adecwatts"]
+	path = adecwatts
+	url = ../adecwatts-api-python.git
+[submodule "mcp39f"]
+	path = mcp39f
+	url = ../mcp39f-api-python.git

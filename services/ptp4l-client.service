@@ -1,0 +1,20 @@
+[Unit]
+Description=Precision Time Protocol (PTP) - Client (Slave)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# -s: slaveOnly
+# --summary_interval 3: summary every 2^3=8 s
+# --tx_timestamp_timeout 10: timeout in ms
+# --step_threshold=1: allow a step from 1 s
+# ptp4l-compat.sh adds --ptp_minor_version=0 where ptp4l knows it (linuxptp 4.x)
+ExecStart=/opt/monitoring/services/ptp4l-compat.sh -i eth0 -m --summary_interval 3 -s --tx_timestamp_timeout 10 --step_threshold=1
+Restart=always
+RestartSec=3
+# The journal's tag, as when ptp4l was ExecStart itself (not the wrapper's name)
+SyslogIdentifier=ptp4l
+
+[Install]
+WantedBy=multi-user.target

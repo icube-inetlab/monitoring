@@ -1,0 +1,28 @@
+# Build context of every image built from the repository root: the
+# application image (docker/Dockerfile) and the install.sh integration test's.
+**/.git
+.venv/
+# A driver checkout's own environment (adecwatts/.venv, for its standalone suite).
+**/.venv/
+.python/
+.uv-cache/
+**/__pycache__/
+*.py[cod]
+# Tool caches at any depth: a driver's own suite and linter leave theirs in
+# its submodule directory.
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+documentation/data/
+# Untracked local files of a working copy, at any depth (agent files, the task
+# list, bench helpers, notes): none of them belongs in an image.
+**/.claude
+**/CLAUDE.md
+TODO.md
+bench-*
+**/*handoff*.md
+**/*.private.*
+**/*.egg-info
+**/build
+process.pid
+*.csv

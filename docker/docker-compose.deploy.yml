@@ -1,0 +1,35 @@
+# Deployment manifest for the Docker-only install path (install-docker.sh).
+#
+# Unlike docker-compose.yml (which has a `build:` section and is used from a
+# repository checkout), this file references the *prebuilt* image only. The
+# source tree is cloned by install-docker.sh into a temporary directory that is
+# deleted once the image is built; this small manifest is the ONLY file kept on
+# the host (copied to a stable directory, default /opt/monitoring-docker) so the
+# container can be managed afterwards:
+#   docker compose -p monitoring -f docker-compose.yml up -d
+#   docker compose -p monitoring -f docker-compose.yml down
+#
+# `privileged` grants every device present when the container starts; the USB
+# mount below lets the PicoScope be plugged in or re-enumerated afterwards.
+#
+# The variables come from the .env install-docker.sh writes beside this file
+# (ADR 0016); each default is the earlier fixed value.
+
+services:
+  monitoring:
+    image: ${MONITORING_IMAGE_NAME:-monitoring-service}
+    container_name: ${MONITORING_CONTAINER:-monitoring-service}
+    network_mode: host          # PTP needs the host NIC; also exposes :9000/:9001
+    init: true
+    privileged: true            # PTP/PPS (/dev/ptp0), GPIO (/dev/gpiochip0), PPK2 (/dev/ttyACM0)
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb # PicoScope (libusb)
+    environment:
+      - PTP_IFACE=eth0
+      # container: the entrypoint runs pps-enable, ptp4l and phc2sys; host: the
+      # host's systemd units do, and the container runs none of them; none: no
+      # PPS/PTP stack anywhere (ADR 0019).
+      - MONITORING_PTP_STACK=${MONITORING_PTP_STACK:-container}
+      - MONITORING_CONTROL_ADDR=${MONITORING_CONTROL_ADDR:-0.0.0.0:9000}
+      - MONITORING_DATA_ADDR=${MONITORING_DATA_ADDR:-0.0.0.0:9001}
+    restart: unless-stopped

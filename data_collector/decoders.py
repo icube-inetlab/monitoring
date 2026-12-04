@@ -1,0 +1,296 @@
+"""Stateful decoders for the digital channels D0 and D1, and the labels they give.
+
+``PpsDetector`` (D0) and ``UnixTimeDecoder`` (D1) process one digital-channel
+chunk per call, carrying their state between calls. The decoder takes its
+framing from the protocol, not from the chunks' shape (ADR 0012).
+
+``SecondLabeller`` turns what they find into each PPS period's Unix second
+(ADR 0015).
+"""
+
+import itertools
+import logging
+from collections.abc import Sequence
+
+logger = logging.getLogger("Data collector")
+
+# A serialized timestamp frame is 35 bits: 32 data + 1 start + 1 parity + 1 stop,
+# the layout the sender's constants give (unix_time.unix_time; a test pins it).
+TIMESTAMP_FRAME_BITS = 35
+
+
+class PpsDetector:
+    """Detect the PPS (Pulse Per Second) edge in digital channel 0.
+
+    Each call processes one chunk of digital samples and returns
+    ``(found, index)`` where ``index`` is the position of the PPS rising edge
+    inside the chunk when ``found`` is True.
+    """
+
+    def __init__(
+        self,
+        pps_len: int = 3,
+        security: int = 100050,
+        expected_period_samples: int = 100_000,
+    ) -> None:
+        # pps_len: minimum pulse length (in samples) used to reject early
+        #   detections (about 30 µs on our system).
+        # security: number of samples without a PPS before an error is logged,
+        #   then again once per expected period while none comes.
+        # expected_period_samples: nominal samples per PPS period (one second at
+        #   the PPK2 full rate); a shorter measured period is logged as a warning.
+        self.pps_len = pps_len
+        self.security = security
+        self.expected_period_samples = expected_period_samples
+        self.current_pps_len = 0
+        self.ppscount = 0
+        # The sample count past which the next missing-PPS error is logged.
+        self.next_missing_report = security
+
+    def process(self, digital_channel: Sequence[int]) -> tuple[bool, int | None]:
+        if digital_channel.count(1) and self.current_pps_len > self.pps_len + 10:
+            # test to avoid early detections: a new PPS beginning was found
+            index = digital_channel.index(1)
+            self.current_pps_len += len(digital_channel[:index])
+            logger.info(f"PPS period = {self.current_pps_len} samples")
+            if self.current_pps_len < self.expected_period_samples:
+                logger.warning(f"PPS period = {self.current_pps_len} samples")
+            self.current_pps_len = len(digital_channel[index:])
+            self.next_missing_report = self.security
+
+            self.ppscount += 1
+            logger.info(f"PPS count = {self.ppscount}")
+            logger.debug(f"digital_channel.count(1) = {digital_channel.count(1)}")
+            return True, index
+
+        if self.current_pps_len > self.next_missing_report:
+            # No PPS in the last second (security samples acquired without one),
+            # reported once per period rather than per chunk: about 380 lines a
+            # second flooded the log (ADR 0013 A19).
+            logger.error(f"no pps after {self.next_missing_report} samples")
+            self.next_missing_report += self.expected_period_samples
+
+        self.current_pps_len += len(digital_channel)
+        # PPS is not completed yet
+        return False, None
+
+
+class UnixTimeDecoder:
+    """Decode the serialized Unix timestamp carried on digital channel 1.
+
+    Uses RS232 bitstream decoding: each bit lasts ``bit_size`` digital samples.
+    Each call processes one chunk and returns ``(found, bits)`` where ``bits`` is
+    the 35-bit frame once a full timestamp has been accumulated.
+    """
+
+    def __init__(self, bit_size: int) -> None:
+        self.bit_size = bit_size
+        self.bit_vector: list[int] = []
+        # remain holds the (level, length) of the run still in progress at the end
+        # of the last chunk, accumulated across however many chunks it spans.
+        # (1, 0) means "idle": no frame is being acquired.
+        self.remain = (1, 0)
+
+    def _emit(self) -> tuple[bool, list[int]]:
+        """Take the completed frame and return to idle."""
+        result = self.bit_vector[:TIMESTAMP_FRAME_BITS]
+        self.bit_vector = []
+        self.remain = (1, 0)
+        return True, result
+
+    def process(self, digital_channel: Sequence[int]) -> tuple[bool, list[int] | None]:
+        # A run of equal levels carries `length // bit_size` bits. Runs routinely
+        # span several chunks (a bit is ~909 samples, a chunk is 256), so a run is
+        # only counted once it *ends*: its length is accumulated across chunks in
+        # `remain` and floor-divided exactly once. Dividing a partial run and
+        # carrying the rest separately would drop the remainder every time.
+        bit_size = self.bit_size
+        groups = [(k, len(list(j))) for k, j in itertools.groupby(digital_channel)]
+
+        level, length = self.remain
+
+        for group_level, group_length in groups:
+            if group_level == level:
+                # Same run, continued in this chunk (or across the boundary).
+                length += group_length
+                continue
+
+            # The level changed, so the run is complete: count it whole. This is
+            # the only place a length is divided, and it happens once per run
+            # whether or not the run's samples were split across chunks -- which
+            # is what a transition landing exactly on a chunk boundary used to
+            # break, by merging the finished run's length into the next one.
+            self._close_run(level, length // bit_size)
+            level, length = group_level, group_length
+            if len(self.bit_vector) >= TIMESTAMP_FRAME_BITS:
+                return self._emit()
+
+        if self.bit_vector and len(self.bit_vector) + (length // bit_size) >= TIMESTAMP_FRAME_BITS:
+            # The frame's stop bit runs into the idle level, so the last run never
+            # "ends" within the frame: count it in place once it is long enough to
+            # complete the frame, rather than waiting for the next second's edge.
+            self.bit_vector += [level] * (length // bit_size)
+            return self._emit()
+
+        self.remain = (level, length)
+        return False, None
+
+    def _close_run(self, level: int, bits: int) -> None:
+        """Fold a completed run into the frame being collected, keeping framing.
+
+        Framing comes from the protocol itself rather than from a sync heuristic:
+
+        * A frame is 35 bits and opens with the *low* start bit, so a high run
+          longer than a whole frame cannot lie inside one. It can only be the
+          gap between frames, which means anything collected so far was
+          mis-framed noise and is dropped. Recovery is therefore bounded by one
+          gap, i.e. one second, whatever the decoder was doing before.
+        * For the same reason a frame never opens on a high run, so high runs
+          seen while nothing has been collected yet are leading idle and are
+          discarded. The first bit kept is always a start bit.
+        """
+        if level == 1 and bits >= TIMESTAMP_FRAME_BITS:
+            self.bit_vector = []
+        elif self.bit_vector or level == 0:
+            self.bit_vector += [level] * bits
+
+
+class SecondLabeller:
+    """Label each PPS period with its Unix second, from the PPS count (ADR 0015).
+
+    Frames only anchor and check the labels. A frame is *on time* when the chunk
+    that completed it was read during the second it carries (``int(t) ==
+    value``). The first on-time frame anchors the series; every later period's
+    label is the reference label plus ``round(n / nominal_period)``, ``n`` being
+    the samples from the reference period's opening edge to this period's
+    opening edge. A frameless period is labelled like any other; a period of two
+    or more nominal ones (a missed PPS edge) moves the label as far, and its rows
+    are dropped. After the anchor each frame is judged against its period's
+    label; ``resync_after`` consecutive periods whose single frame is on time and
+    off by one same offset move the labels by that offset from the next period.
+
+    The collector calls :meth:`frame` for each decoded frame and
+    :meth:`close_period` at each PPS edge, which returns the label to write the
+    closing period's rows under, or None to write nothing.
+    """
+
+    def __init__(self, nominal_period: int = 100_000, resync_after: int = 3) -> None:
+        # nominal_period: samples per PPS period (one second at the PPK2 rate).
+        # resync_after: consecutive agreeing on-time frames that move the labels.
+        self.nominal_period = nominal_period
+        self.resync_after = resync_after
+        self.edges = 0
+        # The current period's label: None until the series is anchored.
+        self.label: int | None = None
+        # The label of the reference period, and the samples from its opening
+        # edge to the current period's opening edge.
+        self.reference_label: int | None = None
+        self.since_reference = 0
+        # A frame anchored the series before the first PPS edge: the period that
+        # edge opens gets this label (the partial period before it is not written).
+        self.pending_label: int | None = None
+        # The current period's frames that are not late: (value or None, on time).
+        self.frames: list[tuple[int | None, bool]] = []
+        self.late = False
+        # The resync candidate: its offset and how many consecutive periods agree.
+        self.offset = 0
+        self.agreeing = 0
+
+    def frame(self, value: int | None, read_time: float) -> None:
+        """Judge one decoded frame; ``value`` is None when it did not deserialize."""
+        on_time = value is not None and int(read_time) == value
+        if self.label is None and self.pending_label is None:
+            self._first_frame(value, read_time, on_time)
+            return
+        if self.label is None:
+            # Anchored, but the first PPS edge has not come yet: nothing to judge.
+            return
+        label = self.label
+        if value is not None and value == label - 1 and not on_time:
+            logger.warning(f"UNIX time (IN): {value} late in second {label}; ignored")
+            self.late = True
+        elif self.frames:
+            logger.warning(f"UNIX time (IN): {value} is a second frame in second {label}; ignored")
+            self.frames.append((value, on_time))
+        elif value is None:
+            logger.error(f"second {label}: Unix time deserialize error; labels kept")
+            self.frames.append((value, on_time))
+        elif value == label:
+            logger.info(f"UNIX time (IN): {value}")
+            self.frames.append((value, on_time))
+        else:
+            logger.error(f"UNIX time (IN): {value} does not match second {label} "
+                         f"(read at {read_time:.3f}); labels kept")
+            self.frames.append((value, on_time))
+
+    def _first_frame(self, value: int | None, read_time: float, on_time: bool) -> None:
+        """Anchor the series on the first on-time frame; ignore any other."""
+        if value is None:
+            logger.error(f"unable to find first unix time after {self.edges} seconds, "
+                         f"value deserialization error")
+        elif not on_time:
+            logger.warning(f"Ignoring first Unix time {value} read at {read_time:.3f}: "
+                           f"not on time; waiting for an on-time one")
+        elif self.edges:
+            logger.info(f"FIRST Unix time found: {value}")
+            self.label = self.reference_label = value
+            self.since_reference = 0
+            self.frames.append((value, on_time))
+        else:
+            # No edge opened this period: its rows have no second to start from.
+            logger.info(f"FIRST Unix time found: {value} (before the first PPS edge: "
+                        f"that partial second is not written)")
+            self.pending_label = value + 1
+
+    def close_period(self, period_samples: int) -> int | None:
+        """Close the current period at a PPS edge; return the label to write it under."""
+        self.edges += 1
+        label = self.label
+        if label is None:
+            if self.pending_label is not None:
+                # The first edge after a pre-edge anchor: it opens the reference period.
+                self.label = self.reference_label = self.pending_label
+                self.since_reference = 0
+                self.pending_label = None
+            self._new_period()
+            return None
+
+        if not self.frames and not self.late:
+            logger.warning(f"second {label}: no Unix time frame")
+        self._count_for_resync(label)
+        self.since_reference += period_samples
+        next_label = self.reference_label + round(self.since_reference / self.nominal_period)
+        written: int | None = label
+        if next_label - label >= 2:
+            logger.error(f"missed PPS edge: a period of {period_samples} samples; "
+                         f"seconds {label} to {next_label - 1} dropped")
+            written = None
+        if self.agreeing == self.resync_after:
+            self.reference_label += self.offset
+            next_label += self.offset
+            logger.warning(f"labels resynced by {self.offset:+d} s from second {next_label}: "
+                           f"{self.resync_after} consecutive on-time frames agree")
+            self.agreeing = 0
+        self.label = next_label
+        self._new_period()
+        return written
+
+    def _count_for_resync(self, label: int) -> None:
+        """Count the closing period toward a resync, or restart the count."""
+        if self.late or len(self.frames) != 1:
+            self.agreeing = 0
+            return
+        value, on_time = self.frames[0]
+        if value is None or not on_time or value == label:
+            self.agreeing = 0
+            return
+        offset = value - label
+        if self.agreeing and offset == self.offset:
+            self.agreeing += 1
+        else:
+            self.offset = offset
+            self.agreeing = 1
+
+    def _new_period(self) -> None:
+        self.frames = []
+        self.late = False

@@ -1,0 +1,26 @@
+# Dependency versions are defined once, authoritatively, in pyproject.toml
+# (and locked in uv.lock). This file is only a convenience for a plain
+# `pip install -r requirements.txt` when not using uv; it lists the package
+# names WITHOUT repeating the version pins, so there is nothing to keep in sync.
+
+# The PPK2 driver's dependency, the 'ppk2' extra in pyproject.toml (install.sh
+# installs it with the default DRIVERS=ppk2, via `uv sync --extra ppk2`):
+pyserial
+
+# The Adecwatts MV2 driver's dependency, the 'adecwatts' extra in pyproject.toml
+# (install.sh installs it with DRIVERS=adecwatts): pyserial, listed above.
+
+# The MCP39F driver's 'mcp39f' extra also uses pyserial, listed above.
+
+# The PicoScope driver's dependencies, the 'picoscope' extra in pyproject.toml
+# (install.sh installs it with DRIVERS=picoscope). Uncomment to use the
+# PicoScope; it also needs Pico's native libps2000a, from Pico's packages.
+# picosdk
+# numpy
+
+# Optional GPIO stack for PPS/PTP mode on a Raspberry Pi Compute Module 4/5,
+# exposed as the 'cm4'/'cm5' extras in pyproject.toml (install.sh installs them
+# via `uv sync --extra cm4|cm5`). Uncomment for a manual pip install on a
+# supported board. The tool runs without them in --no-pps-ptp mode.
+# gpiozero
+# lgpio

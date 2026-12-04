@@ -1,0 +1,275 @@
+"""Tests for the non-PPS/PTP collector's timeline, warm-up, and decimation.
+
+In --no-pps-ptp mode the timestamps are synthetic. They must form a single
+continuous 10 us/sample timeline anchored on the first read, so chunk time ranges
+never overlap (USB delivers samples in irregular bursts, so the per-chunk read
+time cannot be the base of every chunk). The first NOPTP_WARMUP_S of samples are
+dropped (the PPK2 DUT-power soft-start gates the current for ~270 ms at start).
+
+Since ADR 0008, `samples_per_sec` selects the output rate by averaging
+`D = PPK2_SAMPLE_RATE_HZ / samples_per_sec` consecutive raw samples per row; the
+full rate (D = 1) must stay byte-for-byte identical to the historical raw output.
+"""
+
+import importlib
+import logging
+import random
+import statistics
+
+import pytest
+
+from data_collector.data_collector import (
+    MICROSECONDS_PER_SECOND,
+    PPK2_SAMPLE_RATE_HZ,
+    SAMPLE_INTERVAL_US,
+    data_collector_noptp,
+)
+
+# The package __init__ re-exports the `data_collector` function, so
+# `data_collector.data_collector` resolves to the function; fetch the module from
+# sys.modules to monkeypatch its constants.
+dc = importlib.import_module("data_collector.data_collector")
+
+INTERVAL = SAMPLE_INTERVAL_US / MICROSECONDS_PER_SECOND  # 10 us
+
+
+def test_sample_spacing_is_ten_microseconds():
+    # Every timeline expectation below is written in terms of INTERVAL, so it
+    # would follow the constant anywhere it moved. This is the one place the
+    # hardware fact (100 kS/s -> 10 us) is stated as a literal.
+    assert SAMPLE_INTERVAL_US == 10
+    assert PPK2_SAMPLE_RATE_HZ * SAMPLE_INTERVAL_US == MICROSECONDS_PER_SECOND
+
+
+class _FakeDevice:
+    """The collector's side of a `Device`: decode() echoes the chunk as its samples."""
+
+    def __init__(self, sample_rate_hz=100_000):
+        self.sample_rate_hz = sample_rate_hz
+
+    def decode(self, chunk):
+        # This mode ignores D0/D1; idle lines keep the triple's lengths equal.
+        return list(chunk), [0] * len(chunk), [1] * len(chunk)
+
+
+class _FakeQueue:
+    def __init__(self, items):
+        self._items = list(items)
+
+    def get(self):
+        return self._items.pop(0) if self._items else None
+
+
+def _lines(path):
+    return [line for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_noptp_timestamps_are_continuous_despite_irregular_reads(tmp_path, monkeypatch):
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)  # isolate the timeline logic
+    out = tmp_path / "out.csv"
+    # Chunks whose read timestamps are irregular and even go backwards / overlap;
+    # the old per-chunk base made these overlap. The output must ignore that and
+    # advance by exactly one INTERVAL per sample from the first read time.
+    items = [
+        ([1000.0, 2000.0, 3000.0], 100.000000),
+        ([4000.0, 5000.0, 6000.0], 100.000100),  # only 100 us later -> used to overlap
+        ([7000.0, 8000.0], 100.000050),           # earlier than the previous read
+    ]
+    data_collector_noptp(str(out), 100000, _FakeDevice(), _FakeQueue(items))
+
+    ts = [float(line.split(";")[0]) for line in _lines(out)]
+    assert len(ts) == 8
+    expected = [100.000000 + k * INTERVAL for k in range(8)]
+    assert ts == pytest.approx(expected, abs=1e-9)
+    # strictly increasing: no overlap, no reordering when sorted by time
+    assert all(b - a == pytest.approx(INTERVAL, abs=1e-9) for a, b in zip(ts, ts[1:]))
+
+
+def test_noptp_values_preserved_in_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    out = tmp_path / "out.csv"
+    items = [([1000.0, 2000.0], 5.0), ([3000.0, 4000.0], 5.5)]
+    data_collector_noptp(str(out), 100000, _FakeDevice(), _FakeQueue(items))
+    values = [float(line.split(";")[1]) for line in _lines(out)]
+    assert values == pytest.approx([1.0, 2.0, 3.0, 4.0])  # uA -> mA, original order
+
+
+def test_noptp_warmup_discards_initial_window(tmp_path, monkeypatch):
+    # Shrink the warm-up to 2 samples so it is easy to assert.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 2 / PPK2_SAMPLE_RATE_HZ)
+    out = tmp_path / "out.csv"
+    items = [([10.0, 20.0, 30.0], 100.0), ([40.0, 50.0], 100.1)]  # 5 samples
+    data_collector_noptp(str(out), 100000, _FakeDevice(), _FakeQueue(items))
+
+    lines = _lines(out)
+    assert len(lines) == 3  # global indices 0,1 dropped; 2,3,4 kept
+    ts = [float(line.split(";")[0]) for line in lines]
+    values = [float(line.split(";")[1]) for line in lines]
+    assert values == pytest.approx([0.030, 0.040, 0.050])  # 30,40,50 uA -> mA
+    # The kept timeline stays absolute/continuous (first kept = global index 2).
+    assert ts == pytest.approx([100.0 + k * INTERVAL for k in (2, 3, 4)], abs=1e-9)
+
+
+# --- ADR 0008: selectable rate via decimate-averaging ------------------------
+
+
+def test_noptp_full_rate_output_byte_identical(tmp_path, monkeypatch):
+    # Golden expectation for D = 1 (-s 100000) on a fixed synthetic buffer: the
+    # exact bytes of the historical raw output ("%.6f ; %.4f \n" per sample).
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    out = tmp_path / "out.csv"
+    raw = [1234.5, 27.0, 100000.0, 0.0, 42.25]
+    items = [(raw[:3], 1750000000.123456), (raw[3:], 1750000000.2)]
+    data_collector_noptp(str(out), 100000, _FakeDevice(), _FakeQueue(items))
+    expected = "".join(
+        f"{(1750000000.123456 + k * INTERVAL):.6f} ; {v / 1000:.4f} \n"
+        for k, v in enumerate(raw)
+    )
+    assert out.read_text() == expected
+
+
+def test_noptp_reduced_rate_averages_buckets(tmp_path, monkeypatch):
+    # -s 50000 -> D = 2: each row is the mean of 2 consecutive raw samples,
+    # stamped at its bucket's FIRST sample (PPS-mode convention: bucket start).
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    out = tmp_path / "out.csv"
+    items = [([1000.0, 2000.0, 3000.0, 5000.0], 100.0)]
+    data_collector_noptp(str(out), 50000, _FakeDevice(), _FakeQueue(items))
+
+    lines = _lines(out)
+    assert len(lines) == 2
+    ts = [float(line.split(";")[0]) for line in lines]
+    values = [float(line.split(";")[1]) for line in lines]
+    assert values == pytest.approx([1.5, 4.0])  # mean(1000,2000), mean(3000,5000) uA -> mA
+    assert ts == pytest.approx([100.0, 100.0 + 2 * INTERVAL], abs=1e-9)
+
+
+@pytest.mark.parametrize("rate", [1000, 14286])  # D = 100, and D = 7 (a non-divisor)
+def test_noptp_reduced_rate_writes_statistics_mean_rows(tmp_path, monkeypatch, rate):
+    # The rows average with exact_mean, statistics.mean's value without its
+    # Fraction cost (ADR 0003: the written line may not move). The file must be
+    # the one statistics.mean gives, byte for byte, the final partial bucket
+    # (15 and 2 samples) included.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    rng = random.Random(rate)
+    raw = [rng.uniform(0.0, 50_000.0) for _ in range(2_515)]
+    first = 1750000000.123456
+    items = [(raw[i:i + 256], first + i * INTERVAL) for i in range(0, len(raw), 256)]
+    out = tmp_path / "out.csv"
+    data_collector_noptp(str(out), rate, _FakeDevice(), _FakeQueue(items))
+
+    decimation = round(PPK2_SAMPLE_RATE_HZ / rate)
+    expected = "".join(
+        f"{(first + start * INTERVAL):.6f} ; "
+        f"{statistics.mean(raw[start:start + decimation]) / 1000:.4f} \n"
+        for start in range(0, len(raw), decimation)
+    )
+    assert out.read_text() == expected
+
+
+def test_noptp_bucket_straddles_chunks(tmp_path, monkeypatch):
+    # A D = 2 bucket split across q.get() chunks must carry over, not misalign.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    out = tmp_path / "out.csv"
+    items = [
+        ([1000.0], 100.0),
+        ([3000.0, 5000.0], 100.5),  # completes bucket 0, opens bucket 1
+        ([7000.0], 101.0),          # completes bucket 1
+    ]
+    data_collector_noptp(str(out), 50000, _FakeDevice(), _FakeQueue(items))
+
+    lines = _lines(out)
+    values = [float(line.split(";")[1]) for line in lines]
+    ts = [float(line.split(";")[0]) for line in lines]
+    assert values == pytest.approx([2.0, 6.0])  # mean(1000,3000), mean(5000,7000)
+    assert ts == pytest.approx([100.0, 100.0 + 2 * INTERVAL], abs=1e-9)
+
+
+def test_noptp_warmup_composes_with_bucketing(tmp_path, monkeypatch):
+    # Warm-up drops whole raw samples; buckets start at the first KEPT sample
+    # while timestamps stay on the absolute timeline (global index 2 here).
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 2 / PPK2_SAMPLE_RATE_HZ)
+    out = tmp_path / "out.csv"
+    items = [([10.0, 20.0, 30.0, 50.0], 100.0), ([70.0, 90.0], 100.1)]
+    data_collector_noptp(str(out), 50000, _FakeDevice(), _FakeQueue(items))
+
+    lines = _lines(out)
+    values = [float(line.split(";")[1]) for line in lines]
+    ts = [float(line.split(";")[0]) for line in lines]
+    assert values == pytest.approx([0.040, 0.080])  # mean(30,50), mean(70,90) uA -> mA
+    assert ts == pytest.approx([100.0 + 2 * INTERVAL, 100.0 + 4 * INTERVAL], abs=1e-9)
+
+
+def test_noptp_final_partial_bucket_is_flushed(tmp_path, monkeypatch):
+    # -s 25000 -> D = 4; 6 samples = one full bucket + a 2-sample remainder that
+    # must be flushed as its own averaged row at end of stream.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    out = tmp_path / "out.csv"
+    items = [([1000.0, 2000.0, 3000.0, 4000.0, 5000.0, 7000.0], 100.0)]
+    data_collector_noptp(str(out), 25000, _FakeDevice(), _FakeQueue(items))
+
+    lines = _lines(out)
+    values = [float(line.split(";")[1]) for line in lines]
+    ts = [float(line.split(";")[0]) for line in lines]
+    assert values == pytest.approx([2.5, 6.0])  # mean of 4, then mean of the 2 leftovers
+    assert ts == pytest.approx([100.0, 100.0 + 4 * INTERVAL], abs=1e-9)
+
+
+def test_noptp_final_single_sample_bucket_is_flushed(tmp_path, monkeypatch):
+    # Remainder of exactly one sample: flushed via the single-element fast path.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    out = tmp_path / "out.csv"
+    items = [([1000.0, 2000.0, 4000.0], 100.0)]
+    data_collector_noptp(str(out), 50000, _FakeDevice(), _FakeQueue(items))
+
+    lines = _lines(out)
+    values = [float(line.split(";")[1]) for line in lines]
+    assert values == pytest.approx([1.5, 4.0])
+    assert float(lines[1].split(";")[0]) == pytest.approx(100.0 + 2 * INTERVAL, abs=1e-9)
+
+
+def test_noptp_non_divisor_rate_uses_rounded_decimation(tmp_path, monkeypatch):
+    # -s 30000 does not divide 100000: D = round(10/3) = 3, effective rate
+    # 33333.3/s (documented policy: integer D via round(), PPS mode untouched).
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    out = tmp_path / "out.csv"
+    items = [([1000.0, 2000.0, 3000.0, 4000.0, 5000.0, 6000.0, 8000.0], 100.0)]
+    data_collector_noptp(str(out), 30000, _FakeDevice(), _FakeQueue(items))
+
+    lines = _lines(out)
+    values = [float(line.split(";")[1]) for line in lines]
+    ts = [float(line.split(";")[0]) for line in lines]
+    assert values == pytest.approx([2.0, 5.0, 8.0])  # two full D=3 buckets + 1 leftover
+    assert ts == pytest.approx([100.0, 100.0 + 3 * INTERVAL, 100.0 + 6 * INTERVAL], abs=1e-9)
+
+
+@pytest.mark.parametrize("rate", [50_000, 200_000])
+def test_noptp_refuses_a_device_that_declares_another_rate(tmp_path, caplog, rate):
+    # ADR 0013: the 10 us timeline, the warm-up and the decimation all assume
+    # 100 000 samples/s. The device is refused before any output is opened or
+    # any chunk decoded.
+    out = tmp_path / "out.csv"
+    q = _FakeQueue([([1000.0, 2000.0], 100.0)])
+    with caplog.at_level(logging.ERROR, logger="Data collector"), \
+            pytest.raises(SystemExit) as exc:
+        data_collector_noptp(str(out), 100000, _FakeDevice(sample_rate_hz=rate), q)
+
+    assert exc.value.code == 1
+    assert f"Unsupported device sample rate {rate} Hz" in caplog.text
+    assert not out.exists()
+    assert len(q._items) == 1
+
+
+def test_noptp_an_output_that_fails_to_open_leaves_process_pid(tmp_path, monkeypatch, caplog):
+    # process.pid is monitor.py's (see test_pps_collector's twin): the
+    # collector leaves it to the run or the hold that wrote it.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "process.pid").write_text("4242")
+    q = _FakeQueue([([1000.0, 2000.0], 100.0)])
+    with caplog.at_level(logging.ERROR, logger="Data collector"), \
+            pytest.raises(SystemExit) as exc:
+        data_collector_noptp(str(tmp_path / "missing" / "out.csv"), 100000, _FakeDevice(), q)
+
+    assert exc.value.code == 1
+    assert "Unable to open monitoring output" in caplog.text
+    assert (tmp_path / "process.pid").read_text() == "4242"

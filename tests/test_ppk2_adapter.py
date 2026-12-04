@@ -1,0 +1,476 @@
+"""Unit tests for the PPK2 adapter (drivers/ppk2_adapter.py, ADR 0013 S3, S4): its Driver and Device, and the open path.
+
+Hardware-free: the opened PPK2_API is the fake of ppk2_support.py, which records
+the commands it receives. The functions the adapter wraps (detection, open,
+calibration, stty) are tested at the end of this module; the decode on real
+captured reads is pinned by the golden master (test_golden_master.py).
+"""
+
+import logging
+import subprocess
+import termios
+
+import pytest
+from serial import SerialException
+
+from drivers import ppk2_adapter
+from drivers.base import DeviceInfo, DeviceSettings
+from drivers.errors import DeviceInitError, DeviceNotFoundError
+from drivers.ppk2_adapter import DRIVER, Ppk2Device
+from drivers.registry import load_driver
+from limits import MODES, VOLTAGE_MAX_MV, VOLTAGE_MIN_MV
+from ppk2 import PPK2_API
+from ppk2_support import FakeDevice
+
+INFO = DeviceInfo(driver="ppk2", model="PPK2", serial="E6F6FC62", location="/dev/ttyACM0")
+
+
+class TestRegistration:
+    def test_load_driver_returns_the_adapter_driver(self):
+        # The real registry entry and the real import, PPK2 driver included.
+        assert load_driver("ppk2") is DRIVER
+
+    def test_named_as_registered(self):
+        assert DRIVER.name == "ppk2"
+
+    def test_capabilities(self):
+        # The rate of the ADR 0013 contract, and the bounds the CLI enforces.
+        capabilities = DRIVER.capabilities
+        assert capabilities.sample_rate_hz == 100_000
+        assert capabilities.modes == MODES
+        assert capabilities.source_voltage_mv == (VOLTAGE_MIN_MV, VOLTAGE_MAX_MV)
+        assert capabilities.dut_power_control is True
+
+
+class TestDetect:
+    def test_reports_every_unit_detect_ppk2_found(self, monkeypatch):
+        monkeypatch.setattr(ppk2_adapter, "detect_ppk2",
+                            lambda: [("/dev/ttyACM0", "E6F6FC62"), ("/dev/ttyACM1", "0A1B2C3D")])
+        assert DRIVER.detect() == [
+            INFO, DeviceInfo(driver="ppk2", model="PPK2", serial="0A1B2C3D", location="/dev/ttyACM1"),
+        ]
+
+    def test_reports_none_when_none_is_connected(self, monkeypatch):
+        monkeypatch.setattr(ppk2_adapter, "detect_ppk2", lambda: [])
+        assert DRIVER.detect() == []
+
+
+class TestOpen:
+    @pytest.fixture
+    def opened(self, monkeypatch):
+        """Make open_ppk2 succeed on a fake device; return (device, units opened)."""
+        device = FakeDevice()
+        ports = []
+
+        def open_ppk2(port, serial):
+            ports.append((port, serial))
+            return device, port
+
+        monkeypatch.setattr(ppk2_adapter, "open_ppk2", open_ppk2)
+        return device, ports
+
+    def test_opens_the_detected_port_and_serial(self, opened):
+        api, ports = opened
+        device = DRIVER.open(INFO, DeviceSettings(mode="ampere_meter", source_voltage_mv=3300))
+        assert ports == [("/dev/ttyACM0", "E6F6FC62")]
+        assert isinstance(device, Ppk2Device) and device.api is api
+
+    @pytest.mark.parametrize("mode, command", [
+        ("ampere_meter", "use_ampere_meter"),
+        ("source_meter", "use_source_meter"),
+    ])
+    def test_applies_voltage_then_mode_and_leaves_the_dut_unpowered(self, opened, mode, command):
+        # The commands monitor.py sent before S3, in its order; DUT power waits
+        # for power_on().
+        api, _ = opened
+        DRIVER.open(INFO, DeviceSettings(mode=mode, source_voltage_mv=3300))
+        assert api.commands == [("set_source_voltage", 3300), (command,)]
+
+
+class TestDevice:
+    def test_declares_the_rate_of_the_contract(self):
+        # What the collector checks; the same value as the driver's capability.
+        assert Ppk2Device.sample_rate_hz == DRIVER.capabilities.sample_rate_hz == 100_000
+
+    @pytest.mark.parametrize("method, command", [
+        ("power_on", ("toggle_DUT_power", "ON")),
+        ("power_off", ("toggle_DUT_power", "OFF")),
+        ("start", ("start_measuring",)),
+        ("stop", ("stop_measuring",)),
+        ("close", ("close",)),
+    ])
+    def test_each_call_sends_one_command(self, method, command):
+        api = FakeDevice()
+        getattr(Ppk2Device(api), method)()
+        assert api.commands == [command]
+
+
+class TestReaderSide:
+    @pytest.mark.parametrize("in_waiting, resets", [(512, 1), (0, 0)])
+    def test_the_session_flushes_stale_input_before_the_first_read(self, in_waiting, resets):
+        # Bytes left over from a previous session would be decoded as samples of
+        # this one; an empty buffer is left alone.
+        api = FakeDevice()
+        api.ser.in_waiting = in_waiting
+        with Ppk2Device(api).reader_session():
+            assert api.ser.resets == resets
+        assert api.ser.resets == resets
+
+    def test_the_session_stops_measuring_once_the_reads_end(self):
+        # Measuring starts in the parent; the session stops it after the last
+        # read, so the PPK2 never samples into a port nobody reads.
+        api = FakeDevice()
+        with Ppk2Device(api).reader_session():
+            assert api.commands == []
+        assert api.commands == [("stop_measuring",)]
+
+    def test_the_session_stops_measuring_when_a_read_fails(self):
+        api = FakeDevice()
+        with pytest.raises(OSError), Ppk2Device(api).reader_session():
+            raise OSError(5, "read failed")
+        assert api.commands == [("stop_measuring",)]
+
+    def test_read_is_one_serial_read(self):
+        assert Ppk2Device(FakeDevice()).read() == b"raw-read"
+
+
+class DecodingApi:
+    """The decode side of a PPK2_API: one sample per byte, the byte as its digital word.
+
+    ``digital_channels`` is the driver's own, so D0/D1 come out of the real bit split.
+    """
+
+    digital_channels = PPK2_API.digital_channels
+
+    def __init__(self):
+        self.chunks = []
+
+    def get_samples(self, chunk):
+        self.chunks.append(chunk)
+        return [1000.0 * byte for byte in chunk], list(chunk)
+
+
+class TestCollectorSide:
+    def test_decode_returns_current_then_d0_then_d1(self):
+        decoded = Ppk2Device(DecodingApi()).decode(bytes([0b00, 0b01, 0b10, 0b11]))
+        assert decoded == ([0.0, 1000.0, 2000.0, 3000.0], [0, 1, 0, 1], [0, 0, 1, 1])
+
+    def test_decode_hands_every_read_to_the_driver_in_order(self):
+        # get_samples carries a sample split across reads to the next call, so
+        # each read must reach it once, in acquisition order.
+        api = DecodingApi()
+        device = Ppk2Device(api)
+        device.decode(b"\x01")
+        device.decode(b"\x02\x03")
+        assert api.chunks == [b"\x01", b"\x02\x03"]
+
+
+class TestConfigureSerialLine:
+    """The PPK2 streams binary samples, so its tty must leave canonical mode."""
+
+    def test_runs_stty_on_the_port(self, monkeypatch):
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = argv
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(ppk2_adapter.subprocess, "run", fake_run)
+        ppk2_adapter.configure_serial_line("/dev/ttyACM0")
+        assert seen["argv"] == ["stty", "-F", "/dev/ttyACM0", "-icanon", "min", "1"]
+
+    def test_a_failure_is_raised_not_swallowed(self, monkeypatch):
+        # It used to go through os.system with the status ignored: the run then
+        # behaved as if the device were merely slow. open_ppk2 catches OSError
+        # and reopens instead.
+        def fake_run(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 1, "", "stty: no such device")
+
+        monkeypatch.setattr(ppk2_adapter.subprocess, "run", fake_run)
+        with pytest.raises(OSError, match="stty failed"):
+            ppk2_adapter.configure_serial_line("/dev/ttyACM9")
+
+    def test_open_ppk2_reopens_when_stty_fails(self, monkeypatch):
+        # The whole point of raising: a node that cannot be configured is not a
+        # node this run can measure on.
+        monkeypatch.setattr(ppk2_adapter.time, "sleep", lambda _: None)
+        monkeypatch.setattr(ppk2_adapter, "detect_ppk2", lambda: [("/dev/ttyACM0", "E6F6FC62")])
+        monkeypatch.setattr(ppk2_adapter, "read_calibration", lambda d, **kw: True)
+        monkeypatch.setattr(ppk2_adapter, "PPK2_API", lambda port, **kw: FakeDevice())
+
+        attempts = {"n": 0}
+
+        def failing(port):
+            attempts["n"] += 1
+            raise OSError(f"stty failed on {port}")
+
+        monkeypatch.setattr(ppk2_adapter, "configure_serial_line", failing)
+        with pytest.raises(DeviceInitError):
+            ppk2_adapter.open_ppk2("/dev/ttyACM0", "E6F6FC62", retries=3, delay=0)
+        assert attempts["n"] == 3
+
+
+class TestDetectPpk2:
+    @staticmethod
+    def _set_list_devices(monkeypatch, side_effect):
+        # side_effect: a callable returning the device list for each call.
+        monkeypatch.setattr(ppk2_adapter.PPK2_API, "list_devices", staticmethod(side_effect))
+
+    def test_returns_single_device(self, monkeypatch):
+        self._set_list_devices(monkeypatch, lambda: [("/dev/ttyACM0", "E6F6FC62")])
+        assert ppk2_adapter.detect_ppk2(retries=1, delay=0) == [("/dev/ttyACM0", "E6F6FC62")]
+
+    def test_retries_then_succeeds(self, monkeypatch):
+        calls = {"n": 0}
+
+        def flaky():
+            calls["n"] += 1
+            return [] if calls["n"] < 3 else [("/dev/ttyACM0", "E6F6FC62")]
+
+        self._set_list_devices(monkeypatch, flaky)
+        assert ppk2_adapter.detect_ppk2(retries=10, delay=0) == [("/dev/ttyACM0", "E6F6FC62")]
+        assert calls["n"] == 3  # rode out two empty enumerations
+
+    def test_no_device_returns_nothing_after_retries(self, monkeypatch):
+        calls = {"n": 0}
+
+        def none():
+            calls["n"] += 1
+            return []
+
+        self._set_list_devices(monkeypatch, none)
+        assert ppk2_adapter.detect_ppk2(retries=3, delay=0) == []
+        assert calls["n"] == 3  # retried the configured number of times
+
+    def test_returns_every_device_without_retry(self, monkeypatch):
+        calls = {"n": 0}
+
+        def two():
+            calls["n"] += 1
+            return [("/dev/ttyACM0", "AAAA"), ("/dev/ttyACM1", "BBBB")]
+
+        self._set_list_devices(monkeypatch, two)
+        assert ppk2_adapter.detect_ppk2(retries=10, delay=0) == [("/dev/ttyACM0", "AAAA"),
+                                                                 ("/dev/ttyACM1", "BBBB")]
+        assert calls["n"] == 1  # the caller chooses among them; no need to wait
+
+    @pytest.mark.parametrize("units", [
+        [("/dev/ttyACM0", "E6F6FC62")],
+        [("/dev/ttyACM0", "AAAA"), ("/dev/ttyACM1", "BBBB")],
+    ])
+    def test_logs_one_found_line_per_unit(self, monkeypatch, caplog, units):
+        # A run's log keeps exactly one "Found PPK2" line for its one unit.
+        self._set_list_devices(monkeypatch, lambda: units)
+        with caplog.at_level(logging.INFO, logger="PPK2 USB"):
+            ppk2_adapter.detect_ppk2(retries=1, delay=0)
+        assert [(r.name, r.levelno, r.getMessage()) for r in caplog.records] == [
+            ("PPK2 USB", logging.INFO, f"Found PPK2 at {port} with serial number {serial}")
+            for port, serial in units
+        ]
+
+
+class TestOpenPpk2:
+    """Opening is retried, not only detection.
+
+    A PPK2 released moments earlier is still listed while it re-enumerates: the
+    stale node either vanishes before the open (ENOENT) or opens and then fails
+    every ioctl (EIO). Neither is recoverable on that descriptor. Reachable in
+    normal use, since stopping a power-only session returns promptly and a client
+    may chain an acquisition straight after it.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _no_side_effects(self, monkeypatch):
+        monkeypatch.setattr(ppk2_adapter.time, "sleep", lambda _: None)
+        monkeypatch.setattr(ppk2_adapter, "configure_serial_line", lambda _: None)
+        # Calibration is exercised on its own below; here it just reports what
+        # the fake device was built to answer.
+        monkeypatch.setattr(ppk2_adapter, "read_calibration", lambda d, **kw: d.calibrated)
+
+    @staticmethod
+    def _set_detect(monkeypatch, port="/dev/ttyACM0"):
+        monkeypatch.setattr(ppk2_adapter, "detect_ppk2", lambda: [(port, "E6F6FC62")])
+
+    def test_retries_while_the_node_is_missing(self, monkeypatch):
+        calls = {"n": 0}
+        device = FakeDevice()
+
+        def flaky(port, **kwargs):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise SerialException(2, f"could not open port {port}")
+            return device
+
+        self._set_detect(monkeypatch)
+        monkeypatch.setattr(ppk2_adapter, "PPK2_API", flaky)
+        assert ppk2_adapter.open_ppk2("/dev/ttyACM0", "E6F6FC62", retries=5, delay=0) == (device, "/dev/ttyACM0")
+        assert calls["n"] == 3
+
+    def test_reopens_a_ghost_node_that_fails_every_ioctl(self, monkeypatch):
+        # The open succeeds but the device answers EIO; retrying on the same
+        # descriptor would loop forever, so it must be closed and reopened.
+        ghosts = [FakeDevice(calibrated=False), FakeDevice(calibrated=False)]
+        good = FakeDevice()
+        devices = iter([*ghosts, good])
+        self._set_detect(monkeypatch)
+        monkeypatch.setattr(ppk2_adapter, "PPK2_API", lambda port, **kw: next(devices))
+
+        assert ppk2_adapter.open_ppk2("/dev/ttyACM0", "E6F6FC62", retries=5, delay=0) == (good, "/dev/ttyACM0")
+        assert all(g.ser.closed for g in ghosts), "discarded devices must be released"
+        assert not good.ser.closed
+
+    def test_reopens_when_an_ioctl_raises(self, monkeypatch):
+        self._set_detect(monkeypatch)
+        broken, good = FakeDevice(), FakeDevice()
+        devices = iter([broken, good])
+        monkeypatch.setattr(ppk2_adapter, "PPK2_API", lambda port, **kw: next(devices))
+        calls = {"n": 0}
+
+        def flaky_calibration(device, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise termios.error(5, "Input/output error")
+            return True
+
+        monkeypatch.setattr(ppk2_adapter, "read_calibration", flaky_calibration)
+        assert ppk2_adapter.open_ppk2("/dev/ttyACM0", "E6F6FC62", retries=5, delay=0) == (good, "/dev/ttyACM0")
+        assert calls["n"] == 2
+        # The device whose ioctl raised is released, as a ghost is.
+        assert broken.ser.closed
+        assert not good.ser.closed
+
+    def test_fails_to_initialize_when_the_open_keeps_failing(self, monkeypatch):
+        def always_fails(port, **kwargs):
+            raise SerialException(2, "could not open port")
+
+        self._set_detect(monkeypatch)
+        monkeypatch.setattr(ppk2_adapter, "PPK2_API", always_fails)
+        with pytest.raises(DeviceInitError) as exc:
+            ppk2_adapter.open_ppk2("/dev/ttyACM0", "E6F6FC62", retries=3, delay=0)
+        assert exc.value.code == "device_init_failed"
+        assert str(exc.value) == ("ppk2/PPK2: failed to read the calibration metadata of E6F6FC62; "
+                                  "aborting to avoid inaccurate measurements")
+
+    def test_never_returns_an_uncalibrated_device(self, monkeypatch):
+        # The guarantee that matters: measuring with the default modifiers would
+        # silently corrupt every measurement.
+        self._set_detect(monkeypatch)
+        monkeypatch.setattr(ppk2_adapter, "PPK2_API", lambda port, **kw: FakeDevice(calibrated=False))
+        with pytest.raises(DeviceInitError):
+            ppk2_adapter.open_ppk2("/dev/ttyACM0", "E6F6FC62", retries=3, delay=0)
+
+    def test_redetects_between_attempts(self, monkeypatch):
+        # The device may come back under a different node, so the port is not
+        # cached across attempts.
+        monkeypatch.setattr(ppk2_adapter, "detect_ppk2", lambda: [("/dev/ttyACM1", "E6F6FC62")])
+        seen = []
+        device = FakeDevice()
+
+        def flaky(port, **kwargs):
+            seen.append(port)
+            if len(seen) == 1:
+                raise SerialException(2, "could not open port")
+            return device
+
+        monkeypatch.setattr(ppk2_adapter, "PPK2_API", flaky)
+        assert ppk2_adapter.open_ppk2("/dev/ttyACM0", "E6F6FC62", retries=5, delay=0) == (device, "/dev/ttyACM1")
+        assert seen == ["/dev/ttyACM0", "/dev/ttyACM1"]
+
+    def test_redetection_follows_the_serial_among_several_units(self, monkeypatch):
+        # --device chose E6F6FC62: a retry must reopen that unit, not another.
+        monkeypatch.setattr(ppk2_adapter, "detect_ppk2",
+                            lambda: [("/dev/ttyACM0", "OTHER111"), ("/dev/ttyACM3", "E6F6FC62")])
+        seen = []
+        device = FakeDevice()
+
+        def flaky(port, **kwargs):
+            seen.append(port)
+            if len(seen) == 1:
+                raise SerialException(2, "could not open port")
+            return device
+
+        monkeypatch.setattr(ppk2_adapter, "PPK2_API", flaky)
+        assert ppk2_adapter.open_ppk2("/dev/ttyACM2", "E6F6FC62", retries=5, delay=0) == (
+            device, "/dev/ttyACM3")
+        assert seen == ["/dev/ttyACM2", "/dev/ttyACM3"]
+
+    def test_a_unit_gone_from_the_redetection_is_not_found(self, monkeypatch):
+        monkeypatch.setattr(ppk2_adapter, "detect_ppk2", lambda: [("/dev/ttyACM0", "OTHER111")])
+        opened = []
+
+        def fails(port, **kwargs):
+            opened.append(port)
+            raise SerialException(2, "could not open port")
+
+        monkeypatch.setattr(ppk2_adapter, "PPK2_API", fails)
+        with pytest.raises(DeviceNotFoundError) as exc:
+            ppk2_adapter.open_ppk2("/dev/ttyACM2", "E6F6FC62", retries=5, delay=0)
+        assert str(exc.value) == "ppk2/PPK2: PPK2 E6F6FC62 is no longer connected"
+        assert opened == ["/dev/ttyACM2"]  # the other unit is never opened
+
+    def test_a_first_attempt_that_succeeds_does_not_detect_again(self, monkeypatch):
+        # The caller has just detected the unit: detecting again would log a
+        # second "Found PPK2" line for one open.
+        detections = []
+
+        def detect():
+            detections.append("detect")
+            return [("/dev/ttyACM0", "E6F6FC62")]
+
+        monkeypatch.setattr(ppk2_adapter, "detect_ppk2", detect)
+        device = FakeDevice()
+        monkeypatch.setattr(ppk2_adapter, "PPK2_API", lambda port, **kw: device)
+        assert ppk2_adapter.open_ppk2("/dev/ttyACM0", "E6F6FC62", retries=5, delay=0) == (device, "/dev/ttyACM0")
+        assert detections == []
+
+
+class TestReadCalibration:
+    """The metadata read itself: flush stale bytes, retry, report failure."""
+
+    class Device:
+        def __init__(self, calibrated_after):
+            self.calibrated_after = calibrated_after
+            self.reads = 0
+            self.flushes = 0
+            self.stops = 0
+            self.modifiers = {"Calibrated": None}
+            self.events = []
+
+        def stop_measuring(self):
+            self.stops += 1
+            self.events.append(("stop",))
+
+        def get_modifiers(self):
+            self.reads += 1
+            self.events.append(("read",))
+            if self.reads >= self.calibrated_after:
+                self.modifiers["Calibrated"] = True
+
+        @property
+        def ser(self):
+            device = self
+
+            class Ser:
+                def reset_input_buffer(self):
+                    device.flushes += 1
+                    device.events.append(("flush",))
+
+            return Ser()
+
+    def test_retries_until_the_device_answers(self, monkeypatch):
+        device = self.Device(calibrated_after=3)
+        monkeypatch.setattr(ppk2_adapter.time, "sleep",
+                            lambda seconds: device.events.append(("sleep", seconds)))
+        assert ppk2_adapter.read_calibration(device, attempts=5) is True
+        assert device.reads == 3
+        # Stale bytes from a previous session are flushed before every read.
+        assert device.flushes == 3 and device.stops == 3
+        # In this order: the stream stops, the bytes still in flight arrive, and
+        # only then is the input flushed, so the metadata read sees none of them.
+        assert device.events == [("stop",), ("sleep", 0.1), ("flush",), ("read",)] * 3
+
+    def test_reports_failure_after_the_attempts(self, monkeypatch):
+        monkeypatch.setattr(ppk2_adapter.time, "sleep", lambda _: None)
+        device = self.Device(calibrated_after=99)
+        assert ppk2_adapter.read_calibration(device, attempts=4) is False
+        assert device.reads == 4

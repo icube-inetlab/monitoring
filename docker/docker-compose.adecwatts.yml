@@ -1,0 +1,28 @@
+# Override of the deployment manifest (docker-compose.deploy.yml, installed as
+# docker-compose.yml) for a host whose measurement devices are records drivers
+# only, here an Adecwatts MV2 (DRIVERS=adecwatts, or adecwatts,mcp39f beside the
+# MCP39F's override; ADR 0021). install-docker.sh installs it beside the
+# manifest, with the host's TOML as adecwatts.toml, and starts them:
+#   docker compose -f docker-compose.yml -f docker-compose.adecwatts.yml up -d
+#
+# Safe and explicit: the container is not privileged and sees one device, the
+# MV2's port, mapped at the same path inside and out so that one TOML serves the
+# host and the container. Trade-off: the container refuses to start while that
+# port is absent (MV2 unplugged, or a USB re-enumeration under another name);
+# after a re-enumeration, `up -d --force-recreate` maps it again. Without
+# privileges the container cannot run the PPS/PTP stack: MONITORING_PTP_STACK is
+# host, ptp-container or none (an MV2 run is timestamped on the host clock
+# anyway).
+#
+# ADECWATTS_PORT comes from the .env install-docker.sh writes beside the
+# manifest (a /dev/serial/by-id/... path); unset, compose refuses to start.
+
+services:
+  monitoring:
+    privileged: false
+    devices:
+      - "${ADECWATTS_PORT:?set ADECWATTS_PORT to the MV2's serial port}:${ADECWATTS_PORT}"
+    volumes:
+      - ./adecwatts.toml:/etc/monitoring/adecwatts.toml:ro
+    environment:
+      - MONITORING_ADECWATTS_CONFIG=/etc/monitoring/adecwatts.toml

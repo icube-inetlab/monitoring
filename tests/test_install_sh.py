@@ -1,0 +1,2255 @@
+"""Non-invasive checks for install.sh.
+
+These never run the installer (no clone, no apt, no systemd, no root): they read
+the file and parse it with ``bash -n`` and ``shellcheck`` (required in CI, else
+skipped when absent: ``shellcheck_support``), or source it and call its
+functions with every command that would change the system stubbed.
+"""
+
+import os
+import re
+import shlex
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from drivers.registry import DRIVERS
+from shellcheck_support import shellcheck_at_error_level
+
+INSTALL_SH = Path(__file__).resolve().parent.parent / "install.sh"
+DOCKERFILE = INSTALL_SH.parent / "docker" / "Dockerfile"
+REPO_URL = "https://github.com/icube-inetlab/monitoring.git"
+
+
+def test_install_sh_exists():
+    assert INSTALL_SH.is_file(), "install.sh is missing"
+
+
+def test_install_sh_is_executable():
+    # The README documents running it as `./install.sh`, which needs the
+    # executable bit to be set (and tracked by Git).
+    assert os.access(INSTALL_SH, os.X_OK), "install.sh is not executable"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_install_sh_syntax_is_valid():
+    # `bash -n` parses the script without executing any of it.
+    result = subprocess.run(
+        ["bash", "-n", str(INSTALL_SH)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+class TestInstallScriptContract:
+    """Static invariants of the script's content (no execution)."""
+
+    @pytest.fixture(scope="class")
+    def text(self):
+        return INSTALL_SH.read_text()
+
+    def test_shebang(self, text):
+        assert text.startswith("#!"), "missing shebang"
+
+    def test_safety_flags(self, text):
+        assert "set -euo pipefail" in text
+
+    def test_requires_root(self, text):
+        assert "require_root" in text, "the installer should require root"
+
+    def test_checks_out_submodules(self, text):
+        # The PPK2 driver is a git submodule; the installer must fetch it.
+        assert "--recurse-submodules" in text or "submodule update" in text
+
+
+def test_install_sh_shellcheck_clean_at_error_level():
+    # Without shellcheck: fails in CI (ADR 0019, amendment 1, item 4), skips elsewhere.
+    result = shellcheck_at_error_level(INSTALL_SH)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _script(statements, model="", real=()):
+    """The bash script of :func:`call`: install.sh sourced, its stubs, then ``statements``."""
+    stubs = "\n".join(f'{name}() {{ echo "+ {name} $*"; }}' for name in (
+        "git", "ensure_swig", "install_cli", "install_testptp", "install_service",
+        "install_ptp_client_services", "runuser"))
+    return "\n".join([
+        f"source {shlex.quote(str(INSTALL_SH))}",
+        stubs,
+        # Each argument shell-quoted: real uv refuses an empty argument or a
+        # merged '--group dev', which "$*" would print as the right command.
+        """uv() { local arg; printf '+ uv'; for arg in "$@"; do printf ' %q' "$arg"; done; echo; }""",
+        *[f"{name}() {{ :; }}" for name in ("require_root", "ensure_git", "ensure_uv")
+          if name not in real],
+        f"board_model() {{ printf %s {shlex.quote(model)}; }}",
+        statements,
+    ])
+
+
+def _commands(stdout):
+    """The stubbed commands, in order, from the ``+ <command>`` lines of ``stdout``."""
+    return [line[2:].strip() for line in stdout.splitlines() if line.startswith("+ ")]
+
+
+def _logical_lines(path):
+    """``path``'s lines, those continued with a backslash joined."""
+    joined, current = [], ""
+    for line in path.read_text().splitlines():
+        if line.endswith("\\"):
+            current += line[:-1] + " "
+            continue
+        joined.append(current + line)
+        current = ""
+    return joined
+
+
+def call(statements, env=None, model="", stdin=subprocess.DEVNULL, real=(), cwd=None):
+    """Source install.sh, stub what would change the system, then run ``statements``.
+
+    Each stub prints the command it stands for as ``+ <command>``, ``uv`` with
+    each argument shell-quoted (an empty one shows as ``''``); ``board_model``
+    reports ``model``. ``require_root``, ``ensure_git`` and ``ensure_uv`` do
+    nothing, except those ``real`` names. Only PATH and ``env`` reach the
+    script, so the caller's own DRIVERS, FORCE_EXTRA, ... do not. Its standard
+    input is ``stdin``, ``/dev/null`` by default, and it starts in ``cwd`` (the
+    test's by default). Bounded: a prompt left unanswered fails the test
+    instead of hanging the suite. Returns the completed process and the stubbed
+    commands in order.
+    """
+    # Without a terminal the prompts (choose_ptp_stack) take their defaults,
+    # even when pytest runs in one.
+    result = subprocess.run(["bash", "-c", _script(statements, model, real)],
+                            env={"PATH": os.environ["PATH"], **(env or {})},
+                            stdin=stdin, capture_output=True, text=True, check=False,
+                            timeout=60, cwd=cwd)
+    return result, _commands(result.stdout)
+
+
+CM4 = "Raspberry Pi Compute Module 4 Rev 1.1"
+CM5 = "Raspberry Pi Compute Module 5 Rev 1.0"
+PI4B = "Raspberry Pi 4 Model B Rev 1.5"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestDrivers:
+    """DRIVERS selects the submodules checked out and the uv extras installed (ADR 0013 S6).
+
+    The default, ppk2, installs what install.sh installed before drivers were
+    optional: the ppk2 submodule, and pyserial, now in the ppk2 extra. picoscope
+    brings the picoscope_mso submodule and the picoscope extra.
+    """
+
+    def test_its_driver_map_is_the_registry(self):
+        # DRIVER_SUBMODULE restates drivers/registry.py in bash: each registered
+        # driver, its package's submodule, and an extra named after it, since
+        # install.sh passes --extra <driver>.
+        result, _ = call('for d in "${!DRIVER_SUBMODULE[@]}"; do echo "$d=${DRIVER_SUBMODULE[$d]}"; done')
+        assert result.returncode == 0, result.stderr
+        assert dict(line.split("=") for line in result.stdout.split()) == {
+            name: entry.package for name, entry in DRIVERS.items()}
+        assert all(entry.extra == name for name, entry in DRIVERS.items())
+
+    @pytest.mark.parametrize("env", [{}, {"DRIVERS": "ppk2"}], ids=["default", "explicit"])
+    def test_a_clone_checks_out_the_driver_submodules_only(self, tmp_path, env):
+        target = tmp_path / "monitoring"
+        result, commands = call(f"INSTALL_DIR={target}; resolve_drivers; clone_repo", env)
+        assert result.returncode == 0, result.stderr
+        assert commands == [
+            f"git clone {REPO_URL} {target}",
+            f"git -C {target} submodule update --init --recursive -- ppk2",
+        ]
+
+    @pytest.mark.parametrize(("drivers", "submodules"), [
+        ("picoscope", "picoscope_mso"), ("ppk2,picoscope", "ppk2 picoscope_mso"),
+        ("picoscope,ppk2", "picoscope_mso ppk2"),
+        # ADR 0021, 7: the MV2's driver is the submodule adecwatts.
+        ("adecwatts", "adecwatts"), ("ppk2,picoscope,adecwatts", "ppk2 picoscope_mso adecwatts"),
+        ("mcp39f", "mcp39f"), ("adecwatts,mcp39f", "adecwatts mcp39f"),
+    ])
+    def test_a_clone_checks_out_each_selected_driver_submodule(self, tmp_path, drivers, submodules):
+        target = tmp_path / "monitoring"
+        result, commands = call(f"INSTALL_DIR={target}; resolve_drivers; clone_repo",
+                                {"DRIVERS": drivers})
+        assert result.returncode == 0, result.stderr
+        assert commands == [
+            f"git clone {REPO_URL} {target}",
+            f"git -C {target} submodule update --init --recursive -- {submodules}",
+        ]
+
+    def test_an_existing_checkout_updates_the_driver_submodules_only(self, tmp_path):
+        (tmp_path / ".git").mkdir()
+        result, commands = call(f"INSTALL_DIR={tmp_path}; resolve_drivers; clone_repo")
+        assert result.returncode == 0, result.stderr
+        assert commands == [f"git -C {tmp_path} submodule update --init --recursive -- ppk2"]
+
+    def test_skip_clone_touches_no_submodule(self, tmp_path):
+        result, commands = call(f"INSTALL_DIR={tmp_path}; resolve_drivers; clone_repo",
+                                {"SKIP_CLONE": "1"})
+        assert result.returncode == 0, result.stderr
+        assert commands == []
+
+    @pytest.mark.parametrize("env", [
+        {}, {"REPO_URL": "https://example.org/m.git"}, {"REPO_URL": ""}],
+        ids=["no-repo-url", "repo-url", "empty-repo-url"])
+    def test_main_with_skip_clone_never_clones(self, tmp_path, env):
+        # SKIP_CLONE=1 bypasses the clone whatever the origin (tests/install/Dockerfile).
+        result, commands = call(f"INSTALL_DIR={tmp_path}; main",
+                                {"INSTALL_SERVICES": "0", "SKIP_CLONE": "1", **env})
+        assert result.returncode == 0, result.stderr
+        assert commands == ["uv sync --extra ppk2", "install_cli"]
+
+    @pytest.mark.parametrize(("model", "env", "expected"), [
+        ("Raspberry Pi Compute Module 4 Rev 1.1", {},
+         ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
+        ("Raspberry Pi Compute Module 5 Rev 1.0", {},
+         ["ensure_swig", "uv sync --extra cm5 --extra ppk2"]),
+        ("Raspberry Pi 4 Model B Rev 1.5", {}, ["uv sync --extra ppk2"]),
+        ("", {}, ["uv sync --extra ppk2"]),
+        ("", {"FORCE_EXTRA": "cm4"}, ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
+        ("Raspberry Pi Compute Module 4 Rev 1.1", {"INSTALL_DEV": "1"},
+         ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --group dev"]),
+        ("", {"FORCE_EXTRA": "cm4", "INSTALL_DEV": "1", "DRIVERS": "ppk2"},
+         ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --group dev"]),
+        ("Raspberry Pi Compute Module 4 Rev 1.1", {"DRIVERS": "picoscope"},
+         ["ensure_swig", "uv sync --extra cm4 --extra picoscope"]),
+        ("Raspberry Pi Compute Module 4 Rev 1.1", {"DRIVERS": "ppk2,picoscope"},
+         ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --extra picoscope"]),
+        # A non-empty FORCE_EXTRA wins over whatever the model says.
+        (PI4B, {"FORCE_EXTRA": "cm5"}, ["ensure_swig", "uv sync --extra cm5 --extra ppk2"]),
+        (CM5, {"FORCE_EXTRA": "cm4"}, ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
+        (CM4, {"FORCE_EXTRA": "cm5", "DRIVERS": "ppk2,picoscope"},
+         ["ensure_swig", "uv sync --extra cm5 --extra ppk2 --extra picoscope"]),
+        # Set but empty (an image built with GPIO_EXTRA=, ADR 0019 amendment 3):
+        # no GPIO extra and no lgpio build tools, even on a CM4 or CM5 model;
+        # the driver extras and the dev group as usual.
+        (CM4, {"FORCE_EXTRA": ""}, ["uv sync --extra ppk2"]),
+        (CM5, {"FORCE_EXTRA": ""}, ["uv sync --extra ppk2"]),
+        (PI4B, {"FORCE_EXTRA": ""}, ["uv sync --extra ppk2"]),
+        ("", {"FORCE_EXTRA": ""}, ["uv sync --extra ppk2"]),
+        (CM4, {"FORCE_EXTRA": "", "DRIVERS": "ppk2,picoscope"},
+         ["uv sync --extra ppk2 --extra picoscope"]),
+        (CM5, {"FORCE_EXTRA": "", "DRIVERS": "picoscope"}, ["uv sync --extra picoscope"]),
+        (CM4, {"FORCE_EXTRA": "", "INSTALL_DEV": "1"}, ["uv sync --extra ppk2 --group dev"]),
+        (CM5, {"FORCE_EXTRA": "", "INSTALL_DEV": "1", "DRIVERS": "ppk2,picoscope"},
+         ["uv sync --extra ppk2 --extra picoscope --group dev"]),
+        # The MV2's extra (ADR 0021, 7).
+        (CM4, {"DRIVERS": "adecwatts"}, ["ensure_swig", "uv sync --extra cm4 --extra adecwatts"]),
+        ("", {"DRIVERS": "ppk2,picoscope,adecwatts"},
+         ["uv sync --extra ppk2 --extra picoscope --extra adecwatts"]),
+    ], ids=["cm4", "cm5", "rpi4", "no-model", "forced-cm4", "cm4-dev", "docker-image-test",
+            "cm4-picoscope", "cm4-both", "rpi4-forced-cm5", "cm5-forced-cm4", "cm4-forced-cm5-both",
+            "cm4-given-empty", "cm5-given-empty", "rpi4-given-empty", "no-model-given-empty",
+            "cm4-given-empty-both", "cm5-given-empty-picoscope", "cm4-given-empty-dev",
+            "cm5-given-empty-both-dev", "cm4-adecwatts", "no-model-all-three"])
+    def test_the_sync_installs_the_driver_extras(self, tmp_path, model, env, expected):
+        result, commands = call(f"INSTALL_DIR={tmp_path}; resolve_drivers; setup_python_env",
+                                env, model)
+        assert result.returncode == 0, result.stderr
+        assert commands == expected
+
+    def test_the_default_install(self, tmp_path):
+        result, commands = call(f"INSTALL_DIR={tmp_path}; main", {"INSTALL_SERVICES": "0"})
+        assert result.returncode == 0, result.stderr
+        assert commands == [
+            f"git clone {REPO_URL} {tmp_path}",
+            f"git -C {tmp_path} submodule update --init --recursive -- ppk2",
+            "uv sync --extra ppk2",
+            "install_cli",
+        ]
+
+    @pytest.mark.parametrize(("drivers", "unknown"), [
+        ("ppk3", "ppk3"), ("PPK2", "PPK2"), ("ppk2, ppk2", " ppk2"),
+        ("picoscope_mso", "picoscope_mso"), ("ppk2,PicoScope", "PicoScope"),
+        (",", ""), ("ppk2,,ppk2", ""),
+    ])
+    def test_an_unknown_driver_is_refused_before_any_change(self, tmp_path, drivers, unknown):
+        result, commands = call(f"INSTALL_DIR={tmp_path}; main", {"DRIVERS": drivers})
+        assert (result.returncode, commands) == (1, [])
+        refusal = f"[ERROR] Unknown driver '{unknown}' in DRIVERS={drivers} (known: "
+        assert result.stderr.startswith(refusal) and result.stderr.endswith(").\n")
+        # bash lists an associative array's keys in no set order.
+        known = result.stderr[len(refusal):-len(").\n")]
+        assert sorted(known.split()) == ["adecwatts", "mcp39f", "picoscope", "ppk2"]
+
+
+def _mcp39f_warnings(run) -> list[str]:
+    """The warnings (``[WARN]``, ``[WARNING]``) of a run, stdout and stderr, that name the
+    MCP39F (the driver or the MCP39F511N), in any case."""
+    return [line for line in (run.result.stdout + run.result.stderr).splitlines()
+            if line.startswith("[WARN") and "mcp39f" in line.lower()]
+
+
+class TestMcp39fDeployment:
+    """The MCP39F511N's CLI install, and its TCP unit without a warning (ADR 0023).
+
+    P5 installed the CLI and warned, for --tcp-service, that the unit's
+    environment file did not carry MONITORING_MCP39F_CONFIG. install.sh now
+    manages that line (TestMcp39fConfig): the warning is gone, with and
+    without the unit, whatever the drivers beside the MCP39F.
+    """
+
+    @pytest.fixture(autouse=True)
+    def copied_installer(self, tmp_path, monkeypatch):
+        copied = tmp_path / "install.sh"
+        shutil.copyfile(INSTALL_SH, copied)
+        monkeypatch.setitem(globals(), "INSTALL_SH", copied)
+
+    @pytest.mark.parametrize("drivers", ["mcp39f", "ppk2,mcp39f", "mcp39f,adecwatts"])
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_no_service_warning_with_or_without_the_tcp_service(self, tmp_path, drivers, enabled):
+        run = TestAdecwattsConfig()._main(
+            tmp_path, ["--tcp-service"] if enabled else [], {"DRIVERS": drivers},
+        )
+        assert run.result.returncode == 0, run.result.stderr
+        said = run.result.stdout + run.result.stderr
+        assert "does not supply MONITORING_MCP39F_CONFIG" not in said
+        assert _mcp39f_warnings(run) == [], said
+        assert not [line for line in said.splitlines() if line.startswith("[ERROR]")], said
+        if enabled:
+            # No variable and no earlier file: the unit without an MCP39F line.
+            assert "MONITORING_MCP39F_CONFIG=" not in run.env_file.read_text()
+            assert ["systemctl", "restart", "monitoring-service.service"] in run.calls
+        else:
+            assert not run.env_file.exists()
+            assert not [call for call in run.calls if call[0] == "systemctl"], run.calls
+        expected_extras = [part for driver in drivers.split(",") for part in ("--extra", driver)]
+        assert ["uv", "sync", *expected_extras] in run.calls
+
+    def test_other_drivers_keep_their_service_output(self, tmp_path):
+        run = TestAdecwattsConfig()._main(tmp_path, ["--tcp-service"], {"DRIVERS": "ppk2"})
+        assert run.result.returncode == 0, run.result.stderr
+        assert "MONITORING_MCP39F_CONFIG" not in run.result.stdout + run.result.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestRepoUrl:
+    """install.sh clones its own URL: REPO_URL is not among the overrides it honors.
+
+    Unlike install-docker.sh's, whose REPO_URL the environment may set. Another
+    tree goes in with --archive (TestArchive).
+    """
+
+    def test_the_url_is_the_github_https_one(self):
+        # The forge moved to GitHub (public repository: HTTPS, no credentials).
+        assert REPO_URL == "https://github.com/icube-inetlab/monitoring.git"
+        # The script's own value, not only this module's constant.
+        result, _ = call('printf "%s\\n" "${REPO_URL}"')
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "https://github.com/icube-inetlab/monitoring.git\n"
+
+    @pytest.mark.parametrize("given", [
+        "https://example.org/m.git",
+        "https://forge.example.org/icube-inetlab/monitoring.git",
+        "https://github.com/icube-inetlab/monitoring.git",
+        "",
+    ], ids=["other-host", "other-forge", "github", "set-but-empty"])
+    def test_an_archive_is_installed_without_a_clone_whatever_the_url(self, tmp_path, given):
+        # --archive replaces the clone (ADR 0016); REPO_URL changes nothing.
+        source = tmp_path / "source"
+        _tree(source / "monitoring")
+        archive = _pack(source, tmp_path / "m.tar.gz")
+        target = tmp_path / "opt"
+        result, commands = call(f"INSTALL_DIR={target}; main --archive {archive}",
+                                {"INSTALL_SERVICES": "0", "REPO_URL": given})
+        assert result.returncode == 0, result.stderr
+        assert commands == ["uv sync --extra ppk2", "install_cli"]
+        assert (target / "monitor.py").read_text() == "# monitor\n"
+        assert (target / "ppk2" / "ppk2.py").read_text() == "# driver\n"
+        assert not (target / ".git").exists()
+
+    def test_the_driver_submodules_urls_stay_relative(self):
+        # A clone's submodules come from beside the repository cloned (the
+        # forge's, a mirror's): never an absolute URL of a given forge.
+        # Parsed without git: CI's pytest image has none.
+        urls, section = [], None
+        for line in (INSTALL_SH.parent / ".gitmodules").read_text().splitlines():
+            line = line.strip()
+            if found := re.fullmatch(r'\[submodule "([^"]+)"\]', line):
+                section = found[1]
+            elif found := re.fullmatch(r"url\s*=\s*(\S.*)", line):
+                urls.append(f"submodule.{section}.url {found[1]}")
+        assert sorted(urls) == [
+            "submodule.adecwatts.url ../adecwatts-api-python.git",
+            "submodule.mcp39f.url ../mcp39f-api-python.git",
+            "submodule.picoscope_mso.url ../picoscope-api-python.git",
+            "submodule.ppk2.url ../ppk2-api-python.git",
+        ]
+
+    @pytest.mark.parametrize("given", [
+        "{tmp}/mirror/monitoring.git",
+        "file://{tmp}/mirror/monitoring.git",
+        # Another forge's URL, the same project path: not honored.
+        "https://forge.example.org/icube-inetlab/monitoring.git",
+        "",
+    ], ids=["path", "file-url", "other-forge", "set-but-empty"])
+    def test_the_environment_does_not_redirect_the_clone(self, tmp_path, given):
+        mirror = given.format(tmp=tmp_path)
+        result, commands = call(f"INSTALL_DIR={tmp_path}; main",
+                                {"INSTALL_SERVICES": "0", "REPO_URL": mirror})
+        assert result.returncode == 0, result.stderr
+        assert commands == [
+            f"git clone {REPO_URL} {tmp_path}",
+            f"git -C {tmp_path} submodule update --init --recursive -- ppk2",
+            "uv sync --extra ppk2",
+            "install_cli",
+        ]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestEmptyForceExtra:
+    """A FORCE_EXTRA set but empty installs no GPIO extra, the board model unread (ADR 0019).
+
+    docker/Dockerfile runs install.sh with ``FORCE_EXTRA="${GPIO_EXTRA}"``, so
+    an image built with ``GPIO_EXTRA=`` (decision 6) gets FORCE_EXTRA set and
+    empty. That used to fall through to the model detection: a build that could
+    see a CM4's /proc/device-tree/model got the cm4 extra (gpiozero) anyway.
+    Now the model is not read (amendment 3). Unset, the model decides, as before.
+    """
+
+    @staticmethod
+    def _call(tmp_path, statements, model, env):
+        """:func:`call`, ``board_model`` reporting ``model`` and recording each read.
+
+        Returns the completed process, the stubbed commands, and whether the
+        board model was read.
+        """
+        reads = tmp_path / "model-reads"
+        result, commands = call(
+            f"INSTALL_DIR={tmp_path}; "
+            f"board_model() {{ echo read >> {shlex.quote(str(reads))}; "
+            f"printf %s {shlex.quote(model)}; }}; {statements}", env)
+        return result, commands, reads.exists()
+
+    @pytest.mark.parametrize("model", [CM4, CM5, PI4B, ""], ids=["cm4", "cm5", "rpi4", "no-model"])
+    def test_the_model_is_not_read_and_no_gpio_extra_is_installed(self, tmp_path, model):
+        result, commands, read = self._call(tmp_path, "resolve_drivers; setup_python_env", model,
+                                            {"FORCE_EXTRA": ""})
+        assert result.returncode == 0, result.stderr
+        # No ensure_swig either: the lgpio build tools only serve the GPIO extras.
+        assert (commands, read) == (["uv sync --extra ppk2"], False)
+        assert "no gpio extra" in result.stdout.lower()
+
+    @pytest.mark.parametrize(("model", "expected"), [
+        (CM4, ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
+        (CM5, ["ensure_swig", "uv sync --extra cm5 --extra ppk2"]),
+        (PI4B, ["uv sync --extra ppk2"]),
+        ("", ["uv sync --extra ppk2"]),
+    ], ids=["cm4", "cm5", "rpi4", "no-model"])
+    def test_unset_the_model_decides(self, tmp_path, model, expected):
+        # Also the control of the probe above: unset, the model is read.
+        result, commands, read = self._call(tmp_path, "resolve_drivers; setup_python_env", model,
+                                            {})
+        assert result.returncode == 0, result.stderr
+        assert (commands, read) == (expected, True)
+
+    @pytest.mark.parametrize("value", ["cm3", "pi4"])
+    def test_another_value_is_never_replaced_by_the_model_or_none(self, tmp_path, value):
+        # The ADR names cm4, cm5 and empty only. Whatever install.sh does with
+        # another value (uv refuses an extra it does not know), it must not
+        # install the model's extra or none in its place: an image built with a
+        # mistyped GPIO_EXTRA would lose PPS/PTP without a word.
+        result, commands, _ = self._call(tmp_path, "resolve_drivers; setup_python_env", CM4,
+                                         {"FORCE_EXTRA": value})
+        syncs = [command for command in commands if command.startswith("uv ")]
+        assert syncs in ([f"uv sync --extra {value} --extra ppk2"], []), commands
+        if not syncs:
+            assert result.returncode != 0
+
+    def _docker_build(self, tmp_path, model, build_args):
+        """docker/Dockerfile's install.sh step run as a build would, ``build_args`` given.
+
+        Its RUN command runs under ``sh -c`` with the ARGs of its stage in the
+        environment: those of ``build_args``, else their defaults (an ARG
+        without a default and not given is unset). ``/opt/monitoring/install.sh``
+        is a stand-in that sources the real one with the stubs of :func:`call`,
+        ``board_model`` reporting ``model`` and recording each read. Returns as
+        :meth:`_call` does.
+        """
+        lines = _logical_lines(DOCKERFILE)
+        run = [i for i, line in enumerate(lines)
+               if line.startswith("RUN ") and "/opt/monitoring/install.sh" in line]
+        assert len(run) == 1
+        stage = max(i for i, line in enumerate(lines[:run[0]]) if line.startswith("FROM "))
+        args = {}
+        for line in lines[stage:run[0]]:
+            if line.startswith("ARG ") and "=" in line:
+                name, _, default = line[len("ARG "):].partition("=")
+                args[name.strip()] = default.strip()
+            elif line.startswith("ARG "):
+                args[line[len("ARG "):].strip()] = None
+        given = {name: build_args.get(name, default) for name, default in args.items()}
+        assert set(build_args) <= set(args), "a build argument the stage does not declare"
+        reads = tmp_path / "model-reads"
+        installer = tmp_path / "install.sh"
+        installer.write_text("#!/usr/bin/env bash\n" + _script(
+            f"INSTALL_DIR={tmp_path}; "
+            f"board_model() {{ echo read >> {shlex.quote(str(reads))}; "
+            f"printf %s {shlex.quote(model)}; }}; main \"$@\"") + "\n")
+        installer.chmod(0o755)
+        command = lines[run[0]][len("RUN "):]
+        assert command.count("/opt/monitoring/install.sh") == 1
+        result = subprocess.run(
+            ["sh", "-c", command.replace("/opt/monitoring/install.sh", shlex.quote(str(installer)))],
+            env={"PATH": os.environ["PATH"],
+                 **{name: value for name, value in given.items() if value is not None}},
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=60)
+        return result, _commands(result.stdout), reads.exists()
+
+    # docker/Dockerfile's install.sh step (GPIO_EXTRA as FORCE_EXTRA), on a
+    # build that could see the model.
+    @pytest.mark.parametrize(("build_args", "model", "sync"), [
+        ({"GPIO_EXTRA": ""}, CM4, ["uv sync --extra ppk2"]),
+        ({"GPIO_EXTRA": ""}, CM5, ["uv sync --extra ppk2"]),
+        ({"GPIO_EXTRA": "", "INSTALL_DEV": "1", "DRIVERS": "ppk2,picoscope"}, CM4,
+         ["uv sync --extra ppk2 --extra picoscope --group dev"]),
+        ({}, "", ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
+        ({}, CM5, ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
+        ({"GPIO_EXTRA": "cm5"}, PI4B, ["ensure_swig", "uv sync --extra cm5 --extra ppk2"]),
+    ], ids=["empty-on-cm4", "empty-on-cm5", "empty-on-cm4-dev-both", "default-cm4",
+            "default-cm4-on-cm5", "cm5-on-rpi4"])
+    def test_the_docker_build_installs_the_gpio_extra_given(self, tmp_path, build_args, model,
+                                                            sync):
+        result, commands, read = self._docker_build(tmp_path, model, build_args)
+        assert result.returncode == 0, result.stderr
+        assert commands == [*sync, "install_cli", "install_testptp"]
+        if build_args.get("GPIO_EXTRA") == "":
+            assert not read
+            assert "no gpio extra" in result.stdout.lower()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestInterpreter:
+    """The environment's interpreter runs for every user, not root alone.
+
+    uv puts the CPython it downloads under ``$HOME/.local/share/uv/python`` by
+    default: root's home, mode 700, so ``monitoring`` failed for everyone else
+    (exit 126). It goes under the install directory instead, and an earlier
+    install's environment that another user cannot run is recreated.
+    """
+
+    def test_uv_puts_cpython_under_the_install_dir(self, tmp_path):
+        result, commands = call(
+            f"INSTALL_DIR={tmp_path}; resolve_drivers; "
+            'uv() { echo "+ uv $* UV_PYTHON_INSTALL_DIR=${UV_PYTHON_INSTALL_DIR:-}"; }; '
+            "setup_python_env")
+        assert result.returncode == 0, result.stderr
+        assert commands == [f"uv sync --extra ppk2 UV_PYTHON_INSTALL_DIR={tmp_path}/.python"]
+
+    def _venv(self, root: Path) -> Path:
+        python = root / ".venv" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        python.write_text("#!/bin/sh\n")
+        python.chmod(0o755)
+        return python
+
+    def test_an_environment_others_cannot_run_is_recreated(self, tmp_path):
+        python = self._venv(tmp_path)
+        result, commands = call(
+            f"INSTALL_DIR={tmp_path}; resolve_drivers; "
+            'runuser() { echo "+ runuser $*"; return 1; }; setup_python_env')
+        assert result.returncode == 0, result.stderr
+        assert commands == [f"runuser -u nobody -- {python} -c", "uv sync --extra ppk2"]
+        assert not (tmp_path / ".venv").exists()
+        assert "cannot run as another user" in result.stdout
+
+    def test_an_environment_others_can_run_is_kept(self, tmp_path):
+        python = self._venv(tmp_path)
+        result, commands = call(f"INSTALL_DIR={tmp_path}; resolve_drivers; setup_python_env")
+        assert result.returncode == 0, result.stderr
+        assert commands == [f"runuser -u nobody -- {python} -c", "uv sync --extra ppk2"]
+        assert python.is_file()
+
+    def test_no_environment_no_probe(self, tmp_path):
+        result, commands = call(f"INSTALL_DIR={tmp_path}; resolve_drivers; setup_python_env")
+        assert result.returncode == 0, result.stderr
+        assert commands == ["uv sync --extra ppk2"]
+
+
+# uv's official installer, as far as ensure_uv relies on it: into
+# UV_UNMANAGED_INSTALL as given, no profile edited; else into $HOME/.local/bin,
+# with a line appended to $HOME/.bashrc.
+UV_INSTALLER = """\
+if [ -n "${UV_UNMANAGED_INSTALL:-}" ]; then dir="$UV_UNMANAGED_INSTALL"
+else dir="$HOME/.local/bin"; echo '. "$HOME/.local/bin/env"' >> "$HOME/.bashrc"; fi
+mkdir -p "$dir" && printf '#!/bin/sh\\n' > "$dir/uv" && chmod 755 "$dir/uv"
+"""
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestUvInstall:
+    """ensure_uv installs uv into the install directory and leaves root's home alone.
+
+    The official installer put uv and uvx in ``$HOME/.local/bin`` and a line
+    sourcing its ``env`` in the shell profiles: root's home, which the
+    installer then had to search for uv and copy it from.
+    """
+
+    def test_uv_goes_into_the_install_dir_and_home_stays_untouched(self, tmp_path):
+        installer = tmp_path / "uv-install.sh"
+        installer.write_text(UV_INSTALLER)
+        home, target = tmp_path / "home", tmp_path / "opt"
+        home.mkdir()
+        result, commands = call(
+            f"curl() {{ cat {installer}; }}; ln() {{ echo \"+ ln $*\"; }}; "
+            f'INSTALL_DIR={target}; ensure_uv; echo "PATH=$PATH"',
+            {"HOME": str(home)}, real=("ensure_uv",))
+        assert result.returncode == 0, result.stderr
+        assert commands == [f"ln -sf {target}/bin/uv /usr/local/bin/uv"]
+        assert os.access(target / "bin" / "uv", os.X_OK)
+        assert list(home.iterdir()) == []
+        path = next(line for line in result.stdout.splitlines() if line.startswith("PATH="))
+        assert path.startswith(f"PATH={target}/bin:/usr/local/bin:")
+        assert str(home) not in path
+
+
+def call_with_host(statements, env=None, active=(), enabled=(), processes=None, main_pids=None,
+                   stdin=subprocess.DEVNULL):
+    """:func:`call`, with the host's units and PTP processes stubbed too.
+
+    ``systemctl`` reports each unit in ``active`` as active and each in
+    ``enabled`` as enabled, ``show`` the MainPID ``main_pids`` gives it (0 by
+    default), and prints any other call as a command; ``pgrep -x NAME`` lists
+    ``processes[NAME]``. ``stdin`` is the script's standard input: a terminal,
+    for the prompts.
+    """
+    processes = processes or {}
+    main_pids = main_pids or {}
+    stubs = "\n".join([
+        "systemctl() {",
+        '    case "$1" in',
+        f'        is-active) case " {" ".join(active)} " in *" $2 "*) echo active ;; *) echo inactive ;; esac ;;',
+        f'        is-enabled) case " {" ".join(enabled)} " in *" $2 "*) echo enabled ;; *) echo disabled ;; esac ;;',
+        '        show) case "$5" in',
+        *[f"            {unit}) echo {pid} ;;" for unit, pid in main_pids.items()],
+        "            *) echo 0 ;;",
+        "        esac ;;",
+        '        *) echo "+ systemctl $*" ;;',
+        "    esac",
+        "}",
+        "pgrep() {",
+        '    case "$2" in',
+        *[f"        {name}) echo {' '.join(map(str, pids))} | tr ' ' '\\n' ;;"
+          for name, pids in processes.items()],
+        "        *) return 1 ;;",
+        "    esac",
+        "}",
+    ])
+    return call(f"{stubs}\n{statements}", env, stdin=stdin)
+
+
+HOST_UNITS = ["pps-enable.service", "ptp4l-client.service", "phc2sys-client.service"]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestPtpStack:
+    """--ptp (PTP_STACK) puts the whole PPS/PTP stack on the host or in the container (ADR 0016).
+
+    host installs the three units, as install.sh did before the choice;
+    container installs none. Never a mix: the container stack retires the
+    host's units, and the host stack refuses a stack already running outside
+    them.
+    """
+
+    def _main(self, tmp_path, *args, **kwargs):
+        return call_with_host(f"INSTALL_DIR={tmp_path}; main {' '.join(args)}", **kwargs)
+
+    @pytest.mark.parametrize("args", [[], ["--ptp", "host"], ["--ptp=host"]],
+                             ids=["default", "option", "option-equals"])
+    def test_the_host_stack_installs_the_units(self, tmp_path, args):
+        result, commands = self._main(tmp_path, *args)
+        assert result.returncode == 0, result.stderr
+        # ptp4l first: pps-enable waits for it to be SLAVE to re-arm the PPS.
+        assert commands[-3:] == ["install_testptp", "install_ptp_client_services", "install_service"]
+        assert "[INFO] PPS/PTP stack: host" in result.stdout
+
+    def test_the_environment_chooses_too(self, tmp_path):
+        result, commands = self._main(tmp_path, env={"PTP_STACK": "container"})
+        assert result.returncode == 0, result.stderr
+        assert commands[-1] == "install_cli"
+
+    def test_the_container_stack_installs_no_unit(self, tmp_path):
+        result, commands = self._main(tmp_path, "--ptp", "container")
+        assert result.returncode == 0, result.stderr
+        assert commands == [
+            f"git clone {REPO_URL} {tmp_path}",
+            f"git -C {tmp_path} submodule update --init --recursive -- ppk2",
+            "uv sync --extra ppk2",
+            "install_cli",
+        ]
+        assert "no systemd service installed" in result.stdout
+
+    @pytest.mark.parametrize("args", [["--ptp", "both"], ["--ptp"], ["--bogus"]],
+                             ids=["unknown-stack", "missing-value", "unknown-option"])
+    def test_a_bad_option_is_refused_before_any_change(self, tmp_path, args):
+        result, commands = self._main(tmp_path, *args)
+        assert (result.returncode, commands) == (1, [])
+        assert result.stderr.startswith("[ERROR] ")
+
+    def test_the_container_stack_beside_host_units_is_refused_without_a_terminal(self, tmp_path):
+        result, commands = self._main(tmp_path, "--ptp", "container",
+                                      active=HOST_UNITS[1:], enabled=HOST_UNITS[:1])
+        assert (result.returncode, commands) == (1, [])
+        assert ("in use: pps-enable.service ptp4l-client.service phc2sys-client.service"
+                in result.stderr)
+        assert "STOP_HOST_PTP=1" in result.stderr
+
+    def test_the_container_stack_retires_the_host_units_once_installed(self, tmp_path):
+        result, commands = self._main(tmp_path, "--ptp", "container", env={"STOP_HOST_PTP": "1"},
+                                      enabled=["ptp4l-client.service"])
+        assert result.returncode == 0, result.stderr
+        assert commands[-2:] == ["install_cli", "systemctl disable --now ptp4l-client.service"]
+
+    def test_the_host_stack_refuses_one_already_running_elsewhere(self, tmp_path):
+        # A ptp4l that is not the unit's: the container's stack, for instance.
+        result, commands = self._main(tmp_path, "--ptp", "host",
+                                      processes={"ptp4l": [4242, 77]},
+                                      main_pids={"ptp4l-client.service": 77})
+        assert (result.returncode, commands) == (1, [])
+        assert "outside this host's units: ptp4l[4242]" in result.stderr
+
+    def test_the_host_stack_accepts_its_own_units_running(self, tmp_path):
+        result, commands = self._main(tmp_path, processes={"ptp4l": [77], "phc2sys": [78]},
+                                      main_pids={"ptp4l-client.service": 77,
+                                                 "phc2sys-client.service": 78})
+        assert result.returncode == 0, result.stderr
+        assert commands[-1] == "install_service"
+
+    def test_the_skipped_services_ask_nothing(self, tmp_path):
+        # INSTALL_SERVICES=0, the image's build: no choice, no check.
+        result, commands = self._main(tmp_path, env={"INSTALL_SERVICES": "0"},
+                                      active=HOST_UNITS)
+        assert result.returncode == 0, result.stderr
+        assert "PPS/PTP stack" not in result.stdout
+
+    @pytest.mark.parametrize(("answer", "last"), [
+        (b"container\n", "install_cli"), (b"\n", "install_service"),
+    ], ids=["container", "default-host"])
+    def test_a_terminal_is_asked(self, tmp_path, answer, last):
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, answer)
+            result, commands = self._main(tmp_path, stdin=follower)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        assert result.returncode == 0, result.stderr
+        assert commands[-1] == last
+
+
+# The places install.sh takes for the PPS/PTP stack (ADR 0016, 0022).
+STACKS = {"host", "container", "ptp-container"}
+
+
+def _listed(line: str, after: str) -> set[str]:
+    """The words of ``line`` after ``after``, but "known", "expected", "or", "and"."""
+    return set(re.findall(r"[A-Za-z][A-Za-z_-]*", line.split(after, 1)[1])) - {
+        "known", "expected", "or", "and"}
+
+
+def _asked(stderr: str) -> list[str] | None:
+    """The stacks the terminal's question lists in its ``[a/b/...]``; None if not asked."""
+    found = re.findall(r"\[([a-z-]+(?:/[a-z-]+)+)\]", stderr)
+    return found[-1].split("/") if found else None
+
+
+@dataclass
+class PtpRun:
+    """What install.sh's main did, as :meth:`TestPtpContainerStack._main` ran it."""
+
+    result: subprocess.CompletedProcess
+    calls: list[list[str]]       # each call that changes the host, its argv, in order
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestPtpContainerStack:
+    """--ptp ptp-container: the stack in the PTP container, deployed by install-docker.sh
+    --ptp-only (ADR 0022 s5).
+
+    As container: no unit installed, the host's units in use retired (consent
+    on a terminal, STOP_HOST_PTP=1 without one, refused otherwise before any
+    change), and a line saying the stack is the PTP container's, which
+    install-docker.sh --ptp-only runs. --ptp host keeps refusing beside
+    another ptp4l/phc2sys, the PTP container's included; INSTALL_SERVICES=0
+    as before (no choice, no check).
+    """
+
+    def _main(self, tmp_path, args=(), env=None, *, active=(), enabled=(), processes=None,
+              main_pids=None, root=True, stdin=subprocess.DEVNULL, statements=None) -> PtpRun:
+        """install.sh's main ``args`` (``env`` its only variables), every call that would
+        change the host logged with its argv (``printf %q``, a call in ``$(...)`` or
+        with its output discarded included); systemctl's is-active, is-enabled and
+        show, and pgrep, answer from ``active``, ``enabled``, ``main_pids`` and
+        ``processes`` as :func:`call_with_host`'s. ``root`` False: require_root
+        refuses as for another user. ``statements``: run instead of main."""
+        log = tmp_path / "calls.log"
+        install_dir = tmp_path / "opt"
+        install_dir.mkdir(exist_ok=True)
+        processes, main_pids = processes or {}, main_pids or {}
+        q = shlex.quote
+        refuse = 'require_root() { echo "[ERROR] This script must be run as root (sudo)." >&2; exit 1; }'
+        script = "\n".join([
+            TestAdecwattsConfig._stubs(tmp_path, log, tmp_path / "seen", tmp_path / "env-file"),
+            "systemctl() {",
+            '    case "$1" in',
+            f'        is-active) case " {" ".join(active)} " in *" $2 "*) echo active ;; *) echo inactive ;; esac ;;',
+            f'        is-enabled) case " {" ".join(enabled)} " in *" $2 "*) echo enabled ;; *) echo disabled ;; esac ;;',
+            '        show) case "$5" in',
+            *[f"            {unit}) echo {pid} ;;" for unit, pid in main_pids.items()],
+            "            *) echo 0 ;;",
+            "        esac ;;",
+            '        *) _record systemctl "$@" ;;',
+            "    esac",
+            "}",
+            "pgrep() {",
+            '    case "$2" in',
+            *[f"        {name}) printf '%s\\n' {' '.join(map(str, pids))} ;;"
+              for name, pids in processes.items()],
+            "        *) return 1 ;;",
+            "    esac",
+            "}",
+            "require_root() { :; }" if root else refuse,
+            f"INSTALL_DIR={q(str(install_dir))}",
+            statements if statements is not None else f"main {shlex.join(args)}"])
+        result, _ = call(script, env, stdin=stdin)
+        calls = [shlex.split(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return PtpRun(result, calls)
+
+    def _installed_no_unit(self, tmp_path, run: PtpRun) -> None:
+        assert run.result.returncode == 0, run.result.stderr
+        opt = str(tmp_path / "opt")
+        assert run.calls[:4] == [
+            ["git", "clone", REPO_URL, opt],
+            ["git", "-C", opt, "submodule", "update", "--init", "--recursive", "--", "ppk2"],
+            ["uv", "sync", "--extra", "ppk2"],
+            ["install_cli"]]
+        assert not [call for call in run.calls if call[0] in (
+            "install_testptp", "install_service", "install_ptp_client_services")], run.calls
+        assert "[INFO] PPS/PTP stack: ptp-container" in run.result.stdout.splitlines()
+        # Whose it is, and what deploys it.
+        said = [line for line in run.result.stdout.splitlines()
+                if "install-docker.sh --ptp-only" in line]
+        assert said and re.search(r"ptp container", said[0], re.IGNORECASE), run.result.stdout
+        assert "install-docker.sh --ptp container" not in run.result.stdout
+        # One such line, that one.
+        assert [line for line in run.result.stdout.splitlines()
+                if "no systemd service installed" in line] == said[:1], run.result.stdout
+
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--ptp", "container"], {}), ([], {"PTP_STACK": "container"}),
+    ], ids=["option", "environment"])
+    def test_the_container_stack_keeps_its_own_line(self, tmp_path, args, env):
+        # The control of _installed_no_unit's line: container, which installs
+        # no unit either, still names install-docker.sh --ptp container, and
+        # never the PTP container nor --ptp-only.
+        run = self._main(tmp_path, args, env)
+        assert run.result.returncode == 0, run.result.stderr
+        out = run.result.stdout.splitlines()
+        assert "[INFO] PPS/PTP stack: container" in out
+        assert [line for line in out if "no systemd service installed" in line] == [
+            "[INFO] PPS/PTP stack in the container: no systemd service installed "
+            "(install-docker.sh --ptp container runs it)."], out
+        assert not [line for line in out if "--ptp-only" in line
+                    or re.search(r"the ptp container", line, re.IGNORECASE)], out
+        assert len(run.calls) == 4, run.calls
+
+    def test_the_call_log_sees_calls_a_trace_would_miss(self, tmp_path):
+        # The control of the "no call" checks below, with this systemctl:
+        # its queries answer (and are not changes); its other calls are
+        # logged, inside a command substitution or with their output
+        # discarded too, their arguments' boundaries kept.
+        run = self._main(tmp_path, enabled=["pps-enable.service"], statements="\n".join([
+            'echo "enabled=$(systemctl is-enabled pps-enable.service)"',
+            'echo "main=$(systemctl show -p MainPID --value ptp4l-client.service)"',
+            'x="$(systemctl disable --now pps-enable.service)"',
+            "install_cli >/dev/null 2>&1", "uv sync --group 'a b'"]))
+        assert run.result.returncode == 0, run.result.stderr
+        assert run.result.stdout.splitlines()[:2] == ["enabled=enabled", "main=0"]
+        assert run.calls == [["systemctl", "disable", "--now", "pps-enable.service"],
+                             ["install_cli"], ["uv", "sync", "--group", "a b"]]
+
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--ptp", "ptp-container"], {}), (["--ptp=ptp-container"], {}),
+        ([], {"PTP_STACK": "ptp-container"}),
+        (["--ptp", "ptp-container"], {"PTP_STACK": "host"}),
+    ], ids=["option", "option-equals", "environment", "option-over-environment"])
+    def test_it_installs_no_unit(self, tmp_path, args, env):
+        run = self._main(tmp_path, args, env)
+        self._installed_no_unit(tmp_path, run)
+        assert len(run.calls) == 4, run.calls
+
+    def test_beside_the_ptp_container_s_own_processes(self, tmp_path):
+        # The PTP container's ptp4l and phc2sys run already: kept, nothing
+        # refused (the wizard's bare-metal choice beside it).
+        run = self._main(tmp_path, ["--ptp", "ptp-container"],
+                         processes={"ptp4l": [4242], "phc2sys": [4243]})
+        self._installed_no_unit(tmp_path, run)
+        assert len(run.calls) == 4, run.calls
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize(("active", "enabled"), [
+        ([], ["pps-enable.service"]), (HOST_UNITS[1:], []), (HOST_UNITS, HOST_UNITS),
+    ], ids=["one-enabled", "two-active", "all"])
+    def test_units_in_use_are_refused_before_any_change_without_consent(self, tmp_path, active,
+                                                                       enabled, root):
+        run = self._main(tmp_path, ["--ptp", "ptp-container"], active=active, enabled=enabled,
+                         root=root)
+        assert run.result.returncode == 1, run.result.stdout
+        assert run.calls == []
+        if root:
+            assert "STOP_HOST_PTP=1" in run.result.stderr
+
+    @pytest.mark.parametrize(("active", "enabled", "in_use"), [
+        ([], ["ptp4l-client.service"], ["ptp4l-client.service"]),
+        (HOST_UNITS[1:], HOST_UNITS[:1], HOST_UNITS),
+    ], ids=["one-enabled", "all-three"])
+    def test_stop_host_ptp_retires_them_once_installed(self, tmp_path, active, enabled, in_use):
+        run = self._main(tmp_path, ["--ptp", "ptp-container"], {"STOP_HOST_PTP": "1"},
+                         active=active, enabled=enabled)
+        self._installed_no_unit(tmp_path, run)
+        assert run.calls[4:] == [["systemctl", "disable", "--now", *in_use]]
+
+    @pytest.mark.parametrize(("answer", "retired"), [(b"y\n", True), (b"\n", True),
+                                                      (b"n\n", False)],
+                             ids=["yes", "default-yes", "no"])
+    def test_a_terminal_is_asked_the_consent(self, tmp_path, answer, retired):
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, answer)
+            run = self._main(tmp_path, ["--ptp", "ptp-container"], enabled=["pps-enable.service"],
+                             stdin=follower)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        if retired:
+            self._installed_no_unit(tmp_path, run)
+            assert run.calls[4:] == [["systemctl", "disable", "--now", "pps-enable.service"]]
+        else:
+            assert (run.result.returncode, run.calls) == (1, [])
+
+    def test_a_terminal_lists_it_and_can_answer_it(self, tmp_path):
+        leader, follower = os.openpty()
+        try:
+            os.write(leader, b"ptp-container\n")
+            run = self._main(tmp_path, stdin=follower)
+        finally:
+            os.close(leader)
+            os.close(follower)
+        self._installed_no_unit(tmp_path, run)
+        assert sorted(_asked(run.result.stderr)) == sorted(STACKS), run.result.stderr
+
+    @pytest.mark.parametrize(("args", "env"), [
+        ([], {"PTP_STACK": ""}), (["--ptp="], {}), (["--ptp", ""], {}),
+    ], ids=["variable-empty", "option-equals-empty", "option-empty"])
+    def test_set_but_empty_is_the_default_host(self, tmp_path, args, env):
+        run = self._main(tmp_path, args, env)
+        assert run.result.returncode == 0, run.result.stderr
+        assert [call[0] for call in run.calls][-3:] == [
+            "install_testptp", "install_ptp_client_services", "install_service"]
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize("given", ["option", "environment"])
+    @pytest.mark.parametrize("value", ["ptp", "PTP-container", "ptp_container", "ptp-containers",
+                                       "ptp-container ", "none"])
+    def test_a_near_miss_is_refused_before_any_change(self, tmp_path, value, given, root):
+        run = self._main(tmp_path, ["--ptp", value] if given == "option" else [],
+                         {"PTP_STACK": value} if given == "environment" else {}, root=root)
+        assert (run.result.returncode, run.calls) == (1, []), run.result.stdout
+        if root:
+            line = next(line for line in run.result.stderr.splitlines()
+                        if line.startswith("[ERROR]") and f"'{value}'" in line)
+            assert _listed(line, f"'{value}'") == STACKS, line
+
+    def test_the_host_stack_refuses_the_ptp_container_s_processes(self, tmp_path):
+        # ADR 0022 s5: remove the PTP container first, as the monitoring
+        # container's stack.
+        run = self._main(tmp_path, ["--ptp", "host"], processes={"ptp4l": [4242], "phc2sys": [4243]})
+        assert (run.result.returncode, run.calls) == (1, [])
+        assert "outside this host's units: ptp4l[4242] phc2sys[4243]" in run.result.stderr
+
+    @pytest.mark.parametrize(("args", "env"), [
+        ([], {"PTP_STACK": "ptp-container"}), (["--ptp", "ptp-container"], {}),
+    ], ids=["variable", "option"])
+    def test_without_the_services_nothing_is_chosen_or_retired(self, tmp_path, args, env):
+        # INSTALL_SERVICES=0 (the image's build): no question, no check, no
+        # unit retired, as before.
+        run = self._main(tmp_path, args, {"INSTALL_SERVICES": "0", **env}, active=HOST_UNITS,
+                         enabled=HOST_UNITS)
+        assert run.result.returncode == 0, run.result.stderr
+        assert not [call for call in run.calls if call[0] == "systemctl"], run.calls
+        assert "PPS/PTP stack" not in run.result.stdout
+
+    def test_usage_and_header_document_it(self):
+        result, _ = call("main --help")
+        assert result.returncode == 0, result.stderr
+        assert "ptp-container" in result.stdout
+        entry = [line for line in INSTALL_SH.read_text().splitlines()
+                 if line.startswith("#   PTP_STACK=")]
+        assert len(entry) == 1 and "ptp-container" in entry[0], entry
+
+
+TCP_UNIT = INSTALL_SH.parent / "services" / "monitoring-service.service"
+
+
+def _unit_settings(path: Path) -> dict[tuple[str, str], list[str]]:
+    """``(section, key) -> values`` of a systemd unit file."""
+    settings: dict[tuple[str, str], list[str]] = {}
+    section = ""
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("["):
+            section = line.strip("[]")
+            continue
+        key, value = line.split("=", 1)
+        settings.setdefault((section, key), []).append(value)
+    return settings
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestTcpService:
+    """--tcp-service (TCP_SERVICE=1): the TCP service as the host unit monitoring-service (ADR 0019 s7)."""
+
+    def _install(self, tmp_path, env=None, *, unit=True, earlier=None):
+        source = tmp_path / "monitoring-service.service"
+        if unit:
+            source.write_text("[Unit]\n")
+        env_file = tmp_path / "default" / "monitoring-service"
+        env_file.parent.mkdir()
+        if earlier is not None:
+            env_file.write_text(earlier)
+        result, commands = call(
+            f"TCP_SERVICE_SRC={source}; TCP_SERVICE_ENV={env_file}; "
+            'cp() { echo "+ cp $*"; }; systemctl() { echo "+ systemctl $*"; }; '
+            "install_tcp_service", env)
+        return result, commands, source, env_file
+
+    @staticmethod
+    def _settings(env_file: Path) -> list[str]:
+        return [line for line in env_file.read_text().splitlines()
+                if line.strip() and not line.startswith("#")]
+
+    @pytest.mark.parametrize(("env", "expected"), [
+        ({"MONITORING_CONTROL_ADDR": "127.0.0.1:9100", "MONITORING_DATA_ADDR": "127.0.0.1:9101"},
+         ["MONITORING_CONTROL_ADDR=127.0.0.1:9100", "MONITORING_DATA_ADDR=127.0.0.1:9101"]),
+        ({"MONITORING_CONTROL_ADDR": "0.0.0.0:9200"}, ["MONITORING_CONTROL_ADDR=0.0.0.0:9200"]),
+        ({"MONITORING_DATA_ADDR": "0.0.0.0:9201"}, ["MONITORING_DATA_ADDR=0.0.0.0:9201"]),
+        ({}, []),
+    ], ids=["both", "control", "data", "defaults"])
+    def test_the_unit_is_installed_with_the_endpoints_given(self, tmp_path, env, expected):
+        result, commands, source, env_file = self._install(tmp_path, env)
+        assert result.returncode == 0, result.stderr
+        # The unit in place, systemd told, then enabled and (re)started: a
+        # reinstall takes the new endpoints.
+        assert sorted(commands) == sorted([
+            f"cp {source} /etc/systemd/system/monitoring-service.service",
+            "systemctl daemon-reload", "systemctl enable monitoring-service.service",
+            "systemctl restart monitoring-service.service"])
+        assert commands[0].startswith("cp ")
+        assert commands.index("systemctl daemon-reload") < commands.index(
+            "systemctl restart monitoring-service.service")
+        assert sorted(self._settings(env_file)) == expected
+
+    def test_an_earlier_endpoint_file_is_rewritten(self, tmp_path):
+        result, _, _, env_file = self._install(
+            tmp_path, {"MONITORING_CONTROL_ADDR": "127.0.0.1:9100"},
+            earlier="MONITORING_CONTROL_ADDR=0.0.0.0:7000\nMONITORING_DATA_ADDR=0.0.0.0:7001\n")
+        assert result.returncode == 0, result.stderr
+        assert self._settings(env_file) == ["MONITORING_CONTROL_ADDR=127.0.0.1:9100"]
+
+    def test_the_unit_starts_on_the_new_endpoints(self, tmp_path):
+        # A reinstall with new endpoints: the file is in place before systemd
+        # (re)starts the unit, which reads it then, not after.
+        source = tmp_path / "monitoring-service.service"
+        source.write_text("[Unit]\n")
+        env_file = tmp_path / "default" / "monitoring-service"
+        env_file.parent.mkdir()
+        env_file.write_text("MONITORING_CONTROL_ADDR=0.0.0.0:7000\nMONITORING_DATA_ADDR=0.0.0.0:7001\n")
+        seen = tmp_path / "seen"
+        # Each call that starts the unit records the endpoints file as it is then.
+        result, commands = call(
+            f"TCP_SERVICE_SRC={source}; TCP_SERVICE_ENV={env_file}; "
+            'cp() { echo "+ cp $*"; }; '
+            'systemctl() { echo "+ systemctl $*"; case " $* " in '
+            '*" restart "*|*" start "*|*" --now "*|*" reload-or-restart "*|*" try-restart "*) '
+            f'{{ echo "== systemctl $*"; grep -v "^#" {env_file}; }} >> {seen} ;; esac; }}; '
+            "install_tcp_service",
+            {"MONITORING_CONTROL_ADDR": "127.0.0.1:9100", "MONITORING_DATA_ADDR": "127.0.0.1:9101"})
+        assert result.returncode == 0, result.stderr
+        assert "systemctl restart monitoring-service.service" in commands
+        assert seen.read_text().splitlines() == [
+            "== systemctl restart monitoring-service.service",
+            "MONITORING_CONTROL_ADDR=127.0.0.1:9100", "MONITORING_DATA_ADDR=127.0.0.1:9101"]
+
+    def test_a_missing_unit_file_is_refused(self, tmp_path):
+        result, commands, _, env_file = self._install(
+            tmp_path, {"MONITORING_CONTROL_ADDR": "127.0.0.1:9100"}, unit=False)
+        assert (result.returncode, commands) == (1, [])
+        assert "[ERROR]" in result.stderr
+        assert not env_file.exists()
+
+    def test_the_defaults_are_the_installed_unit_and_etc_default(self):
+        result, _ = call('echo "$TCP_SERVICE_SRC"; echo "$TCP_SERVICE_ENV"')
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [
+            "/opt/monitoring/services/monitoring-service.service",
+            "/etc/default/monitoring-service"]
+
+    @pytest.mark.parametrize(("args", "env", "installed"), [
+        (["--tcp-service"], {"INSTALL_SERVICES": "0"}, True),
+        ([], {"TCP_SERVICE": "1", "INSTALL_SERVICES": "0"}, True),
+        (["--tcp-service"], {}, True),
+        (["--ptp", "container", "--tcp-service"], {}, True),
+        ([], {"INSTALL_SERVICES": "0"}, False),
+        ([], {}, False),
+        ([], {"TCP_SERVICE": "0"}, False),
+    ], ids=["flag-no-services", "env-no-services", "flag-host-stack", "flag-container-stack",
+            "no-services", "host-stack", "env-0"])
+    def test_main_installs_it_only_when_asked(self, tmp_path, args, env, installed):
+        result, commands = call_with_host(
+            "install_tcp_service() { echo '+ install_tcp_service'; }; "
+            f"INSTALL_DIR={tmp_path}; main {' '.join(args)}", env)
+        assert result.returncode == 0, result.stderr
+        assert commands.count("install_tcp_service") == (1 if installed else 0)
+        if installed:
+            # Once the code (its unit file) and the venv (its ExecStart) are in
+            # place: after the clone and uv sync.
+            position = commands.index("install_tcp_service")
+            setup = [i for i, c in enumerate(commands) if c.startswith(("git clone ", "uv sync"))]
+            assert len(setup) == 2, commands
+            assert position > max(setup), commands
+        # Nothing else of the install changes, whatever INSTALL_SERVICES.
+        flagless = " ".join(arg for arg in args if arg != "--tcp-service")
+        baseline_env = {k: v for k, v in env.items() if k != "TCP_SERVICE"}
+        _, baseline = call_with_host(f"INSTALL_DIR={tmp_path}; main {flagless}", baseline_env)
+        assert [c for c in commands if c != "install_tcp_service"] == baseline
+
+    def test_the_unit_runs_the_service_as_the_container_does(self):
+        settings = _unit_settings(TCP_UNIT)
+        assert settings[("Service", "WorkingDirectory")] == ["/opt/monitoring"]
+        assert settings[("Service", "ExecStart")] == [
+            "/opt/monitoring/.venv/bin/python -m service.server"]
+        assert settings[("Service", "EnvironmentFile")] == ["-/etc/default/monitoring-service"]
+        assert settings[("Service", "KillMode")] == ["mixed"]
+        assert settings[("Service", "TimeoutStopSec")] == ["10"]
+        assert settings[("Service", "Restart")] == ["on-failure"]
+        assert settings[("Install", "WantedBy")] == ["multi-user.target"]
+        assert settings.get(("Service", "User"), ["root"]) == ["root"]
+        # The module it runs, and the endpoints' names, are the service's.
+        server = (INSTALL_SH.parent / "service" / "server.py").read_text()
+        assert "MONITORING_CONTROL_ADDR" in server and "MONITORING_DATA_ADDR" in server
+
+
+ADECWATTS_VAR = "MONITORING_ADECWATTS_CONFIG"
+TOML = '[device]\nport = "/dev/serial/by-id/usb-Silicon_Labs_CP2102-if00-port0"\n'
+ENDPOINTS = {"MONITORING_CONTROL_ADDR": "127.0.0.1:9100", "MONITORING_DATA_ADDR": "127.0.0.1:9101"}
+NEW_ENDPOINTS = ["MONITORING_CONTROL_ADDR=127.0.0.1:9100", "MONITORING_DATA_ADDR=127.0.0.1:9101"]
+# The file an earlier install left, a TOML line added by hand (quoted, with a
+# space) and another setting.
+EARLIER = ("# Written by install.sh: the endpoints of monitoring-service.service.\n"
+           "MONITORING_CONTROL_ADDR=0.0.0.0:7000\nMONITORING_DATA_ADDR=0.0.0.0:7001\n"
+           'MONITORING_ADECWATTS_CONFIG="/etc/mv2 bench.toml"\nOTHER_SETTING=1\n')
+EARLIER_LINE = 'MONITORING_ADECWATTS_CONFIG="/etc/mv2 bench.toml"'
+# Several lines: the last one is the effective one; commented lines are no lines.
+SEVERAL = ("MONITORING_ADECWATTS_CONFIG=/etc/a.toml\nMONITORING_DATA_ADDR=0.0.0.0:7001\n"
+           "MONITORING_ADECWATTS_CONFIG=/etc/b.toml\n#MONITORING_ADECWATTS_CONFIG=/etc/c.toml\n"
+           "# MONITORING_ADECWATTS_CONFIG=/etc/d.toml\n")
+
+
+def _env_settings(text: str) -> list[str]:
+    """An environment file's settings: its lines but the blank and comment ones."""
+    return [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
+
+
+@dataclass
+class TcpRun:
+    """What install.sh's main did, as :meth:`TestAdecwattsConfig._main` ran it."""
+
+    result: subprocess.CompletedProcess
+    calls: list[list[str]]       # each stubbed call's argv, in order
+    env_file: Path               # the TCP unit's environment file
+    seen: Path                   # that file as systemctl saw it at each (re)start
+    install_dir_before: list[str]
+    install_dir: Path
+
+    def install_dir_now(self) -> list[str]:
+        return sorted(str(path) for path in self.install_dir.rglob("*"))
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestAdecwattsConfig:
+    """MONITORING_ADECWATTS_CONFIG: the TCP unit's Adecwatts TOML, set and kept (ADR 0021 s6, s7).
+
+    The service refuses adecwatts starts while the variable is unset
+    (service/server.py). install_tcp_service rewrote
+    /etc/default/monitoring-service with the endpoints only, so a line added by
+    hand was lost at every --tcp-service reinstall. Decided (maintainer),
+    checked by resolve_adecwatts_config after parse_args and
+    resolve_drivers, before require_root and any change:
+    - given, not empty: refused without --tcp-service (TCP_SERVICE=1), without
+      adecwatts in DRIVERS, unless a readable regular file, or with a newline or
+      a backslash (the EnvironmentFile syntax would alter it); a relative path
+      is made absolute against the directory install.sh started in; written as
+      ``MONITORING_ADECWATTS_CONFIG=<absolute path>``, the only such line;
+    - set but empty: refused without --tcp-service; with it, any DRIVERS, the
+      line goes (how a node leaves the MV2);
+    - unset: the file's last line starting ``MONITORING_ADECWATTS_CONFIG=`` is
+      kept verbatim (a commented one is no line); none without one.
+    The endpoints and the comment as before; other lines of the old file go.
+    """
+
+    @staticmethod
+    def _stubs(tmp_path: Path, log: Path, seen: Path, env_file: Path) -> str:
+        """Stubs for what install.sh's main runs that would change the host.
+
+        Each appends its name and its arguments (``printf %q``) to ``log``, even
+        when called inside a command substitution or with its output discarded,
+        where a ``+ cmd`` trace would not show. ``cp`` and ``mv`` also act when
+        their destination is under ``tmp_path``. ``systemctl`` appends the TCP
+        unit's environment file, as it is then, to ``seen`` each time it
+        (re)starts a unit.
+        """
+        q = shlex.quote
+        record = ('_record() { local arg; { printf %s "$1"; shift; '
+                  'for arg in "$@"; do printf " %q" "$arg"; done; echo; } >> ' + q(str(log)) + "; }")
+        return "\n".join([
+            record,
+            *[f'{name}() {{ _record {name} "$@"; }}' for name in (
+                "git", "uv", "ensure_swig", "install_cli", "install_testptp", "install_service",
+                "install_ptp_client_services", "runuser", "curl", "apt-get", "ln")],
+            *[f'{name}() {{ _record {name} "$@"; case "${{!#}}" in {q(str(tmp_path))}/*) '
+              f'command {name} "$@" ;; esac; }}' for name in ("cp", "mv")],
+            'systemctl() { _record systemctl "$@"; case " $* " in '
+            '*" restart "*|*" start "*|*" --now "*|*" reload-or-restart "*|*" try-restart "*) '
+            f'{{ echo "== systemctl $*"; cat {q(str(env_file))} 2>/dev/null || true; }} >> {q(str(seen))} ;; '
+            "esac; }",
+        ])
+
+    def _main(self, tmp_path: Path, args=(), env=None, *, earlier=None, cwd=None,
+              root=True) -> TcpRun:
+        """install.sh's main ``args``, ``env`` its only variables (INSTALL_SERVICES=0 unless given).
+
+        The TCP unit's file and its environment file are under ``tmp_path``,
+        the latter holding ``earlier`` (None: no file); the install directory
+        ``tmp_path/opt`` exists. ``root`` False: require_root refuses as it does
+        for another user. Bounded (:func:`call`).
+        """
+        log, seen = tmp_path / "calls.log", tmp_path / "seen"
+        install_dir = tmp_path / "opt"
+        install_dir.mkdir(exist_ok=True)
+        unit = tmp_path / "monitoring-service.service"
+        unit.write_text("[Unit]\n")
+        env_file = tmp_path / "default" / "monitoring-service"
+        env_file.parent.mkdir(exist_ok=True)
+        if earlier is not None:
+            env_file.write_text(earlier)
+        before = sorted(str(path) for path in install_dir.rglob("*"))
+        refuse = 'require_root() { echo "[ERROR] This script must be run as root (sudo)." >&2; exit 1; }'
+        result, _ = call("\n".join([
+            self._stubs(tmp_path, log, seen, env_file),
+            "require_root() { :; }" if root else refuse,
+            f"INSTALL_DIR={shlex.quote(str(install_dir))}",
+            f"TCP_SERVICE_SRC={shlex.quote(str(unit))}",
+            f"TCP_SERVICE_ENV={shlex.quote(str(env_file))}",
+            f"main {shlex.join(args)}"]), {"INSTALL_SERVICES": "0", **(env or {})}, cwd=cwd)
+        calls = ([shlex.split(line) for line in log.read_text().splitlines()]
+                 if log.exists() else [])
+        return TcpRun(result, calls, env_file, seen, before, install_dir)
+
+    @staticmethod
+    def _installed(run: TcpRun) -> list[str]:
+        """The TCP unit installed as before, its file complete when it restarted; its settings."""
+        assert run.result.returncode == 0, run.result.stderr
+        systemctl = [call[1:] for call in run.calls if call[0] == "systemctl"]
+        assert ["enable", "monitoring-service.service"] in systemctl, run.calls
+        assert ["restart", "monitoring-service.service"] in systemctl, run.calls
+        assert ["cp", str(run.env_file.parent.parent / "monitoring-service.service"),
+                "/etc/systemd/system/monitoring-service.service"] in run.calls, run.calls
+        # systemd reads the file when it (re)starts the unit: the final content
+        # is in place by then (the kept or given line included).
+        text = run.env_file.read_text()
+        assert run.seen.read_text() == "== systemctl restart monitoring-service.service\n" + text
+        # The comment as before, first, then settings only: no other comment
+        # (an earlier file's commented lines are not kept as such either) and
+        # no blank line.
+        lines = text.splitlines()
+        assert lines[0] == "# Written by install.sh: the endpoints of monitoring-service.service."
+        assert lines[1:] == _env_settings(text), text
+        return _env_settings(text)
+
+    @staticmethod
+    def _refused(run: TcpRun, earlier) -> None:
+        """Refused naming the variable, before require_root and before any change."""
+        assert run.result.returncode == 1, run.result.stdout + run.result.stderr
+        errors = [line for line in run.result.stderr.splitlines() if line.startswith("[ERROR]")]
+        assert any(ADECWATTS_VAR in line for line in errors), run.result.stderr
+        assert "must be run as root" not in run.result.stderr
+        assert run.calls == []
+        assert (run.env_file.read_text() if run.env_file.exists() else None) == earlier
+        assert run.install_dir_now() == run.install_dir_before
+
+    def test_the_call_log_sees_calls_a_trace_would_miss(self, tmp_path):
+        # The control of the "no call" checks below: a stub called inside a
+        # command substitution, or with its output discarded, is still logged,
+        # its arguments' boundaries kept; a cp out of tmp_path does nothing.
+        log, seen, env_file = tmp_path / "calls.log", tmp_path / "seen", tmp_path / "env"
+        source = tmp_path / "source"
+        source.write_text("copied\n")
+        outside = "/etc/monitoring-test-a-copy-never-made"
+        result, commands = call("\n".join([
+            self._stubs(tmp_path, log, seen, env_file),
+            'x="$(systemctl restart a.service)"', "git clone 'u v' d >/dev/null 2>&1",
+            f"cp {source} {shlex.quote(str(tmp_path / 'copied'))}",
+            f"cp {source} {outside} >/dev/null"]))
+        assert result.returncode == 0, result.stderr
+        assert commands == []
+        assert [shlex.split(line) for line in log.read_text().splitlines()] == [
+            ["systemctl", "restart", "a.service"], ["git", "clone", "u v", "d"],
+            ["cp", str(source), str(tmp_path / "copied")], ["cp", str(source), outside]]
+        assert (tmp_path / "copied").read_text() == "copied\n"
+        assert not Path(outside).exists()
+
+    @staticmethod
+    def _value(tmp_path: Path, kind: str) -> str:
+        files = tmp_path / "files"
+        files.mkdir(exist_ok=True)
+        if kind == "empty":
+            return ""
+        if kind == "missing":
+            return str(files / "missing.toml")
+        if kind == "directory":
+            (files / "bench.d").mkdir()
+            return str(files / "bench.d")
+        if kind == "relative-to-install-dir":
+            # Exists in the install directory (where setup_python_env changes
+            # to), not in the one install.sh started in.
+            (tmp_path / "opt").mkdir(exist_ok=True)
+            (tmp_path / "opt" / "bench.toml").write_text(TOML)
+            return "bench.toml"
+        name = {"file": "bench.toml", "newline": "mv2\nbench.toml",
+                "backslash": "mv2\\bench.toml"}[kind]
+        # A readable file even with a newline or a backslash in its name: only
+        # the character is refused then.
+        (files / name).write_text(TOML)
+        return str(files / name)
+
+    REFUSED = [
+        ("file", [], {"DRIVERS": "adecwatts"}),
+        ("file", [], {"DRIVERS": "adecwatts", "TCP_SERVICE": "0"}),
+        ("file", ["--tcp-service"], {}),
+        ("file", ["--tcp-service"], {"DRIVERS": "ppk2"}),
+        ("file", [], {"TCP_SERVICE": "1", "DRIVERS": "ppk2,picoscope"}),
+        ("missing", ["--tcp-service"], {"DRIVERS": "adecwatts"}),
+        ("directory", ["--tcp-service"], {"DRIVERS": "adecwatts"}),
+        ("newline", ["--tcp-service"], {"DRIVERS": "adecwatts"}),
+        ("backslash", [], {"TCP_SERVICE": "1", "DRIVERS": "ppk2,adecwatts"}),
+        ("relative-to-install-dir", ["--tcp-service"], {"DRIVERS": "adecwatts"}),
+        ("empty", [], {}),
+        ("empty", [], {"DRIVERS": "adecwatts"}),
+        ("empty", [], {"DRIVERS": "adecwatts", "TCP_SERVICE": "0"}),
+        # Neither 0 nor 1: no unit either (only 1 installs it), as
+        # TestMcp39fConfig.NO_UNIT has it for the MCP39F.
+        ("file", [], {"DRIVERS": "adecwatts", "TCP_SERVICE": "true"}),
+        ("empty", [], {"DRIVERS": "adecwatts", "TCP_SERVICE": "true"}),
+    ]
+    REFUSED_IDS = ["no-tcp-service", "tcp-service-0", "drivers-unset", "ppk2", "ppk2-picoscope",
+                   "missing", "directory", "newline", "backslash", "relative-to-install-dir",
+                   "empty-no-tcp-service", "empty-adecwatts-no-tcp-service", "empty-tcp-service-0",
+                   "tcp-service-true", "empty-tcp-service-true"]
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize(("kind", "args", "env"), REFUSED, ids=REFUSED_IDS)
+    def test_a_value_it_cannot_use_is_refused_before_any_change(self, tmp_path, kind, args, env,
+                                                                 root):
+        # non-root: refused for the value, not for root (checked before
+        # require_root); root: still before any change. The earlier file stays
+        # as it was.
+        start = tmp_path / "start"
+        start.mkdir()
+        value = self._value(tmp_path, kind)
+        run = self._main(tmp_path, args, {**env, **ENDPOINTS, ADECWATTS_VAR: value},
+                         earlier=EARLIER, cwd=start, root=root)
+        self._refused(run, EARLIER)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file of mode 000")
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    def test_an_unreadable_toml_is_refused_before_any_change(self, tmp_path, root):
+        toml = tmp_path / "bench.toml"
+        toml.write_text(TOML)
+        toml.chmod(0)
+        run = self._main(tmp_path, ["--tcp-service"],
+                         {"DRIVERS": "adecwatts", ADECWATTS_VAR: str(toml)}, root=root)
+        self._refused(run, None)
+
+    @pytest.mark.parametrize(("args", "env", "first"), [
+        (["--bogus"], {"DRIVERS": "adecwatts"}, "[ERROR] Unknown option: --bogus"),
+        (["--ptp"], {"DRIVERS": "adecwatts"}, "[ERROR] --ptp needs a value."),
+        (["--tcp-service"], {"DRIVERS": "ppk3"}, "[ERROR] Unknown driver 'ppk3'"),
+    ], ids=["unknown-option", "missing-value", "unknown-driver"])
+    def test_the_options_and_drivers_are_checked_first(self, tmp_path, args, env, first):
+        # After parse_args and resolve_drivers: their refusals come first.
+        run = self._main(tmp_path, args, {**env, ADECWATTS_VAR: str(tmp_path / "missing.toml")},
+                         earlier=EARLIER)
+        assert run.result.returncode == 1
+        assert run.result.stderr.startswith(first), run.result.stderr
+        errors = [line for line in run.result.stderr.splitlines() if line.startswith("[ERROR]")]
+        assert not [line for line in errors if ADECWATTS_VAR in line], run.result.stderr
+        assert run.calls == []
+        assert run.env_file.read_text() == EARLIER
+
+    @pytest.mark.parametrize("earlier", [None, EARLIER, SEVERAL],
+                             ids=["no-file", "a-line-kept-before", "several-lines"])
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--tcp-service"], {"DRIVERS": "adecwatts"}),
+        (["--tcp-service"], {"DRIVERS": "ppk2,adecwatts"}),
+        ([], {"TCP_SERVICE": "1", "DRIVERS": "adecwatts,picoscope"}),
+    ], ids=["flag-alone", "flag-beside-ppk2", "env-before-picoscope"])
+    def test_a_toml_given_is_written_in_place_of_any_earlier_line(self, tmp_path, args, env,
+                                                                  earlier):
+        # A space in its path: one value for systemd, written as it is.
+        toml = tmp_path / "my mv2" / "bench.toml"
+        toml.parent.mkdir()
+        toml.write_text(TOML)
+        run = self._main(tmp_path, args, {**env, **ENDPOINTS, ADECWATTS_VAR: str(toml)},
+                         earlier=earlier)
+        assert sorted(self._installed(run)) == sorted([*NEW_ENDPOINTS, f"{ADECWATTS_VAR}={toml}"])
+
+    @pytest.mark.parametrize("relative", ["bench.toml", "conf/bench.toml"])
+    def test_a_relative_toml_is_made_absolute_against_the_start_directory(self, tmp_path,
+                                                                         relative):
+        start = tmp_path / "start"
+        (start / relative).parent.mkdir(parents=True, exist_ok=True)
+        (start / relative).write_text(TOML)
+        # The same name in the install directory, where setup_python_env
+        # changes to: not the one meant.
+        (tmp_path / "opt" / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "opt" / relative).write_text("# another\n")
+        run = self._main(tmp_path, ["--tcp-service"], {"DRIVERS": "adecwatts", ADECWATTS_VAR: relative},
+                         earlier=EARLIER, cwd=start)
+        assert self._installed(run) == [f"{ADECWATTS_VAR}={start.resolve()}/{relative}"]
+
+    @pytest.mark.parametrize("directory", ["start\\dir", "start\ndir"], ids=["backslash", "newline"])
+    def test_a_relative_toml_is_checked_once_made_absolute(self, tmp_path, directory):
+        # Made absolute first, then checked (maintainer): from a
+        # start directory whose name holds a backslash or a newline, the path
+        # written would be altered by the environment file (or split over two
+        # lines), as when given absolute ("backslash" and "newline" above).
+        start = tmp_path / directory
+        start.mkdir()
+        (start / "bench.toml").write_text(TOML)
+        run = self._main(tmp_path, ["--tcp-service"],
+                         {"DRIVERS": "adecwatts", ADECWATTS_VAR: "bench.toml"},
+                         earlier=EARLIER, cwd=start)
+        self._refused(run, EARLIER)
+
+    @pytest.mark.parametrize("given", ["absolute", "relative"])
+    def test_a_toml_through_a_symlink_is_written_as_given(self, tmp_path, given):
+        # The path given (made absolute when relative), not where its links
+        # lead: the service then follows the link, so re-pointing it switches
+        # the TOML without a reinstall.
+        start = tmp_path / "start"
+        (tmp_path / "benches").mkdir()
+        (tmp_path / "benches" / "a.toml").write_text(TOML)
+        start.mkdir()
+        (start / "mv2.toml").symlink_to(tmp_path / "benches" / "a.toml")
+        (start / "current").symlink_to(tmp_path / "benches")
+        value = str(start / "mv2.toml") if given == "absolute" else "current/a.toml"
+        run = self._main(tmp_path, ["--tcp-service"], {"DRIVERS": "adecwatts", ADECWATTS_VAR: value},
+                         earlier=EARLIER, cwd=start)
+        expected = value if given == "absolute" else f"{start.resolve()}/current/a.toml"
+        assert self._installed(run) == [f"{ADECWATTS_VAR}={expected}"]
+
+    @pytest.mark.parametrize("relative", ["bench.toml", "conf/bench.toml"])
+    def test_a_start_directory_reached_through_a_symlink_is_not_resolved(self, tmp_path,
+                                                                        relative):
+        # A root shell that changed to a linked directory hands its logical PWD
+        # on: the path is made absolute against it, as given, not against the
+        # directory the link leads to (pwd -P, realpath -s). The MCP39F's twin:
+        # TestMcp39fConfig.
+        real = tmp_path / "real"
+        (real / relative).parent.mkdir(parents=True)
+        (real / relative).write_text(TOML)
+        linked = tmp_path / "linked"
+        linked.symlink_to(real)
+        run = self._main(tmp_path, ["--tcp-service"],
+                         {"DRIVERS": "adecwatts", ADECWATTS_VAR: relative, "PWD": str(linked)},
+                         earlier=EARLIER, cwd=linked)
+        assert self._installed(run) == [f"{ADECWATTS_VAR}={linked}/{relative}"]
+
+    @pytest.mark.parametrize("earlier", [None, EARLIER, SEVERAL],
+                             ids=["no-file", "a-line-kept-before", "several-lines"])
+    @pytest.mark.parametrize("env", [
+        {}, {"DRIVERS": "picoscope"}, {"DRIVERS": "adecwatts"}, {"DRIVERS": "ppk2,adecwatts"},
+        {"TCP_SERVICE": "1"},
+    ], ids=["drivers-unset", "picoscope", "adecwatts", "ppk2-adecwatts", "env-tcp-service"])
+    def test_an_empty_toml_with_the_tcp_unit_removes_the_line(self, tmp_path, env, earlier):
+        # How a node leaves the MV2: whatever DRIVERS, no line left.
+        args = [] if env.get("TCP_SERVICE") == "1" else ["--tcp-service"]
+        run = self._main(tmp_path, args, {**env, **ENDPOINTS, ADECWATTS_VAR: ""}, earlier=earlier)
+        assert sorted(self._installed(run)) == sorted(NEW_ENDPOINTS)
+
+    KEPT = [
+        (EARLIER, EARLIER_LINE),
+        ("MONITORING_ADECWATTS_CONFIG='/etc/mv2/bench.toml'\n",
+         "MONITORING_ADECWATTS_CONFIG='/etc/mv2/bench.toml'"),
+        (SEVERAL, "MONITORING_ADECWATTS_CONFIG=/etc/b.toml"),
+        # The last line without its newline.
+        ("MONITORING_CONTROL_ADDR=0.0.0.0:7000\nMONITORING_ADECWATTS_CONFIG=/etc/e.toml",
+         "MONITORING_ADECWATTS_CONFIG=/etc/e.toml"),
+    ]
+    KEPT_IDS = ["quoted-with-a-space", "single-quoted", "last-of-several", "no-final-newline"]
+
+    @pytest.mark.parametrize("env", [
+        {"DRIVERS": "adecwatts"}, {}, {"DRIVERS": "ppk2,picoscope"},
+    ], ids=["adecwatts", "drivers-unset", "without-adecwatts"])
+    @pytest.mark.parametrize(("earlier", "kept"), KEPT, ids=KEPT_IDS)
+    def test_unset_the_earlier_line_is_kept_verbatim(self, tmp_path, env, earlier, kept):
+        # A reinstall or an update: the line stays, beside the endpoints given
+        # now (those of the old file and its other lines go).
+        run = self._main(tmp_path, ["--tcp-service"], {**env, **ENDPOINTS}, earlier=earlier)
+        assert sorted(self._installed(run)) == sorted([*NEW_ENDPOINTS, kept])
+
+    @pytest.mark.parametrize(("earlier", "kept"), KEPT[:1], ids=KEPT_IDS[:1])
+    def test_unset_the_line_is_kept_with_the_default_endpoints(self, tmp_path, earlier, kept):
+        run = self._main(tmp_path, ["--tcp-service"], {"DRIVERS": "adecwatts"}, earlier=earlier)
+        assert self._installed(run) == [kept]
+
+    @pytest.mark.parametrize("earlier", [
+        None, "", "MONITORING_CONTROL_ADDR=0.0.0.0:7000\nMONITORING_DATA_ADDR=0.0.0.0:7001\n",
+        "#MONITORING_ADECWATTS_CONFIG=/etc/c.toml\n# MONITORING_ADECWATTS_CONFIG=/etc/d.toml\n",
+        "MONITORING_ADECWATTS_CONFIG_OLD=/etc/f.toml\nMONITORING_ADECWATTS_CONFIGS=/etc/g.toml\n",
+    ], ids=["no-file", "empty-file", "endpoints-only", "commented-only", "other-names"])
+    def test_unset_without_an_earlier_line_none_is_written(self, tmp_path, earlier):
+        run = self._main(tmp_path, ["--tcp-service"], {"DRIVERS": "adecwatts", **ENDPOINTS},
+                         earlier=earlier)
+        assert sorted(self._installed(run)) == sorted(NEW_ENDPOINTS)
+
+    def test_unset_without_the_tcp_unit_the_file_is_left_as_it_is(self, tmp_path):
+        run = self._main(tmp_path, [], {"DRIVERS": "adecwatts", **ENDPOINTS}, earlier=EARLIER)
+        assert run.result.returncode == 0, run.result.stderr
+        assert run.env_file.read_text() == EARLIER
+        assert not [call for call in run.calls if call[0] == "systemctl"]
+
+    def test_the_header_documents_it(self):
+        # An entry of the header's variables, as TCP_SERVICE's.
+        entries = [line for line in INSTALL_SH.read_text().splitlines()
+                   if line.startswith(f"#   {ADECWATTS_VAR}")]
+        assert entries, f"no '#   {ADECWATTS_VAR}' entry in the header"
+
+
+MCP39F_VAR = "MONITORING_MCP39F_CONFIG"
+MCP39F_TOML = ('[[device]]\nname = "bench"\n'
+               'port = "/dev/serial/by-id/usb-Microchip_Technology_Inc._MCP2221_USB-I2C_UART_Combo-if00"\n'
+               'model = "MCP39F511N"\n')
+# The first line of the TCP unit's environment file, as install.sh writes it.
+ENV_FILE_COMMENT = "# Written by install.sh: the endpoints of monitoring-service.service."
+# install.sh's refusals of MONITORING_MCP39F_CONFIG, each a whole line (ADR 0023,
+# under ADR 0021 A1's rules): given without the TCP unit; given
+# without mcp39f in DRIVERS (DRIVERS as install.sh holds it, ppk2 by default);
+# a newline or a backslash (the unit's environment file named); not a readable
+# regular file (its path, made absolute).
+MCP39F_NO_UNIT = f"[ERROR] {MCP39F_VAR} applies to the TCP service only (--tcp-service)."
+MCP39F_NO_DRIVER = f"[ERROR] {MCP39F_VAR} applies with the mcp39f driver only (DRIVERS={{}})."
+MCP39F_CHARACTER = (f"[ERROR] {MCP39F_VAR} cannot hold a newline or a backslash "
+                    "({} would alter it).")
+MCP39F_UNREADABLE = (f"[ERROR] {MCP39F_VAR}={{}}: not a readable file (the MCP39F511N's TOML, "
+                     "see mcp39f/examples).")
+# The MV2's, unchanged (ADR 0021 A1), and checked before the MCP39F's.
+MV2_NO_UNIT = f"[ERROR] {ADECWATTS_VAR} applies to the TCP service only (--tcp-service)."
+MV2_NO_DRIVER = f"[ERROR] {ADECWATTS_VAR} applies with the adecwatts driver only (DRIVERS={{}})."
+MV2_CHARACTER = (f"[ERROR] {ADECWATTS_VAR} cannot hold a newline or a backslash "
+                 "({} would alter it).")
+MV2_UNREADABLE = (f"[ERROR] {ADECWATTS_VAR}={{}}: not a readable file (the Adecwatts MV2's TOML, "
+                  "see adecwatts/examples).")
+# An earlier install's MCP39F line (single-quoted), in a file of its own (the
+# endpoints and another setting beside it), or before the MV2's line (a file
+# edited by hand: the new file's order is install.sh's own).
+MCP39F_LINE = "MONITORING_MCP39F_CONFIG='/etc/mcp39f/bench.toml'"
+EARLIER_MCP39F = (f"{ENV_FILE_COMMENT}\nMONITORING_CONTROL_ADDR=0.0.0.0:7000\n"
+                  f"MONITORING_DATA_ADDR=0.0.0.0:7001\n{MCP39F_LINE}\nOTHER_SETTING=1\n")
+EARLIER_BOTH = (f"{ENV_FILE_COMMENT}\nMONITORING_CONTROL_ADDR=0.0.0.0:7000\n"
+                f"MONITORING_DATA_ADDR=0.0.0.0:7001\n{MCP39F_LINE}\n{EARLIER_LINE}\nOTHER_SETTING=1\n")
+# Several MCP39F lines: the last one is the effective one. After it, none of
+# them: commented, indented (a space, a tab), look-alike names, the MV2's line
+# (kept as the MV2's).
+SEVERAL_MV2_LINE = "MONITORING_ADECWATTS_CONFIG=/etc/mv2.toml"
+MCP39F_SEVERAL = (
+    "MONITORING_MCP39F_CONFIG=/etc/a.toml\nMONITORING_DATA_ADDR=0.0.0.0:7001\n"
+    "MONITORING_MCP39F_CONFIG=/etc/b.toml\n#MONITORING_MCP39F_CONFIG=/etc/c.toml\n"
+    "# MONITORING_MCP39F_CONFIG=/etc/d.toml\n  MONITORING_MCP39F_CONFIG=/etc/i.toml\n"
+    "\tMONITORING_MCP39F_CONFIG=/etc/t.toml\nMONITORING_MCP39F_CONFIG_OLD=/etc/f.toml\n"
+    "XMONITORING_MCP39F_CONFIG=/etc/x.toml\n" + SEVERAL_MV2_LINE + "\n")
+SEVERAL_LAST = "MONITORING_MCP39F_CONFIG=/etc/b.toml"
+ROOT_IDS = ["root", "non-root"]
+
+
+def _tcp_main(tmp_path: Path, args=(), env=None, **kwargs) -> TcpRun:
+    """install.sh's main as :meth:`TestAdecwattsConfig._main` runs it: ``env`` its only
+    variables (INSTALL_SERVICES=0 unless given), every call that would change the host
+    logged (its control: TestAdecwattsConfig.test_the_call_log_sees_calls_a_trace_would_miss),
+    the TCP unit's files under ``tmp_path``, bounded."""
+    return TestAdecwattsConfig()._main(tmp_path, args, env, **kwargs)
+
+
+def _start(tmp_path: Path, name: str = "start") -> Path:
+    """The directory install.sh starts in (not its install directory)."""
+    start = tmp_path / name
+    start.mkdir()
+    return start
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestMcp39fConfig:
+    """MONITORING_MCP39F_CONFIG: the TCP unit's MCP39F511N TOML, set and kept (ADR 0023).
+
+    The service reads it at start-up and refuses an mcp39f start without it.
+    install.sh rewrote the unit's environment file without it at every
+    --tcp-service install (and warned). It now manages the line as it does
+    MONITORING_ADECWATTS_CONFIG's (ADR 0021 A1, TestAdecwattsConfig), checked
+    after parse_args, resolve_drivers and the MV2's variable, before
+    require_root and any change:
+    - given, even empty, without --tcp-service (TCP_SERVICE=1): refused;
+    - with the unit, set but empty: the line removed, whatever DRIVERS;
+      non-empty: refused without mcp39f in DRIVERS; made absolute against the
+      start directory, then refused with a newline or a backslash, or unless a
+      readable regular file; written as ``MONITORING_MCP39F_CONFIG=<path>``, the
+      only such line, the path as given (never resolved);
+    - unset: the earlier file's last line starting ``MONITORING_MCP39F_CONFIG=``
+      kept verbatim, whatever DRIVERS; none without such a line.
+    Each records driver's line is set, kept or removed on its own; the file
+    holds its comment, the endpoints given, the MV2's line, then the MCP39F's,
+    nothing else. Only the records drivers' variables are managed. A refusal's
+    stderr is its one line. Each test runs a copy of install.sh, every call
+    that would change the host stubbed.
+    """
+
+    @pytest.fixture(autouse=True)
+    def copied_installer(self, tmp_path, monkeypatch):
+        copied = tmp_path / "install.sh"
+        shutil.copyfile(INSTALL_SH, copied)
+        monkeypatch.setitem(globals(), "INSTALL_SH", copied)
+
+    @staticmethod
+    def _refused(run: TcpRun, earlier, error: str) -> None:
+        """Refused with ``error``, stderr's only line: before require_root (which, as
+        another user, prints its own) and before any change (no stub call; the earlier
+        file and the install directory as they were)."""
+        assert run.result.returncode == 1, run.result.stdout + run.result.stderr
+        assert run.result.stderr.splitlines() == [error], run.result.stderr
+        assert run.calls == []
+        assert (run.env_file.read_text() if run.env_file.exists() else None) == earlier
+        assert run.install_dir_now() == run.install_dir_before
+
+    @staticmethod
+    def _installed(run: TcpRun) -> list[str]:
+        """:meth:`TestAdecwattsConfig._installed` (the unit installed, its file complete
+        when it restarted, the comment first, settings only), no MCP39F warning; the
+        settings, in order."""
+        settings = TestAdecwattsConfig._installed(run)
+        assert _mcp39f_warnings(run) == [], run.result.stdout + run.result.stderr
+        return settings
+
+    @staticmethod
+    def _value(tmp_path: Path, kind: str, start: Path | None = None, owner: str = "mcp39f") -> str:
+        """A value of the variable, of ``kind``; its files under ``tmp_path/<owner>-files``
+        (the start directory ``start`` for a relative one)."""
+        files = tmp_path / f"{owner}-files"
+        files.mkdir(exist_ok=True)
+        toml = MCP39F_TOML if owner == "mcp39f" else TOML
+        if kind == "empty":
+            return ""
+        if kind == "missing":
+            return str(files / "missing.toml")
+        if kind == "directory":
+            (files / "bench.d").mkdir()
+            return str(files / "bench.d")
+        if kind == "directory-with-a-space":
+            (files / "my bench.d").mkdir()
+            return str(files / "my bench.d")
+        if kind == "dangling-link":
+            (files / "gone.toml").symlink_to(files / "nowhere.toml")
+            return str(files / "gone.toml")
+        if kind == "character-device":
+            # Readable, and no regular file.
+            return "/dev/null"
+        if kind in ("relative", "relative-missing", "relative-to-install-dir"):
+            assert start is not None
+            if kind == "relative":
+                (start / f"{owner}.toml").write_text(toml)
+            elif kind == "relative-to-install-dir":
+                # Exists in the install directory (where setup_python_env changes
+                # to), not in the one install.sh started in.
+                (tmp_path / "opt").mkdir(exist_ok=True)
+                (tmp_path / "opt" / f"{owner}.toml").write_text(toml)
+            return f"{owner}.toml"
+        name = {"file": "bench.toml", "newline": "mcp\nbench.toml", "backslash": "mcp\\bench.toml"}[kind]
+        # A readable file even with a newline or a backslash in its name: only
+        # the character is refused then.
+        (files / name).write_text(toml)
+        return str(files / name)
+
+    # Without the unit: no --tcp-service, TCP_SERVICE 0, set but empty, or any
+    # other value but 1 (true: main installs the unit for 1 only, its control in
+    # test_unset_without_the_tcp_unit_nothing_changes).
+    NO_UNIT = [([], {}), ([], {"TCP_SERVICE": "0"}), ([], {"TCP_SERVICE": ""}),
+               ([], {"TCP_SERVICE": "true"})]
+    NO_UNIT_IDS = ["no-flag", "tcp-service-0", "tcp-service-empty", "tcp-service-true"]
+    UNIT = [(["--tcp-service"], {}), ([], {"TCP_SERVICE": "1"})]
+    UNIT_IDS = ["flag", "variable"]
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize("kind", ["file", "empty", "relative", "missing", "backslash",
+                                      "directory"])
+    @pytest.mark.parametrize(("args", "env"), NO_UNIT, ids=NO_UNIT_IDS)
+    def test_given_without_the_unit_is_refused(self, tmp_path, args, env, kind, root):
+        # Whatever its value, empty included: only the unit's file reads it.
+        start = _start(tmp_path)
+        value = self._value(tmp_path, kind, start)
+        run = _tcp_main(tmp_path, args, {**env, "DRIVERS": "mcp39f", **ENDPOINTS, MCP39F_VAR: value},
+                        earlier=EARLIER_BOTH, cwd=start, root=root)
+        self._refused(run, EARLIER_BOTH, MCP39F_NO_UNIT)
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize("kind", ["file", "empty"])
+    @pytest.mark.parametrize("drivers", [None, "", "ppk2", "picoscope", "adecwatts,mcp39f",
+                                         "mcp39f,ppk2"],
+                             ids=["drivers-unset", "drivers-empty", "ppk2", "picoscope",
+                                  "adecwatts-mcp39f", "mcp39f-ppk2"])
+    def test_given_without_the_unit_is_refused_whatever_drivers(self, tmp_path, drivers, kind,
+                                                                 root):
+        env = {MCP39F_VAR: self._value(tmp_path, kind)}
+        if drivers is not None:
+            env["DRIVERS"] = drivers
+        run = _tcp_main(tmp_path, [], env, earlier=None, root=root)
+        self._refused(run, None, MCP39F_NO_UNIT)
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize("kind", ["file", "relative"])
+    @pytest.mark.parametrize(("args", "env"), UNIT, ids=UNIT_IDS)
+    @pytest.mark.parametrize(("drivers", "shown"), [
+        (None, "ppk2"), ("", "ppk2"), ("ppk2", "ppk2"), ("adecwatts", "adecwatts"),
+        ("ppk2,adecwatts", "ppk2,adecwatts"), ("picoscope,adecwatts,ppk2", "picoscope,adecwatts,ppk2"),
+    ], ids=["default", "drivers-empty", "ppk2", "adecwatts", "ppk2-adecwatts", "three-others"])
+    def test_a_value_without_the_mcp39f_driver_is_refused(self, tmp_path, drivers, shown, args,
+                                                          env, kind, root):
+        # A readable TOML: only the driver is missing.
+        start = _start(tmp_path)
+        env = {**env, **ENDPOINTS, MCP39F_VAR: self._value(tmp_path, kind, start)}
+        if drivers is not None:
+            env["DRIVERS"] = drivers
+        run = _tcp_main(tmp_path, args, env, earlier=EARLIER_BOTH, cwd=start, root=root)
+        self._refused(run, EARLIER_BOTH, MCP39F_NO_DRIVER.format(shown))
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize("drivers", ["mcp39f", "ppk2,mcp39f,adecwatts"])
+    @pytest.mark.parametrize("kind", ["newline", "backslash"])
+    def test_a_newline_or_a_backslash_is_refused(self, tmp_path, kind, drivers, root):
+        run = _tcp_main(tmp_path, ["--tcp-service"],
+                        {"DRIVERS": drivers, **ENDPOINTS, MCP39F_VAR: self._value(tmp_path, kind)},
+                        earlier=EARLIER_BOTH, root=root)
+        self._refused(run, EARLIER_BOTH, MCP39F_CHARACTER.format(run.env_file))
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize("directory", ["start\\dir", "start\ndir"], ids=["backslash", "newline"])
+    def test_a_relative_value_is_checked_once_made_absolute(self, tmp_path, directory, root):
+        # Made absolute first, then checked: from a start directory whose name
+        # holds a backslash or a newline, the path written would be altered by
+        # the environment file (or split over two lines).
+        start = _start(tmp_path, directory)
+        (start / "bench.toml").write_text(MCP39F_TOML)
+        run = _tcp_main(tmp_path, ["--tcp-service"], {"DRIVERS": "mcp39f", MCP39F_VAR: "bench.toml"},
+                        earlier=EARLIER_BOTH, cwd=start, root=root)
+        self._refused(run, EARLIER_BOTH, MCP39F_CHARACTER.format(run.env_file))
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize("relative", ["bench.toml\n", "conf/bench.toml\n"],
+                             ids=["in-the-start-directory", "below-it"])
+    def test_a_relative_value_ending_with_a_newline_is_refused(self, tmp_path, relative, root):
+        # The newline at its very end, the one a command substitution drops
+        # (as $(cd "$(dirname ...)" && pwd)/$(basename ...) would, making it
+        # absolute): refused as anywhere else. Both names are readable files,
+        # with and without the newline: only the character is refused.
+        start = _start(tmp_path)
+        (start / relative).parent.mkdir(exist_ok=True)
+        (start / relative).write_text(MCP39F_TOML)
+        (start / relative.rstrip("\n")).write_text(MCP39F_TOML)
+        run = _tcp_main(tmp_path, ["--tcp-service"], {"DRIVERS": "mcp39f", MCP39F_VAR: relative},
+                        earlier=EARLIER_BOTH, cwd=start, root=root)
+        self._refused(run, EARLIER_BOTH, MCP39F_CHARACTER.format(run.env_file))
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize("kind", ["missing", "relative-missing", "directory",
+                                      "directory-with-a-space", "dangling-link", "character-device",
+                                      "relative-to-install-dir"])
+    def test_not_a_readable_file_is_refused_with_its_absolute_path(self, tmp_path, kind, root):
+        start = _start(tmp_path)
+        value = self._value(tmp_path, kind, start)
+        shown = value if value.startswith("/") else f"{start.resolve()}/{value}"
+        run = _tcp_main(tmp_path, ["--tcp-service"],
+                        {"DRIVERS": "ppk2,mcp39f", **ENDPOINTS, MCP39F_VAR: value},
+                        earlier=EARLIER_BOTH, cwd=start, root=root)
+        self._refused(run, EARLIER_BOTH, MCP39F_UNREADABLE.format(shown))
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file of mode 000")
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    def test_an_unreadable_toml_is_refused(self, tmp_path, root):
+        toml = tmp_path / "mcp39f.toml"
+        toml.write_text(MCP39F_TOML)
+        toml.chmod(0)
+        run = _tcp_main(tmp_path, ["--tcp-service"], {"DRIVERS": "mcp39f", MCP39F_VAR: str(toml)},
+                        root=root)
+        self._refused(run, None, MCP39F_UNREADABLE.format(toml))
+
+    @pytest.mark.parametrize("value", ["missing", "empty"])
+    @pytest.mark.parametrize(("args", "env", "first"), [
+        (["--bogus"], {"DRIVERS": "mcp39f"}, "[ERROR] Unknown option: --bogus"),
+        (["--ptp"], {"DRIVERS": "mcp39f"}, "[ERROR] --ptp needs a value."),
+        (["--tcp-service", "--archive"], {"DRIVERS": "mcp39f"}, "[ERROR] --archive needs a value."),
+        (["--tcp-service"], {"DRIVERS": "mcp39f,ppk3"}, "[ERROR] Unknown driver 'ppk3'"),
+        ([], {"DRIVERS": "MCP39F"}, "[ERROR] Unknown driver 'MCP39F'"),
+    ], ids=["unknown-option", "missing-value", "missing-archive", "unknown-driver",
+            "upper-case-driver"])
+    def test_the_options_and_drivers_are_checked_first(self, tmp_path, args, env, first, value):
+        # After parse_args and resolve_drivers: their refusals come first.
+        given = "" if value == "empty" else str(tmp_path / "missing.toml")
+        run = _tcp_main(tmp_path, args, {**env, MCP39F_VAR: given}, earlier=EARLIER_BOTH)
+        assert run.result.returncode == 1
+        assert run.result.stderr.startswith(first), run.result.stderr
+        errors = [line for line in run.result.stderr.splitlines() if line.startswith("[ERROR]")]
+        assert not [line for line in errors if MCP39F_VAR in line], run.result.stderr
+        assert run.calls == []
+        assert run.env_file.read_text() == EARLIER_BOTH
+
+    # Both records drivers' variables given: (unit, DRIVERS, the MV2's value, the
+    # MCP39F's value), then the one error expected. The MV2's is checked first:
+    # when both are wrong, its error alone; either one wrong, that one's alone.
+    ORDER = [
+        (False, "adecwatts,mcp39f", "file", "file", "mv2-no-unit"),
+        (False, "adecwatts,mcp39f", "empty", "file", "mv2-no-unit"),
+        (False, "adecwatts,mcp39f", "file", "empty", "mv2-no-unit"),
+        (False, "mcp39f,adecwatts", "empty", "empty", "mv2-no-unit"),
+        (True, "ppk2", "file", "file", "mv2-no-driver"),
+        (True, "mcp39f", "file", "missing", "mv2-no-driver"),
+        (True, "adecwatts", "missing", "file", "mv2-unreadable"),
+        (True, "mcp39f,adecwatts", "missing", "missing", "mv2-unreadable"),
+        (True, "adecwatts,mcp39f", "backslash", "directory", "mv2-character"),
+        (True, "mcp39f,adecwatts", "directory", "backslash", "mv2-unreadable"),
+        # Only the MCP39F's wrong, the MV2's valid or empty.
+        (True, "adecwatts", "file", "file", "mcp39f-no-driver"),
+        (True, "adecwatts,mcp39f", "file", "missing", "mcp39f-unreadable"),
+        (True, "mcp39f,adecwatts", "empty", "backslash", "mcp39f-character"),
+        # Only the MV2's wrong, the MCP39F's valid or empty.
+        (True, "mcp39f", "file", "file", "mv2-no-driver"),
+        (True, "adecwatts,mcp39f", "missing", "empty", "mv2-unreadable"),
+    ]
+    ORDER_IDS = ["no-unit-both-files", "no-unit-mv2-empty", "no-unit-mcp39f-empty",
+                 "no-unit-both-empty", "ppk2-both-files", "mcp39f-mv2-no-driver-mcp39f-missing",
+                 "adecwatts-mv2-missing-mcp39f-no-driver", "both-missing", "mv2-backslash-first",
+                 "mv2-directory-mcp39f-backslash", "mcp39f-alone-no-driver", "mcp39f-alone-missing",
+                 "mcp39f-alone-backslash", "mv2-alone-no-driver", "mv2-alone-missing"]
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize(("unit", "drivers", "mv2", "mcp39f", "expected"), ORDER, ids=ORDER_IDS)
+    def test_the_mv2_s_variable_is_checked_first(self, tmp_path, unit, drivers, mv2, mcp39f,
+                                                 expected, root):
+        mv2_value = self._value(tmp_path, mv2, owner="mv2")
+        mcp39f_value = self._value(tmp_path, mcp39f)
+        run = _tcp_main(tmp_path, ["--tcp-service"] if unit else [],
+                        {"DRIVERS": drivers, **ENDPOINTS, ADECWATTS_VAR: mv2_value,
+                         MCP39F_VAR: mcp39f_value}, earlier=EARLIER_BOTH, root=root)
+        error = {"mv2-no-unit": MV2_NO_UNIT, "mv2-no-driver": MV2_NO_DRIVER.format(drivers),
+                 "mv2-unreadable": MV2_UNREADABLE.format(mv2_value),
+                 "mv2-character": MV2_CHARACTER.format(run.env_file),
+                 "mcp39f-no-driver": MCP39F_NO_DRIVER.format(drivers),
+                 "mcp39f-unreadable": MCP39F_UNREADABLE.format(mcp39f_value),
+                 "mcp39f-character": MCP39F_CHARACTER.format(run.env_file)}[expected]
+        self._refused(run, EARLIER_BOTH, error)
+
+    @pytest.mark.parametrize("earlier", [None, EARLIER_MCP39F, MCP39F_SEVERAL, EARLIER_BOTH],
+                             ids=["no-file", "a-line-kept-before", "several-lines", "both-lines"])
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--tcp-service"], {"DRIVERS": "mcp39f"}),
+        (["--tcp-service"], {"DRIVERS": "ppk2,mcp39f"}),
+        ([], {"TCP_SERVICE": "1", "DRIVERS": "mcp39f,picoscope"}),
+    ], ids=["flag-alone", "flag-beside-ppk2", "variable-before-picoscope"])
+    def test_a_toml_given_is_written_in_place_of_any_earlier_line(self, tmp_path, args, env,
+                                                                  earlier):
+        # A space in its path: one value for systemd, written as it is. The
+        # MV2's variable unset: its earlier line, if any, kept before it.
+        toml = tmp_path / "my mcp39f" / "bench.toml"
+        toml.parent.mkdir()
+        toml.write_text(MCP39F_TOML)
+        run = _tcp_main(tmp_path, args, {**env, **ENDPOINTS, MCP39F_VAR: str(toml)}, earlier=earlier)
+        mv2 = {EARLIER_BOTH: [EARLIER_LINE], MCP39F_SEVERAL: [SEVERAL_MV2_LINE]}.get(earlier, [])
+        assert self._installed(run) == [*NEW_ENDPOINTS, *mv2, f"{MCP39F_VAR}={toml}"]
+
+    @pytest.mark.parametrize("relative", ["bench.toml", "conf/bench.toml"])
+    def test_a_relative_toml_is_made_absolute_against_the_start_directory(self, tmp_path,
+                                                                         relative):
+        start = _start(tmp_path)
+        (start / relative).parent.mkdir(parents=True, exist_ok=True)
+        (start / relative).write_text(MCP39F_TOML)
+        # The same name in the install directory, where setup_python_env
+        # changes to: not the one meant.
+        (tmp_path / "opt" / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "opt" / relative).write_text("# another\n")
+        run = _tcp_main(tmp_path, ["--tcp-service"], {"DRIVERS": "mcp39f", MCP39F_VAR: relative},
+                        earlier=EARLIER_MCP39F, cwd=start)
+        assert self._installed(run) == [f"{MCP39F_VAR}={start.resolve()}/{relative}"]
+
+    @pytest.mark.parametrize("given", ["absolute", "relative"])
+    def test_a_toml_through_a_symlink_is_written_as_given(self, tmp_path, given):
+        # The path given (made absolute when relative), not where its links
+        # lead: re-pointing the link switches the TOML without a reinstall.
+        start = _start(tmp_path)
+        (tmp_path / "benches").mkdir()
+        (tmp_path / "benches" / "a.toml").write_text(MCP39F_TOML)
+        (start / "mcp39f.toml").symlink_to(tmp_path / "benches" / "a.toml")
+        (start / "current").symlink_to(tmp_path / "benches")
+        value = str(start / "mcp39f.toml") if given == "absolute" else "current/a.toml"
+        run = _tcp_main(tmp_path, ["--tcp-service"], {"DRIVERS": "mcp39f", MCP39F_VAR: value},
+                        earlier=EARLIER_MCP39F, cwd=start)
+        expected = value if given == "absolute" else f"{start.resolve()}/current/a.toml"
+        assert self._installed(run) == [f"{MCP39F_VAR}={expected}"]
+
+    @pytest.mark.parametrize("relative", ["bench.toml", "conf/bench.toml"])
+    def test_a_start_directory_reached_through_a_symlink_is_not_resolved(self, tmp_path,
+                                                                        relative):
+        # A root shell that changed to a linked directory hands its logical PWD
+        # on: the path is made absolute against it, as given, not against the
+        # directory the link leads to.
+        real = _start(tmp_path, "real")
+        (real / relative).parent.mkdir(parents=True, exist_ok=True)
+        (real / relative).write_text(MCP39F_TOML)
+        linked = tmp_path / "linked"
+        linked.symlink_to(real)
+        run = _tcp_main(tmp_path, ["--tcp-service"],
+                        {"DRIVERS": "mcp39f", MCP39F_VAR: relative, "PWD": str(linked)},
+                        earlier=EARLIER_MCP39F, cwd=linked)
+        assert self._installed(run) == [f"{MCP39F_VAR}={linked}/{relative}"]
+
+    @pytest.mark.parametrize("earlier", [None, EARLIER_MCP39F, MCP39F_SEVERAL],
+                             ids=["no-file", "a-line-kept-before", "several-lines"])
+    @pytest.mark.parametrize("env", [
+        {}, {"DRIVERS": ""}, {"DRIVERS": "picoscope"}, {"DRIVERS": "adecwatts"},
+        {"DRIVERS": "mcp39f"}, {"DRIVERS": "ppk2,mcp39f"}, {"TCP_SERVICE": "1"},
+    ], ids=["drivers-unset", "drivers-empty", "picoscope", "adecwatts", "mcp39f", "ppk2-mcp39f",
+            "env-tcp-service"])
+    def test_an_empty_toml_with_the_tcp_unit_removes_the_line(self, tmp_path, env, earlier):
+        # How a node leaves the MCP39F: whatever DRIVERS, no line left (the
+        # MV2's, its variable unset, kept).
+        args = [] if env.get("TCP_SERVICE") == "1" else ["--tcp-service"]
+        run = _tcp_main(tmp_path, args, {**env, **ENDPOINTS, MCP39F_VAR: ""}, earlier=earlier)
+        mv2 = [SEVERAL_MV2_LINE] if earlier == MCP39F_SEVERAL else []
+        assert self._installed(run) == [*NEW_ENDPOINTS, *mv2]
+
+    KEPT = [
+        (f"{ENV_FILE_COMMENT}\nMONITORING_CONTROL_ADDR=0.0.0.0:7000\n"
+         'MONITORING_MCP39F_CONFIG="/etc/mcp39f bench.toml"\nOTHER_SETTING=1\n',
+         [], 'MONITORING_MCP39F_CONFIG="/etc/mcp39f bench.toml"'),
+        (EARLIER_MCP39F, [], MCP39F_LINE),
+        (MCP39F_SEVERAL, [SEVERAL_MV2_LINE], SEVERAL_LAST),
+        # The last line without its newline.
+        ("MONITORING_CONTROL_ADDR=0.0.0.0:7000\nMONITORING_MCP39F_CONFIG=/etc/e.toml", [],
+         "MONITORING_MCP39F_CONFIG=/etc/e.toml"),
+        (EARLIER_BOTH, [EARLIER_LINE], MCP39F_LINE),
+        # Blanks at its end (a file edited by hand): verbatim, they stay.
+        ("MONITORING_MCP39F_CONFIG=/etc/mcp39f/bench.toml \t\nMONITORING_DATA_ADDR=0.0.0.0:7001\n", [],
+         "MONITORING_MCP39F_CONFIG=/etc/mcp39f/bench.toml \t"),
+    ]
+    KEPT_IDS = ["quoted-with-a-space", "single-quoted", "last-of-several", "no-final-newline",
+                "before-the-mv2-s", "trailing-blanks"]
+
+    @pytest.mark.parametrize("env", [
+        {"DRIVERS": "mcp39f"}, {}, {"DRIVERS": ""}, {"DRIVERS": "ppk2,picoscope"},
+        {"DRIVERS": "adecwatts"},
+    ], ids=["mcp39f", "drivers-unset", "drivers-empty", "without-mcp39f", "adecwatts"])
+    @pytest.mark.parametrize(("earlier", "mv2", "kept"), KEPT, ids=KEPT_IDS)
+    def test_unset_the_earlier_line_is_kept_verbatim(self, tmp_path, env, earlier, mv2, kept):
+        # A reinstall or an update: the line stays, after the MV2's, beside the
+        # endpoints given now (those of the old file and its other lines go).
+        run = _tcp_main(tmp_path, ["--tcp-service"], {**env, **ENDPOINTS}, earlier=earlier)
+        assert self._installed(run) == [*NEW_ENDPOINTS, *mv2, kept]
+
+    def test_unset_the_lines_are_kept_with_the_default_endpoints(self, tmp_path):
+        run = _tcp_main(tmp_path, ["--tcp-service"], {"DRIVERS": "mcp39f"}, earlier=EARLIER_BOTH)
+        assert self._installed(run) == [EARLIER_LINE, MCP39F_LINE]
+
+    @pytest.mark.parametrize(("earlier", "mv2"), [
+        (None, []), ("", []),
+        ("MONITORING_CONTROL_ADDR=0.0.0.0:7000\nMONITORING_DATA_ADDR=0.0.0.0:7001\n", []),
+        ("#MONITORING_MCP39F_CONFIG=/etc/c.toml\n# MONITORING_MCP39F_CONFIG=/etc/d.toml\n", []),
+        ("  MONITORING_MCP39F_CONFIG=/etc/i.toml\n\tMONITORING_MCP39F_CONFIG=/etc/t.toml\n", []),
+        ("MONITORING_MCP39F_CONFIG_OLD=/etc/f.toml\nXMONITORING_MCP39F_CONFIG=/etc/x.toml\n"
+         "MONITORING_MCP39F_CONFIGS=/etc/g.toml\nmonitoring_mcp39f_config=/etc/l.toml\n", []),
+        (SEVERAL_MV2_LINE + "\n", [SEVERAL_MV2_LINE]),
+    ], ids=["no-file", "empty-file", "endpoints-only", "commented-only", "indented-only",
+            "look-alike-names", "the-mv2-s-only"])
+    def test_unset_without_an_earlier_line_none_is_written(self, tmp_path, earlier, mv2):
+        run = _tcp_main(tmp_path, ["--tcp-service"], {"DRIVERS": "mcp39f", **ENDPOINTS},
+                        earlier=earlier)
+        assert self._installed(run) == [*NEW_ENDPOINTS, *mv2]
+
+    @pytest.mark.parametrize("earlier", [None, EARLIER_BOTH], ids=["no-file", "both-lines"])
+    @pytest.mark.parametrize("drivers", ["mcp39f", "adecwatts,mcp39f"])
+    @pytest.mark.parametrize("tcp_service", [None, "true"], ids=["no-flag", "tcp-service-true"])
+    def test_unset_without_the_tcp_unit_nothing_changes(self, tmp_path, drivers, earlier,
+                                                        tcp_service):
+        # TCP_SERVICE=true is no unit either (NO_UNIT): only 1 installs it.
+        env = {"DRIVERS": drivers, **ENDPOINTS}
+        if tcp_service is not None:
+            env["TCP_SERVICE"] = tcp_service
+        run = _tcp_main(tmp_path, [], env, earlier=earlier)
+        assert run.result.returncode == 0, run.result.stderr
+        assert (run.env_file.read_text() if run.env_file.exists() else None) == earlier
+        assert not [call for call in run.calls if call[0] == "systemctl"], run.calls
+        # The control: the install itself ran.
+        extras = [part for driver in drivers.split(",") for part in ("--extra", driver)]
+        assert ["uv", "sync", *extras] in run.calls, run.calls
+        assert _mcp39f_warnings(run) == []
+
+    @pytest.mark.parametrize(("endpoints", "lines"), [
+        (ENDPOINTS, NEW_ENDPOINTS),
+        ({"MONITORING_DATA_ADDR": "127.0.0.1:9101"}, ["MONITORING_DATA_ADDR=127.0.0.1:9101"]),
+        ({}, []),
+    ], ids=["both-endpoints", "data-only", "default-endpoints"])
+    def test_the_file_holds_the_endpoints_the_mv2_s_line_then_the_mcp39f_s(self, tmp_path,
+                                                                           endpoints, lines):
+        # Its comment, the endpoints given, the MV2's line, the MCP39F's: an
+        # earlier file in another order (the MCP39F's line first) changes none.
+        mv2 = tmp_path / "my mv2" / "bench.toml"
+        mcp39f = tmp_path / "my mcp39f" / "bench.toml"
+        for toml, text in ((mv2, TOML), (mcp39f, MCP39F_TOML)):
+            toml.parent.mkdir()
+            toml.write_text(text)
+        run = _tcp_main(tmp_path, ["--tcp-service"],
+                        {"DRIVERS": "mcp39f,adecwatts", **endpoints, ADECWATTS_VAR: str(mv2),
+                         MCP39F_VAR: str(mcp39f)}, earlier=EARLIER_BOTH)
+        assert self._installed(run) == [*lines, f"{ADECWATTS_VAR}={mv2}", f"{MCP39F_VAR}={mcp39f}"]
+        assert run.env_file.read_text().splitlines() == [
+            ENV_FILE_COMMENT, *lines, f"{ADECWATTS_VAR}={mv2}", f"{MCP39F_VAR}={mcp39f}"]
+
+    # Earlier files: both records drivers' lines (the MCP39F's first), the MV2's
+    # only, the MCP39F's only, none.
+    EARLIER_FILES = {"both-lines": EARLIER_BOTH, "mv2-line": EARLIER, "mcp39f-line": EARLIER_MCP39F,
+                     "no-file": None}
+
+    @pytest.mark.parametrize("drivers", ["minimal", "both"])
+    @pytest.mark.parametrize("earlier", list(EARLIER_FILES))
+    @pytest.mark.parametrize("mcp39f", ["given", "empty", "unset"], ids=lambda s: f"mcp39f-{s}")
+    @pytest.mark.parametrize("mv2", ["given", "empty", "unset"], ids=lambda s: f"mv2-{s}")
+    def test_each_driver_s_line_is_set_kept_or_removed_on_its_own(self, tmp_path, mv2, mcp39f,
+                                                                  earlier, drivers):
+        # The 3x3 matrix of the two variables: given (a TOML each, a space in
+        # its path), set but empty, unset. DRIVERS: only the drivers a given
+        # value needs (ppk2 when none), or both records drivers and ppk2, the
+        # MCP39F first.
+        tomls = {"mv2": tmp_path / "my mv2" / "bench.toml",
+                 "mcp39f": tmp_path / "my mcp39f" / "bench.toml"}
+        for owner, toml in tomls.items():
+            toml.parent.mkdir()
+            toml.write_text(TOML if owner == "mv2" else MCP39F_TOML)
+        env = dict(ENDPOINTS)
+        for name, state, toml in ((ADECWATTS_VAR, mv2, tomls["mv2"]),
+                                  (MCP39F_VAR, mcp39f, tomls["mcp39f"])):
+            if state != "unset":
+                env[name] = str(toml) if state == "given" else ""
+        needed = [driver for driver, state in (("adecwatts", mv2), ("mcp39f", mcp39f))
+                  if state == "given"]
+        env["DRIVERS"] = (",".join(needed) or "ppk2") if drivers == "minimal" else "mcp39f,ppk2,adecwatts"
+        old = self.EARLIER_FILES[earlier]
+        run = _tcp_main(tmp_path, ["--tcp-service"], env, earlier=old)
+        old_lines = old.splitlines() if old is not None else []
+        expected_mv2 = {"given": [f"{ADECWATTS_VAR}={tomls['mv2']}"], "empty": [],
+                        "unset": [line for line in old_lines if line == EARLIER_LINE]}[mv2]
+        expected_mcp39f = {"given": [f"{MCP39F_VAR}={tomls['mcp39f']}"], "empty": [],
+                           "unset": [line for line in old_lines if line == MCP39F_LINE]}[mcp39f]
+        assert self._installed(run) == [*NEW_ENDPOINTS, *expected_mv2, *expected_mcp39f]
+
+    OTHER_DRIVERS_VARIABLES = ["MONITORING_PPK2_CONFIG", "MONITORING_PICOSCOPE_CONFIG"]
+    # An earlier file holding lines of those names: no more kept than the
+    # other settings.
+    EARLIER_OTHERS = (f"{ENV_FILE_COMMENT}\nMONITORING_PPK2_CONFIG=/etc/ppk2.toml\n"
+                      f"MONITORING_PICOSCOPE_CONFIG=/etc/picoscope.toml\n{MCP39F_LINE}\n")
+
+    @pytest.mark.parametrize("value", ["file", "missing", "empty"])
+    @pytest.mark.parametrize("names", [["MONITORING_PPK2_CONFIG"], ["MONITORING_PICOSCOPE_CONFIG"],
+                                       OTHER_DRIVERS_VARIABLES], ids=["ppk2", "picoscope", "both"])
+    @pytest.mark.parametrize("drivers", ["ppk2", "picoscope", "ppk2,picoscope", "mcp39f"])
+    def test_with_the_unit_other_drivers_variables_are_ignored(self, tmp_path, drivers, names,
+                                                               value):
+        # Only the records drivers' variables are managed: no refusal, no line
+        # (the MCP39F's kept, its variable unset).
+        given = self._value(tmp_path, value)
+        run = _tcp_main(tmp_path, ["--tcp-service"],
+                        {"DRIVERS": drivers, **ENDPOINTS, **dict.fromkeys(names, given)},
+                        earlier=self.EARLIER_OTHERS)
+        assert self._installed(run) == [*NEW_ENDPOINTS, MCP39F_LINE]
+
+    @pytest.mark.parametrize("value", ["file", "missing", "empty"])
+    @pytest.mark.parametrize("drivers", ["ppk2", "picoscope,ppk2", "mcp39f"])
+    def test_without_the_unit_other_drivers_variables_are_ignored(self, tmp_path, drivers, value):
+        given = self._value(tmp_path, value)
+        run = _tcp_main(tmp_path, [], {"DRIVERS": drivers, **ENDPOINTS,
+                                       **dict.fromkeys(self.OTHER_DRIVERS_VARIABLES, given)},
+                        earlier=self.EARLIER_OTHERS)
+        assert run.result.returncode == 0, run.result.stderr
+        assert not [line for line in run.result.stderr.splitlines() if line.startswith("[ERROR]")]
+        assert run.env_file.read_text() == self.EARLIER_OTHERS
+        assert not [call for call in run.calls if call[0] == "systemctl"], run.calls
+        assert ["install_cli"] in run.calls, run.calls
+
+    def test_with_the_mcp39f_given_other_drivers_variables_add_no_line(self, tmp_path):
+        toml = tmp_path / "mcp39f.toml"
+        toml.write_text(MCP39F_TOML)
+        others = tmp_path / "other.toml"
+        others.write_text("# other\n")
+        run = _tcp_main(tmp_path, ["--tcp-service"],
+                        {"DRIVERS": "ppk2,picoscope,mcp39f", **ENDPOINTS, MCP39F_VAR: str(toml),
+                         **dict.fromkeys(self.OTHER_DRIVERS_VARIABLES, str(others))},
+                        earlier=self.EARLIER_OTHERS)
+        assert self._installed(run) == [*NEW_ENDPOINTS, f"{MCP39F_VAR}={toml}"]
+
+    def test_the_header_documents_it(self):
+        # An entry of the header's variables, as the MV2's.
+        lines = INSTALL_SH.read_text().splitlines()
+        assert [line.rstrip() for line in lines if line.startswith(f"#   {MCP39F_VAR}")] == [
+            f"#   {MCP39F_VAR}=<toml>"]
+
+    def test_the_header_s_drivers_entry_names_both_records_drivers_variables(self):
+        # DRIVERS' entry: each records driver's TOML for the TCP service.
+        lines = INSTALL_SH.read_text().splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith("#   DRIVERS="))
+        entry = [lines[start]]
+        for line in lines[start + 1:]:
+            if not line.startswith("#") or re.match(r"#   [A-Z_]+=", line):
+                break
+            entry.append(line)
+        words = " ".join(line.lstrip("#").strip() for line in entry).split()
+        named = [word for word in words if "_CONFIG" in word]
+        assert any(ADECWATTS_VAR in word for word in named), entry
+        assert any(MCP39F_VAR in word for word in named), entry
+
+
+def _tree(root: Path, *, driver: bool = True) -> None:
+    """A minimal project tree: monitor.py, an executable install.sh, the ppk2 driver."""
+    root.mkdir(parents=True)
+    (root / "monitor.py").write_text("# monitor\n")
+    (root / "install.sh").write_text("#!/bin/sh\n")
+    (root / "install.sh").chmod(0o755)
+    (root / "ppk2").mkdir()
+    if driver:
+        (root / "ppk2" / "ppk2.py").write_text("# driver\n")
+
+
+def _pack(source: Path, archive: Path) -> Path:
+    """``source``'s content as ``archive``, its format by extension, modes kept."""
+    if archive.suffix == ".zip":
+        import zipfile
+        with zipfile.ZipFile(archive, "w") as packed:
+            for path in sorted(source.rglob("*")):
+                packed.write(path, path.relative_to(source))
+    else:
+        import tarfile
+        with tarfile.open(archive, "w:gz") as packed:
+            for path in sorted(source.iterdir()):
+                packed.add(path, path.name)
+    return archive
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestArchive:
+    """--archive (ARCHIVE) installs from an archive instead of a clone (ADR 0016)."""
+
+    @pytest.mark.parametrize("name", [
+        pytest.param("m.zip", marks=pytest.mark.skipif(shutil.which("unzip") is None,
+                                                         reason="unzip not installed")),
+        "m.tar.gz", "m.tgz"])
+    @pytest.mark.parametrize("top", [True, False], ids=["top-directory", "flat"])
+    def test_the_archive_replaces_the_code_and_keeps_the_environment(self, tmp_path, name, top):
+        source = tmp_path / "source"
+        _tree(source / "monitoring" if top else source)
+        archive = _pack(source, tmp_path / name)
+        target = tmp_path / "opt"
+        (target / ".venv").mkdir(parents=True)
+        (target / ".python").mkdir()
+        (target / "bin").mkdir()
+        (target / "bin" / "uv").write_text("uv")
+        (target / "stale.py").write_text("an earlier version's")
+        result, commands = call(f"INSTALL_DIR={target}; ARCHIVE={archive}; resolve_drivers; "
+                                "install_from_archive")
+        assert result.returncode == 0, result.stderr
+        assert commands == []
+        assert sorted(p.name for p in target.iterdir()) == [
+            ".python", ".venv", "bin", "install.sh", "monitor.py", "ppk2"]
+        assert (target / "bin" / "uv").read_text() == "uv"
+        assert os.access(target / "install.sh", os.X_OK)
+
+    def test_main_installs_from_the_archive_without_cloning(self, tmp_path):
+        source = tmp_path / "source"
+        _tree(source / "monitoring")
+        archive = _pack(source, tmp_path / "m.tar.gz")
+        target = tmp_path / "opt"
+        result, commands = call(f"INSTALL_DIR={target}; main --archive {archive}",
+                                {"INSTALL_SERVICES": "0"})
+        assert result.returncode == 0, result.stderr
+        assert commands == ["uv sync --extra ppk2", "install_cli"]
+
+    @pytest.mark.parametrize(("make", "message"), [
+        (lambda root: _tree(root, driver=False), "lacks the ppk2 driver (DRIVERS=ppk2)"),
+        (lambda root: (root.mkdir(parents=True), (root / "README").write_text("x")),
+         "holds no monitoring tree"),
+    ], ids=["no-driver", "not-the-project"])
+    def test_an_incomplete_archive_is_refused_before_any_change(self, tmp_path, make, message):
+        source = tmp_path / "source"
+        make(source / "monitoring")
+        archive = _pack(source, tmp_path / "m.tar.gz")
+        target = tmp_path / "opt"
+        target.mkdir()
+        (target / "monitor.py").write_text("kept")
+        result, _ = call(f"INSTALL_DIR={target}; ARCHIVE={archive}; resolve_drivers; "
+                         "install_from_archive")
+        assert result.returncode == 1
+        assert message in result.stderr
+        assert (target / "monitor.py").read_text() == "kept"
+
+    @pytest.mark.parametrize(("archive", "message"), [
+        ("m.rar", "Unsupported archive"), ("missing.zip", "Archive not found"),
+    ])
+    def test_an_unusable_archive_is_refused(self, tmp_path, archive, message):
+        path = tmp_path / archive
+        if archive == "m.rar":
+            path.write_text("x")
+        result, _ = call(f"INSTALL_DIR={tmp_path / 'opt'}; ARCHIVE={path}; resolve_drivers; "
+                         "install_from_archive")
+        assert result.returncode == 1
+        assert message in result.stderr
+
+    def test_a_git_checkout_is_not_overwritten(self, tmp_path):
+        source = tmp_path / "source"
+        _tree(source / "monitoring")
+        archive = _pack(source, tmp_path / "m.tar.gz")
+        target = tmp_path / "opt"
+        (target / ".git").mkdir(parents=True)
+        result, _ = call(f"INSTALL_DIR={target}; ARCHIVE={archive}; resolve_drivers; "
+                         "install_from_archive")
+        assert result.returncode == 1
+        assert "is a git checkout" in result.stderr
+        assert sorted(p.name for p in target.iterdir()) == [".git"]
+
+
+@pytest.mark.parametrize("guarded", [False, True], ids=["normal", "caller-disables-errexit"])
+def test_failed_testptp_build_stops_before_dependent_units(tmp_path, guarded):
+    """A failed helper blocks both PTP units even inside a caller's condition."""
+    main = "main --ptp host"
+    if guarded:
+        main = f"{main} || exit $?"
+    result, commands = call_with_host(
+        f"INSTALL_DIR={shlex.quote(str(tmp_path))}; "
+        "install_testptp() { echo '+ install_testptp failed'; return 17; }; " + main)
+    assert result.returncode != 0
+    assert commands[-1] == "install_testptp failed"
+    assert not any(command.startswith(("install_ptp_client_services", "install_service"))
+                   for command in commands)

@@ -1,0 +1,28 @@
+# Override of the deployment manifest (docker-compose.deploy.yml, installed as
+# docker-compose.yml) for a host whose measurement devices are records drivers
+# only, here an MCP39F511N (DRIVERS=mcp39f, or adecwatts,mcp39f beside the MV2's
+# override; ADR 0023). install-docker.sh installs it beside the manifest, with
+# the host's TOML as mcp39f.toml, and starts them:
+#   docker compose -f docker-compose.yml -f docker-compose.mcp39f.yml up -d
+#
+# As the MV2's (docker-compose.adecwatts.yml): the container is not privileged
+# and sees the meter's port, mapped at the same path inside and out so that one
+# TOML serves the host and the container. Trade-off: the container refuses to
+# start while that port is absent (the UART bridge unplugged, or a USB
+# re-enumeration under another name); after a re-enumeration, `up -d
+# --force-recreate` maps it again. Without privileges the container cannot run
+# the PPS/PTP stack: MONITORING_PTP_STACK is host, ptp-container or none (an
+# MCP39F run is timestamped on the host clock anyway).
+#
+# MCP39F_PORT comes from the .env install-docker.sh writes beside the manifest
+# (a /dev/serial/by-id/... path); unset, compose refuses to start.
+
+services:
+  monitoring:
+    privileged: false
+    devices:
+      - "${MCP39F_PORT:?set MCP39F_PORT to the MCP39F's serial port}:${MCP39F_PORT}"
+    volumes:
+      - ./mcp39f.toml:/etc/monitoring/mcp39f.toml:ro
+    environment:
+      - MONITORING_MCP39F_CONFIG=/etc/monitoring/mcp39f.toml
