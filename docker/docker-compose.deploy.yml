@@ -21,6 +21,7 @@ services:
     container_name: ${MONITORING_CONTAINER:-monitoring-service}
     network_mode: host          # PTP needs the host NIC; also exposes :9000/:9001
     init: true
+    stop_grace_period: 35s      # the service's own shutdown can take ~30 s (docker-compose.yml)
     privileged: true            # PTP/PPS (/dev/ptp0), GPIO (/dev/gpiochip0), PPK2 (/dev/ttyACM0)
     volumes:
       - /dev/bus/usb:/dev/bus/usb # PicoScope (libusb)

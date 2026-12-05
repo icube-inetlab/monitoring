@@ -132,6 +132,9 @@ HOST_PTP_SERVICES=("pps-enable.service" "ptp4l-client.service" "phc2sys-client.s
 RETIRE_HOST_PTP=()
 # The PTP container's compose file (ADR 0022), deployed with --ptp ptp-container.
 PTP_COMPOSE="docker-compose.ptp.yml"
+# Seconds a stop gives the service before SIGKILL: the compose files'
+# stop_grace_period (its own shutdown can take ~30 s, service/stopping.py).
+STOP_TIMEOUT_S=35
 
 # Resolved by ensure_compose: the compose command as an array ("docker compose"
 # or the legacy "docker-compose").
@@ -640,13 +643,14 @@ deploy() {
     if [ "${PTP_STACK}" = "ptp-container" ] && [ "${old_stack}" = "container" ] \
             && [ -n "$(docker ps -q --filter "name=^${CONTAINER_NAME}\$" --filter status=running)" ]; then
         log "Stopping ${CONTAINER_NAME}, which runs the PPS/PTP stack, before the PTP container starts..."
-        docker stop "${CONTAINER_NAME}"
+        docker stop -t "${STOP_TIMEOUT_S}" "${CONTAINER_NAME}"
     fi
 
     # --remove-orphans: a service no longer in the files (the PTP container's,
-    # after a move away from it) is removed.
+    # after a move away from it) is removed. -t: a container an older install
+    # created has no stop_grace_period; it is recreated with the same budget.
     log "Starting the service (docker compose up -d)..."
-    "${COMPOSE[@]}" -p "${PROJECT_NAME}" "${files[@]}" up -d --remove-orphans
+    "${COMPOSE[@]}" -p "${PROJECT_NAME}" "${files[@]}" up -d --remove-orphans -t "${STOP_TIMEOUT_S}"
 
     echo
     "${COMPOSE[@]}" -p "${PROJECT_NAME}" "${files[@]}" ps

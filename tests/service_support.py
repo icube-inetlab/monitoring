@@ -679,3 +679,19 @@ async def wait_consumers(service: MonitoringService, n: int, timeout: float = 5)
                 f"only {service._broker.consumer_count} consumers registered"
             )
         await asyncio.sleep(0.02)
+
+
+def service_stop_worst_case_s() -> float:
+    """The service's longest shutdown on SIGTERM, from service/stopping.py's constants now.
+
+    An acquisition inside a power-only session (a hold): the drain (its
+    no-progress timeout, plus up to one poll), two aborts of one escalation
+    timeout each, then the hold's own stop plus one more escalation timeout.
+    Every shipped stop deadline (compose, the systemd unit, install-docker.sh)
+    must be at least this. Read at call time: a raised constant shows.
+    """
+    from service import stopping
+
+    return (stopping.GRACEFUL_STOP_TIMEOUT_S + stopping.STOP_POLL_INTERVAL_S
+            + 2 * stopping.STOP_ESCALATION_TIMEOUT_S
+            + stopping.POWER_ONLY_STOP_TIMEOUT_S + stopping.STOP_ESCALATION_TIMEOUT_S)

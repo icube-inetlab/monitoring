@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from drivers.registry import DRIVERS
+from service_support import service_stop_worst_case_s
 from shellcheck_support import shellcheck_at_error_level
 
 INSTALL_SH = Path(__file__).resolve().parent.parent / "install.sh"
@@ -1004,7 +1005,8 @@ def _unit_settings(path: Path) -> dict[tuple[str, str], list[str]]:
             section = line.strip("[]")
             continue
         key, value = line.split("=", 1)
-        settings.setdefault((section, key), []).append(value)
+        # systemd ignores blanks around the "=" (systemd.syntax(7)).
+        settings.setdefault((section, key.strip()), []).append(value.strip())
     return settings
 
 
@@ -1133,13 +1135,84 @@ class TestTcpService:
             "/opt/monitoring/.venv/bin/python -m service.server"]
         assert settings[("Service", "EnvironmentFile")] == ["-/etc/default/monitoring-service"]
         assert settings[("Service", "KillMode")] == ["mixed"]
-        assert settings[("Service", "TimeoutStopSec")] == ["10"]
+        # The container's stop_grace_period: SIGKILL only after the service's
+        # own worst-case shutdown (TestTcpService.test_its_stop_deadline_...).
+        assert settings[("Service", "TimeoutStopSec")] == ["35"]
         assert settings[("Service", "Restart")] == ["on-failure"]
         assert settings[("Install", "WantedBy")] == ["multi-user.target"]
         assert settings.get(("Service", "User"), ["root"]) == ["root"]
         # The module it runs, and the endpoints' names, are the service's.
         server = (INSTALL_SH.parent / "service" / "server.py").read_text()
         assert "MONITORING_CONTROL_ADDR" in server and "MONITORING_DATA_ADDR" in server
+
+    def test_its_stop_deadline_covers_the_service_s_worst_case_shutdown(self):
+        # systemd SIGKILLs what remains TimeoutStopSec after the SIGTERM; the
+        # server's own shutdown (an acquisition inside a power-only session)
+        # must fit, computed now from service/stopping.py's constants.
+        settings = _unit_settings(TCP_UNIT)
+        (deadline,) = settings[("Service", "TimeoutStopSec")]
+        assert _systemd_seconds(deadline) >= service_stop_worst_case_s()
+        # 35 s, however it is spelled (35, 35s, 35000ms are one span).
+        assert _systemd_seconds(deadline) == 35.0
+        # No TimeoutSec= (which also sets the stop timeout) beside it.
+        assert ("Service", "TimeoutSec") not in settings
+        # SIGTERM first (systemd's default KillSignal), to the server alone.
+        assert settings.get(("Service", "KillSignal"), ["SIGTERM"]) == ["SIGTERM"]
+
+    def test_nothing_else_cuts_its_stop_short(self):
+        # The stop is SIGTERM to the server, then SIGKILL to what remains 35 s
+        # later, on a restart too: no ExecStop= before the SIGTERM, no other
+        # restart signal, the SIGKILL kept, no other action at the deadline.
+        settings = _unit_settings(TCP_UNIT)
+        assert [key for section, key in settings if section == "Service" and key in (
+            "ExecStop", "RestartKillSignal", "SendSIGTERM", "SendSIGKILL", "FinalKillSignal",
+            "TimeoutStopFailureMode", "TimeoutAbortSec", "TimeoutSec")] == []
+        assert ("Unit", "JobRunningTimeoutSec") not in settings
+        assert ("Unit", "JobTimeoutSec") not in settings
+
+    def test_the_unit_reader_ignores_blanks_around_the_equals_sign(self, tmp_path):
+        # As systemd (systemd.syntax(7)): ``Key = value`` sets Key; the last
+        # assignment wins, so a spaced second one must not hide from the checks.
+        unit = tmp_path / "x.service"
+        unit.write_text("[Service]\nTimeoutStopSec=35\nTimeoutStopSec = 10 \n\tKillMode =mixed\n")
+        assert _unit_settings(unit) == {("Service", "TimeoutStopSec"): ["35", "10"],
+                                        ("Service", "KillMode"): ["mixed"]}
+
+    @pytest.mark.parametrize(("span", "seconds"), [
+        ("35", 35.0), ("35s", 35.0), ("35sec", 35.0), ("1min 5s", 65.0), ("1m5s", 65.0),
+        ("500ms", 0.5), ("1h", 3600.0), ("infinity", float("inf")),
+        ("35000ms", 35.0), ("35 s", 35.0), ("35seconds", 35.0), ("35000000us", 35.0),
+        ("34.5s 500ms", 35.0), (" 35 ", 35.0)])
+    def test_the_time_span_reader(self, span, seconds):
+        assert _systemd_seconds(span) == seconds
+
+    @pytest.mark.parametrize("span", ["", "s", "35x", "35 10", "-35", "35s x", "0x23", "inf"])
+    def test_the_time_span_reader_refuses_what_is_no_span(self, span):
+        # Never a silent 0 or a number for a value systemd would refuse: the
+        # deadline check then reads a real span or fails.
+        with pytest.raises(ValueError, match="time span"):
+            _systemd_seconds(span)
+
+
+# systemd.time(7) time span units, in seconds.
+SYSTEMD_UNITS = {"us": 1e-6, "usec": 1e-6, "ms": 1e-3, "msec": 1e-3,
+                 "s": 1.0, "sec": 1.0, "second": 1.0, "seconds": 1.0,
+                 "m": 60.0, "min": 60.0, "minute": 60.0, "minutes": 60.0,
+                 "h": 3600.0, "hr": 3600.0, "hour": 3600.0, "hours": 3600.0}
+
+
+def _systemd_seconds(span: str) -> float:
+    """A systemd time span in seconds: a bare number is seconds (systemd.time(7))."""
+    span = span.strip()
+    if span == "infinity":
+        return float("inf")
+    if re.fullmatch(r"\d+(?:\.\d+)?", span):
+        return float(span)
+    parts = re.findall(r"(\d+(?:\.\d+)?)\s*([a-z]+)\s*", span)
+    if (not parts or "".join(f"{n}{u}" for n, u in parts) != re.sub(r"\s+", "", span)
+            or any(u not in SYSTEMD_UNITS for _, u in parts)):
+        raise ValueError(f"not a systemd time span: {span!r}")
+    return sum(float(n) * SYSTEMD_UNITS[u] for n, u in parts)
 
 
 ADECWATTS_VAR = "MONITORING_ADECWATTS_CONFIG"

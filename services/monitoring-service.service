@@ -14,9 +14,11 @@ WorkingDirectory=/opt/monitoring
 EnvironmentFile=-/etc/default/monitoring-service
 ExecStart=/opt/monitoring/.venv/bin/python -m service.server
 # As in the container (tini, then docker stop): SIGTERM to the server alone,
-# which ends its acquisition; what remains is killed once it exits, or after 10 s
+# which ends its acquisition; what remains is killed once it exits, or after 35 s,
+# the container's stop_grace_period: the server's own shutdown can take ~30 s
+# (an acquisition inside a power-only session, service/stopping.py)
 KillMode=mixed
-TimeoutStopSec=10
+TimeoutStopSec=35
 Restart=on-failure
 RestartSec=3
 SyslogIdentifier=monitoring-service

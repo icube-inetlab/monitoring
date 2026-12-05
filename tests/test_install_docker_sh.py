@@ -23,6 +23,7 @@ import pytest
 
 from docker_stub_support import write_docker_stub
 from drivers.registry import DRIVERS
+from service_support import service_stop_worst_case_s
 
 INSTALL_DOCKER_SH = Path(__file__).resolve().parent.parent / "install-docker.sh"
 DOCKER_DIR = INSTALL_DOCKER_SH.parent / "docker"
@@ -41,6 +42,12 @@ SOURCE_DOCKER_FILES = ("Dockerfile", "docker-compose.yml", "docker-compose.deplo
                        "docker-compose.ptp.yml")
 # The PTP container's compose file (ADR 0022 s3), deployed under its own name.
 PTP_FILE = "docker-compose.ptp.yml"
+# Seconds every stop the installer causes gives the service before SIGKILL (the
+# maintainer's value, above the service's own worst-case shutdown): its `docker
+# stop` and its `up -d` (which recreates a container an older install made).
+STOP_S = 35
+# The arguments of every `up -d` the installer runs (ADR 0022 s4: the orphans removed).
+UP = f"up -d --remove-orphans -t {STOP_S}"
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 
@@ -168,7 +175,7 @@ class TestDrivers:
             f"git -C {src} submodule update --init --recursive -- "
             f"{' '.join(DRIVERS[d].package for d in drivers.split(','))}",
             f"docker compose -f {src}/docker/docker-compose.yml build [DRIVERS={drivers}]",
-            f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+            f"{compose} {UP} [DRIVERS={drivers}]",
             f"{compose} ps [DRIVERS={drivers}]",
         ]
 
@@ -276,7 +283,7 @@ def _deploy(tmp_path, src, deploy_dir, project="monitoring", build_from=None, re
         f"git -C {src} submodule update --init --recursive -- "
         f"{' '.join(DRIVERS[d].package for d in drivers.split(','))}"]
     return [*clone, build, *([retire] if retire else []), *([stop] if stop else []),
-            f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+            f"{compose} {UP} [DRIVERS={drivers}]",
             f"{compose} ps [DRIVERS={drivers}]"]
 
 
@@ -780,9 +787,9 @@ class TestAdecwatts:
         files = [word for name in names for word in ("-f", f"{deploy_dir}/{name}")]
         compose = f"docker compose -p monitoring {' '.join(files)}"
         assert [command for command in commands if command.startswith("docker compose -p")] == [
-            f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+            f"{compose} {UP} [DRIVERS={drivers}]",
             f"{compose} ps [DRIVERS={drivers}]"]
-        assert commands[-2:] == [f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+        assert commands[-2:] == [f"{compose} {UP} [DRIVERS={drivers}]",
                                  f"{compose} ps [DRIVERS={drivers}]"]
         env_lines = (deploy_dir / ".env").read_text().splitlines()
         assert env_lines[0] == ENV_COMMENT
@@ -836,7 +843,7 @@ class TestAdecwatts:
             f"git clone {REPO_URL} {src}",
             f"git -C {src} submodule update --init --recursive -- {submodules}",
             f"docker compose -f {src}/docker/docker-compose.yml build [DRIVERS={built}]",
-            f"{compose} up -d --remove-orphans [DRIVERS={built}]",
+            f"{compose} {UP} [DRIVERS={built}]",
             f"{compose} ps [DRIVERS={built}]"]
         assert (deploy_dir / ".env").read_text() == "\n".join([
             ENV_COMMENT, "COMPOSE_PROJECT_NAME=monitoring",
@@ -1141,6 +1148,54 @@ class TestDockerStub:
         assert commands == ["docker stop monitoring-service [DRIVERS=ppk2]"]
         assert "monitoring-service exited" in result.stdout.splitlines()
 
+    @pytest.mark.parametrize("option", [["-t", "35"], ["--timeout", "35"], ["-s", "35"],
+                                        ["--time", "35"], ["--signal", "35"],
+                                        ["-t", "35", "-s", "35"]],
+                             ids=["t", "timeout", "signal", "time", "signal-long", "both"])
+    def test_a_stop_option_s_value_names_no_container(self, tmp_path, option):
+        # `docker stop -t 35 NAME`: 35 is the timeout, not a container (one
+        # named 35 keeps running).
+        table = [("monitoring-service", "running"), ("35", "running")]
+        result, commands, _ = call(
+            tmp_path, f"docker stop {shlex.join(option)} monitoring-service; "
+                      "docker ps -a --format '{{.Names}} {{.State}}'",
+            {"DRIVERS": "ppk2"}, containers=table)
+        assert result.returncode == 0, result.stderr
+        assert commands == [f"docker stop {' '.join(option)} monitoring-service [DRIVERS=ppk2]"]
+        assert [line for line in result.stdout.splitlines() if not line.startswith("+ ")] == [
+            "monitoring-service exited", "35 running"]
+
+    @pytest.mark.parametrize("option", [["-s", "35"], ["--signal", "35"]],
+                             ids=["signal", "signal-long"])
+    def test_a_kill_option_s_value_names_no_container(self, tmp_path, option):
+        table = [("monitoring-service", "running"), ("35", "running")]
+        result, _, _ = call(
+            tmp_path, f"docker kill {shlex.join(option)} monitoring-service; "
+                      "docker ps -a --format '{{.Names}} {{.State}}'",
+            {"DRIVERS": "ppk2"}, containers=table)
+        assert result.returncode == 0, result.stderr
+        assert [line for line in result.stdout.splitlines() if not line.startswith("+ ")] == [
+            "monitoring-service exited", "35 running"]
+
+    @pytest.mark.parametrize(("change", "after"), [
+        # One word: the value is inside it, the next word a container.
+        ("stop -t35 35", ["monitoring-service running", "35 exited"]),
+        ("stop --timeout=35 35", ["monitoring-service running", "35 exited"]),
+        ("stop -t=35 monitoring-service", ["monitoring-service exited", "35 running"]),
+        # rm's -f takes no value: the next word is a container.
+        ("rm -f 35 monitoring-service", []),
+        ("rm --force 35", ["monitoring-service running"]),
+        # A stop with a value only stops the containers it names.
+        ("stop -t 35 -- monitoring-service", ["monitoring-service exited", "35 running"]),
+    ], ids=["t-attached", "timeout-equals", "t-equals", "rm-f", "rm-force", "double-dash"])
+    def test_only_a_valued_option_takes_the_next_word(self, tmp_path, change, after):
+        table = [("monitoring-service", "running"), ("35", "running")]
+        result, _, _ = call(
+            tmp_path, f"docker {change}; docker ps -a --format '{{{{.Names}}}} {{{{.State}}}}'",
+            {"DRIVERS": "ppk2"}, containers=table)
+        assert result.returncode == 0, result.stderr
+        assert [line for line in result.stdout.splitlines() if not line.startswith("+ ")] == after
+
 
 def _old_deployment(deploy_dir: Path, stack: str | None, container: str = "monitoring-service",
                     project: str = "monitoring", extra: tuple[str, ...] = ()) -> dict[str, bytes]:
@@ -1385,7 +1440,7 @@ class TestPtpContainer:
         files = " ".join(f"-f {deploy_dir}/{name}" for name in used)
         compose = f"docker compose -p monitoring {files}"
         assert [command for command in commands if command.startswith("docker compose -p")] == [
-            f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+            f"{compose} {UP} [DRIVERS={drivers}]",
             f"{compose} ps [DRIVERS={drivers}]"]
         assert _down_hints(result.stdout) == [
             ["[INFO]", *compose.split(), "down"]]
@@ -1395,7 +1450,7 @@ class TestPtpContainer:
 
     # ---- moving the stack: never two at once
 
-    STOP = "docker stop monitoring-service [DRIVERS=ppk2]"
+    STOP = f"docker stop -t {STOP_S} monitoring-service [DRIVERS=ppk2]"
 
     @pytest.mark.parametrize("extra", [(), ("MONITORING_CONTROL_ADDR=0.0.0.0:9000",)],
                              ids=["names-only", "with-endpoints"])
@@ -1442,7 +1497,7 @@ class TestPtpContainer:
             containers=[("monitoring-service", "running")])
         assert result.returncode == 0, result.stderr
         stops = [command for command in commands if command.startswith("docker stop")]
-        assert stops == ["docker stop monitoring-service [DRIVERS=ppk2,adecwatts]"]
+        assert stops == [f"docker stop -t {STOP_S} monitoring-service [DRIVERS=ppk2,adecwatts]"]
         assert commands.index(stops[0]) == len(commands) - 3
 
     def test_the_deployment_s_own_container_by_its_name(self, tmp_path):
@@ -1454,7 +1509,7 @@ class TestPtpContainer:
             containers=[("monitoring-service", "running"), ("mon-test", "running")])
         assert result.returncode == 0, result.stderr
         assert commands == _deploy(tmp_path, src, deploy_dir, project="mon-test",
-                                   stop="docker stop mon-test [DRIVERS=ppk2]",
+                                   stop=f"docker stop -t {STOP_S} mon-test [DRIVERS=ppk2]",
                                    files=("docker-compose.yml", PTP_FILE))
 
     @pytest.mark.parametrize(("old", "containers"), [
@@ -1540,7 +1595,7 @@ class TestPtpContainer:
                 f"git -C {src} submodule update --init --recursive -- {submodules}",
                 f"docker compose -f {src}/docker/docker-compose.yml build [DRIVERS={drivers}]",
                 *([retire] if retire else []), *([stop] if stop else []),
-                f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+                f"{compose} {UP} [DRIVERS={drivers}]",
                 f"{compose} ps [DRIVERS={drivers}]"]
 
     PTP_ONLY_ENV = {"COMPOSE_PROJECT_NAME": "monitoring",
@@ -2015,7 +2070,7 @@ class TestMcp39f:
             assert set(fetched.split()) == set(wanted)
         assert commands[2:] == [
             f"docker compose -f {src}/docker/docker-compose.yml build [DRIVERS={drivers}]",
-            f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+            f"{compose} {UP} [DRIVERS={drivers}]",
             f"{compose} ps [DRIVERS={drivers}]"]
         lines = (deploy_dir / ".env").read_text().splitlines()
         assert lines[0] == ENV_COMMENT
@@ -2362,7 +2417,7 @@ class TestMcp39f:
             containers=[("monitoring-service", "running")])
         assert result.returncode == 0, result.stderr
         assert commands == TestPtpContainer._ptp_only(
-            src, deploy_dir, stop=f"docker stop monitoring-service [DRIVERS={drivers}]",
+            src, deploy_dir, stop=f"docker stop -t {STOP_S} monitoring-service [DRIVERS={drivers}]",
             drivers=drivers)
         assert _env_file(deploy_dir) == TestPtpContainer.PTP_ONLY_ENV
 
@@ -2585,7 +2640,7 @@ class TestMcp39f:
         compose = "docker compose -p monitoring " + " ".join(
             f"-f {deploy_dir}/{name}" for name in used)
         assert [command for command in commands if command.startswith("docker compose -p")] == [
-            f"{compose} up -d --remove-orphans [DRIVERS={drivers}]",
+            f"{compose} {UP} [DRIVERS={drivers}]",
             f"{compose} ps [DRIVERS={drivers}]"]
         assert _down_hints(result.stdout) == [["[INFO]", *compose.split(), "down"]]
         assert sorted(name for name in _tree(deploy_dir) if name.startswith("docker-compose")) == (
@@ -2603,7 +2658,7 @@ class TestMcp39f:
             containers=[("monitoring-service", "running")])
         assert result.returncode == 0, result.stderr
         stops = [command for command in commands if command.startswith("docker stop")]
-        assert stops == ["docker stop monitoring-service [DRIVERS=ppk2,mcp39f]"]
+        assert stops == [f"docker stop -t {STOP_S} monitoring-service [DRIVERS=ppk2,mcp39f]"]
         assert commands.index(stops[0]) == len(commands) - 3
 
     @pytest.mark.parametrize("second", ["mcp39f", "mv2"])
@@ -3201,3 +3256,209 @@ class TestMcp39fOverrides:
         else:
             assert service["privileged"] is True
             assert "/dev/serial" in [volume["target"] for volume in service["volumes"]]
+
+
+# The compose files whose monitoring service sets the stop deadline itself.
+DEADLINE_FILES = ("docker-compose.yml", "docker-compose.deploy.yml")
+DRIVER_OVERRIDES = (MV2_ALONE, MV2_BESIDE, MCP39F_ALONE, MCP39F_BESIDE)
+# Go duration units (compose's stop_grace_period), in seconds.
+GO_UNITS = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "h": 3600.0}
+
+
+def _go_seconds(duration: str) -> float:
+    """A Go duration (``35s``, ``1m5s``, ``1.5s``) in seconds; anything else fails."""
+    parts = re.findall(r"(\d+(?:\.\d+)?)(ns|us|ms|h|m|s)", duration)
+    assert parts and "".join(n + u for n, u in parts) == duration, duration
+    return sum(float(n) * GO_UNITS[u] for n, u in parts)
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _service_keys(path: Path, service: str = "monitoring") -> dict[str, list[str]]:
+    """The keys directly under ``services.<service>`` in a compose file and their
+    inline values (comments dropped, quotes removed), each key's every occurrence."""
+    lines = [line for line in path.read_text().splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    top = lines.index("services:")
+    start = next(i for i, line in enumerate(lines[top + 1:], top + 1)
+                 if line.strip() == f"{service}:" and _indent(line) > 0)
+    keys: dict[str, list[str]] = {}
+    child = None
+    for line in lines[start + 1:]:
+        if _indent(line) <= _indent(lines[start]):
+            break
+        child = _indent(line) if child is None else child
+        if _indent(line) == child:
+            key, _, value = line.strip().partition(":")
+            keys.setdefault(key, []).append(_unquote(value.split(" #", 1)[0].strip()))
+    return keys
+
+
+# The stop timeout options of `docker stop` and `docker compose up`, as their
+# --help lists them (docker stop also takes the deprecated --time).
+TIMEOUT_OPTIONS = {"stop": ("-t", "--timeout", "--time"), "up": ("-t", "--timeout")}
+
+
+def _timeouts(command: str, verb: str) -> list[tuple[int, int]]:
+    """``(position, seconds)`` of each stop timeout option ``verb`` takes in a
+    traced command, in every spelling the CLI parses (``-t 35``, ``-t35``,
+    ``-t=35``, ``--timeout 35``, ``--timeout=35``); a value that is not whole
+    seconds in plain decimal (``35s``; ``035``, which the CLI reads as octal)
+    raises ValueError."""
+    words = shlex.split(command.rsplit(" [DRIVERS=", 1)[0])
+    found = []
+    for i, word in enumerate(words):
+        for option in TIMEOUT_OPTIONS[verb]:
+            if word == option:
+                value = words[i + 1] if i + 1 < len(words) else ""
+            elif word.startswith(option + "="):
+                value = word[len(option) + 1:]
+            elif option == "-t" and word.startswith("-t"):
+                value = word[2:]
+            else:
+                continue
+            if not re.fullmatch(r"0|[1-9]\d*", value):
+                raise ValueError(f"not whole seconds: {word} {value!r}")
+            found.append((i, int(value)))
+            break
+    return found
+
+
+class TestStopDeadline:
+    """Every shipped stop deadline covers the service's worst-case shutdown (35 s).
+
+    On SIGTERM the service stops its session itself; at worst an acquisition
+    inside a power-only session: the drain, two aborts, then the hold's own
+    stop (``service_support.service_stop_worst_case_s``, from
+    service/stopping.py's constants at test time). Docker's 10 s default cut it
+    short, so the compose files give the monitoring service 35 s (the driver
+    overrides inherit it) and install-docker.sh's stops (the ``docker stop`` of
+    the ADR 0022 move, every ``up -d``) give it the same.
+    """
+
+    @pytest.mark.parametrize(("constant", "coefficient"), [
+        ("GRACEFUL_STOP_TIMEOUT_S", 1), ("STOP_POLL_INTERVAL_S", 1),
+        ("STOP_ESCALATION_TIMEOUT_S", 3), ("POWER_ONLY_STOP_TIMEOUT_S", 1),
+        ("GRACEFUL_STOP_MAX_S", 0)])
+    def test_the_worst_case_follows_service_stopping(self, monkeypatch, constant, coefficient):
+        # The drain plus one poll, three escalation timeouts (two aborts, then
+        # one after the hold's stop) and the hold's stop; not the drain's ceiling.
+        from service import stopping
+
+        before = service_stop_worst_case_s()
+        monkeypatch.setattr(stopping, constant, getattr(stopping, constant) + 1.0)
+        assert service_stop_worst_case_s() == pytest.approx(before + coefficient)
+
+    @pytest.mark.parametrize("name", DEADLINE_FILES)
+    def test_the_compose_files_give_the_service_35_s(self, name):
+        keys = _service_keys(DOCKER_DIR / name)
+        assert keys["stop_grace_period"] == [f"{STOP_S}s"]
+        assert _go_seconds(keys["stop_grace_period"][0]) >= service_stop_worst_case_s()
+        # SIGTERM first (Docker's default), which the service handles.
+        assert keys.get("stop_signal", ["SIGTERM"]) == ["SIGTERM"]
+
+    @pytest.mark.parametrize("name", [*DRIVER_OVERRIDES, PTP_FILE])
+    def test_the_overrides_leave_it_to_the_manifest(self, name):
+        # Inherited, never set or overridden (the PTP container's file is no
+        # driver override and sets none either: it defines its own service only).
+        lines = [line for line in (DOCKER_DIR / name).read_text().splitlines()
+                 if not line.lstrip().startswith("#")]
+        assert not [line for line in lines if "stop_grace_period" in line or "stop_signal" in line]
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize("names", [
+        (), (MV2_ALONE,), (MV2_BESIDE,), (MCP39F_ALONE,), (MCP39F_BESIDE,),
+        (MV2_ALONE, MCP39F_ALONE), (MV2_BESIDE, MCP39F_BESIDE), (PTP_FILE,),
+        (MV2_ALONE, MCP39F_ALONE, PTP_FILE), (MV2_BESIDE, MCP39F_BESIDE, PTP_FILE)],
+        ids=["manifest", "mv2", "mv2-beside", "mcp39f", "mcp39f-beside", "records",
+             "records-beside", "ptp", "records-ptp", "records-beside-ptp"])
+    def test_merged_every_deployment_keeps_it(self, tmp_path, names):
+        services = TestMcp39fOverrides._render(
+            tmp_path, *names, env={"ADECWATTS_PORT": PORT, "MCP39F_PORT": METER_PORT,
+                                   "MONITORING_PTP_STACK": "ptp-container"})
+        monitoring = services["monitoring"]
+        assert monitoring["stop_grace_period"] == f"{STOP_S}s"
+        assert _go_seconds(monitoring["stop_grace_period"]) >= service_stop_worst_case_s()
+        assert monitoring.get("stop_signal", "SIGTERM") == "SIGTERM"
+
+    @pytest.mark.usefixtures("compose_cli")
+    def test_rendered_the_source_manifest_keeps_it(self):
+        result = _compose_config(DOCKER_DIR, "docker-compose.yml")
+        assert _service(result)["stop_grace_period"] == f"{STOP_S}s"
+
+    @pytest.mark.parametrize(("args", "old", "stops"), [
+        ([], None, 0),
+        (["--ptp", "ptp-container"], "container", 1),
+        (["--ptp-only"], "container", 1),
+        (["--ptp", "ptp-container"], "host", 0),
+    ], ids=["fresh", "move-to-ptp-container", "ptp-only-over-container", "no-move"])
+    def test_the_installer_s_stops_give_it_35_s(self, tmp_path, args, old, stops):
+        deploy_dir = tmp_path / "deploy"
+        if old is not None:
+            _old_deployment(deploy_dir, old)
+        result, commands, _ = call(tmp_path, f"main {shlex.join(args)}",
+                                   {"MONITORING_DOCKER_DIR": str(deploy_dir)},
+                                   containers=[("monitoring-service", "running")])
+        assert result.returncode == 0, result.stderr
+        ups = [c for c in commands if c.startswith("docker compose -p ") and " up " in c]
+        docker_stops = [c for c in commands if c.startswith("docker stop ")]
+        assert (len(ups), len(docker_stops)) == (1, stops), commands
+        worst = service_stop_worst_case_s()
+        for command in ups + docker_stops:
+            words = shlex.split(command.rsplit(" [DRIVERS=", 1)[0])
+            name = "up" if command in ups else "stop"
+            verb = words.index(name)
+            ((position, seconds),) = _timeouts(command, name)
+            # The command's own option, not compose's or docker's global one.
+            assert position > verb, command
+            assert seconds == STOP_S and seconds >= worst, command
+
+    @pytest.mark.parametrize("value", ["5", "60", "", "35s"])
+    @pytest.mark.parametrize("args", [["--ptp", "ptp-container"], ["--ptp-only"]],
+                             ids=["move-to-ptp-container", "ptp-only-over-container"])
+    def test_the_environment_sets_no_other_deadline(self, tmp_path, args, value):
+        # 35 s is the installer's own value, no setting: STOP_TIMEOUT_S in the
+        # environment (any value, empty) changes neither the stop nor the up.
+        deploy_dir = tmp_path / "deploy"
+        _old_deployment(deploy_dir, "container")
+        result, commands, _ = call(tmp_path, f"main {shlex.join(args)}",
+                                   {"MONITORING_DOCKER_DIR": str(deploy_dir),
+                                    "STOP_TIMEOUT_S": value},
+                                   containers=[("monitoring-service", "running")])
+        assert result.returncode == 0, result.stderr
+        assert [c for c in commands if c.startswith("docker stop ")] == [
+            f"docker stop -t {STOP_S} monitoring-service [DRIVERS=ppk2]"]
+        ups = [c for c in commands if c.startswith("docker compose -p ") and " up " in c]
+        assert len(ups) == 1 and f" {UP} [DRIVERS=ppk2]" in ups[0], ups
+
+    @pytest.mark.parametrize(("command", "verb", "found"), [
+        ("docker stop -t 35 c [DRIVERS=x]", "stop", [(2, 35)]),
+        ("docker stop --timeout 35 c", "stop", [(2, 35)]),
+        ("docker stop --time 35 c", "stop", [(2, 35)]),
+        ("docker stop --timeout=35 c", "stop", [(2, 35)]),
+        ("docker stop -t35 c", "stop", [(2, 35)]),
+        ("docker stop -t=35 c", "stop", [(2, 35)]),
+        ("docker stop c -t 35", "stop", [(3, 35)]),
+        ("docker stop -t 35000 c", "stop", [(2, 35000)]),
+        ("docker stop c", "stop", []),
+        ("docker compose -p m -f a up -d --remove-orphans -t 35", "up", [(9, 35)]),
+        ("docker compose -p m -f a up -t 35 -d --remove-orphans", "up", [(7, 35)]),
+        ("docker compose -p m -f a up -d --timeout=35", "up", [(8, 35)]),
+        # Not up's: no --time, and --wait-timeout is another option.
+        ("docker compose -p m up -d --time 35", "up", []),
+        ("docker compose -p m up -d --wait-timeout 35", "up", []),
+        ("docker compose -p m up -d -t 35 -t 10", "up", [(6, 35), (8, 10)]),
+    ])
+    def test_the_timeout_reader(self, command, verb, found):
+        assert _timeouts(command, verb) == found
+
+    @pytest.mark.parametrize("command", [
+        "docker stop -t 35s c", "docker stop --timeout=35.0 c", "docker stop -t 035 c",
+        "docker stop -t -35 c", "docker stop -t c", "docker stop c -t",
+        "docker compose up -d -t=", "docker compose up -d --timeout 0x23"])
+    def test_the_timeout_reader_refuses_what_is_not_whole_seconds(self, command):
+        verb = "up" if " up " in command else "stop"
+        with pytest.raises(ValueError, match="not whole seconds"):
+            _timeouts(command, verb)

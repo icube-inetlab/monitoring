@@ -27,6 +27,11 @@ services:
     container_name: ${MONITORING_CONTAINER:-monitoring-service}
     network_mode: host
     init: true
+    # docker stop / compose down: SIGTERM, then SIGKILL after this. The service's
+    # own shutdown can take about 30 s (an acquisition inside a power-only
+    # session: service/stopping.py's drain and escalation steps); Docker's 10 s
+    # default would kill it mid-flush, before the DUT is powered off.
+    stop_grace_period: 35s
     privileged: true
     # Minimal alternative to `privileged: true` (comment privileged out first;
     # keep the devices the host has):

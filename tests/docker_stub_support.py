@@ -19,7 +19,8 @@ container inspect``) answer from a fake container table, as the real CLI does
   every daemon call then.
 
 ``stop``, ``kill`` and ``rm`` also update the table (a stopped container is
-``exited``, a removed one gone). Every call is appended to a log as ``docker
+``exited``, a removed one gone; the value of ``stop``'s ``-t``/``--timeout``
+and ``-s``/``--signal``, and of ``kill``'s ``-s``, names no container). Every call is appended to a log as ``docker
 <args>``. Any other call prints ``+ docker <args> [DRIVERS=<its DRIVERS>]``
 (``other: "print"``, the installers' trace) or fails (``other: "fail"``).
 """
@@ -235,8 +236,20 @@ def inspect(rest, container_cmd):
     sys.exit(status)
 
 
+# The options of stop and kill that take a value (``-t 35``): never a name.
+VALUED = {"stop": ("-t", "--timeout", "--time", "-s", "--signal"),
+          "kill": ("-s", "--signal")}
+
+
 def change(command, rest):
-    names = [arg for arg in rest if not arg.startswith("-")]
+    names = []
+    i = 0
+    while i < len(rest):
+        if rest[i] in VALUED.get(command, ()):
+            i += 1
+        elif not rest[i].startswith("-"):
+            names.append(rest[i])
+        i += 1
     rows = table()
     if command in ("stop", "kill"):
         rows = [(name, "exited" if name in names else state) for name, state in rows]
