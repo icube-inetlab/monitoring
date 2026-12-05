@@ -102,7 +102,8 @@ class TestMissingShellcheck:
         assert (result, message) == ("skipped", "shellcheck not installed")
 
     @pytest.mark.usefixtures("without_shellcheck")
-    @pytest.mark.parametrize("ci", ["true", "1"])
+    # "false" is CI too (ci_support's rule, which shellcheck_support shares).
+    @pytest.mark.parametrize("ci", ["true", "false", "1"])
     def test_in_ci_it_fails_naming_the_ci_job(self, monkeypatch, tmp_path, ci):
         monkeypatch.setenv("CI", ci)
         result, message = outcome(lambda: shellcheck_at_error_level(tmp_path / "x.sh"))

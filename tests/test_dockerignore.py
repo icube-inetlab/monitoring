@@ -29,6 +29,8 @@ from pathlib import Path
 
 import pytest
 
+from ci_support import skip_unless_ci
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCKERIGNORE = REPO_ROOT / ".dockerignore"
 DOCKERFILES = [REPO_ROOT / "docker" / "Dockerfile", REPO_ROOT / "tests" / "install" / "Dockerfile"]
@@ -350,13 +352,15 @@ def _git(*args: str) -> subprocess.CompletedProcess:
 
 
 def _tracked_files() -> list[str]:
+    # Both prerequisites follow ci_support's rule: skipped without them, but
+    # failed in CI, whose pytest job has git and a real checkout.
     if shutil.which("git") is None:
-        pytest.skip("git not available")
+        skip_unless_ci("git not available")
     # An extracted archive has no .git; one extracted inside another working
-    # tree (a home under git) would answer for that tree: both skip.
+    # tree (a home under git) would answer for that tree: neither is this root.
     top = _git("rev-parse", "--show-toplevel")
     if top.returncode != 0 or Path(top.stdout.strip()).resolve() != REPO_ROOT:
-        pytest.skip(f"not a git checkout of {REPO_ROOT}: {top.stderr.strip()}")
+        skip_unless_ci(f"not a git checkout of {REPO_ROOT}: {top.stderr.strip()}")
     result = _git("ls-files", "--recurse-submodules", "-z")
     assert result.returncode == 0, result.stderr
     return [path for path in result.stdout.split("\0") if path]
@@ -375,3 +379,136 @@ class TestTrackedFiles:
     def test_no_tracked_file_is_a_local_one(self):
         # The globs target untracked files only: none of their names is tracked.
         assert [path for path in _tracked_files() if _local_only(path)] == []
+
+
+# --- the tracked-file check's prerequisites (ci_support's rule) ---------------
+
+IN_CI = ": required in CI (CI is set), the pytest job of .github/workflows/ci.yml provides it"
+
+
+def _set_ci(monkeypatch, ci: str | None) -> None:
+    if ci is None:
+        monkeypatch.delenv("CI", raising=False)
+    else:
+        monkeypatch.setenv("CI", ci)
+
+
+def _ci_failure() -> str:
+    """The message ``_tracked_files`` fails with; a skip there fails this test
+    (``pytest.raises(pytest.fail.Exception)`` would let it skip the test)."""
+    try:
+        _tracked_files()
+    except pytest.skip.Exception as skipped:
+        pytest.fail(f"skipped instead of failing in CI: {skipped}")
+    except pytest.xfail.Exception as xfailed:
+        # A subclass of pytest.fail.Exception (pytest 9), yet it never fails the run.
+        pytest.fail(f"xfailed instead of failing in CI: {xfailed}")
+    except pytest.fail.Exception as failed:
+        assert failed.pytrace is False
+        return str(failed)
+    pytest.fail("ran instead of failing in CI")
+
+
+def _git_at(directory: Path, *args: str) -> None:
+    """Run git in ``directory`` (bounded, ``GIT_*`` dropped); it must succeed."""
+    if shutil.which("git") is None:
+        skip_unless_ci("git not available")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    # Not the user's own git config either (a global excludes file would make
+    # `git add` refuse a fixture file).
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    result = subprocess.run(["git", "-c", "safe.directory=*", "-C", str(directory), *args],
+                            capture_output=True, text=True, timeout=60, env=env)
+    assert result.returncode == 0, result.stderr
+
+
+def _checkout(directory: Path) -> Path:
+    """A git work tree at ``directory`` with two files in its index."""
+    (directory / "sub").mkdir(parents=True)
+    (directory / "a.txt").write_text("a\n")
+    (directory / "sub" / "b.txt").write_text("b\n")
+    _git_at(directory, "init", "-q")
+    _git_at(directory, "add", "a.txt", "sub/b.txt")
+    return directory
+
+
+class TestTrackedFilesPrerequisites:
+    """``_tracked_files`` without git or outside a checkout of REPO_ROOT, CI or not.
+
+    Real conditions: a PATH with no git on it, a directory no git tree holds,
+    a directory inside another tree's checkout; REPO_ROOT pointed at them.
+    """
+
+    @pytest.fixture
+    def no_git_on_path(self, monkeypatch, tmp_path):
+        empty = tmp_path / "bin"
+        empty.mkdir()
+        monkeypatch.setenv("PATH", str(empty))
+        assert shutil.which("git") is None
+
+    @pytest.fixture
+    def plain_directory(self, monkeypatch, tmp_path):
+        # A directory no work tree holds (an extracted archive); were tmp_path
+        # inside one, git would resolve that tree, still not this root.
+        root = (tmp_path / "extracted").resolve()
+        root.mkdir()
+        monkeypatch.setitem(globals(), "REPO_ROOT", root)
+        # The suite run from inside the archive, as it usually is: git's failure
+        # must count even where its empty answer would resolve to the root.
+        monkeypatch.chdir(root)
+        return root
+
+    @pytest.fixture
+    def nested_directory(self, monkeypatch, tmp_path):
+        # An archive extracted inside another tree's checkout (a home under git).
+        outer = _checkout((tmp_path / "home").resolve())
+        root = outer / "extracted"
+        root.mkdir()
+        (root / "pyproject.toml").write_text("")
+        monkeypatch.setitem(globals(), "REPO_ROOT", root)
+        return root
+
+    @pytest.mark.parametrize("ci", [None, ""])
+    def test_without_git_it_skips_outside_ci(self, monkeypatch, no_git_on_path, ci):
+        _set_ci(monkeypatch, ci)
+        with pytest.raises(pytest.skip.Exception) as skipped:
+            _tracked_files()
+        assert str(skipped.value) == "git not available"
+
+    @pytest.mark.parametrize("ci", ["true", "false", "1"])
+    def test_without_git_it_fails_in_ci(self, monkeypatch, no_git_on_path, ci):
+        _set_ci(monkeypatch, ci)
+        assert _ci_failure() == "git not available" + IN_CI
+
+    @pytest.mark.parametrize("where", ["plain_directory", "nested_directory"])
+    @pytest.mark.parametrize("ci", [None, ""])
+    def test_outside_a_checkout_of_the_root_it_skips_outside_ci(self, request, monkeypatch,
+                                                                 where, ci):
+        root = request.getfixturevalue(where)
+        _set_ci(monkeypatch, ci)
+        with pytest.raises(pytest.skip.Exception) as skipped:
+            _tracked_files()
+        assert str(skipped.value).startswith(f"not a git checkout of {root}: ")
+        assert not str(skipped.value).endswith(IN_CI)
+
+    @pytest.mark.parametrize("where", ["plain_directory", "nested_directory"])
+    @pytest.mark.parametrize("ci", ["true", "false", "1"])
+    def test_outside_a_checkout_of_the_root_it_fails_in_ci(self, request, monkeypatch,
+                                                           where, ci):
+        root = request.getfixturevalue(where)
+        _set_ci(monkeypatch, ci)
+        message = _ci_failure()
+        assert message.startswith(f"not a git checkout of {root}: ")
+        assert message.endswith(IN_CI)
+
+    @pytest.mark.parametrize("nested", [False, True], ids=["alone", "inside-another-checkout"])
+    @pytest.mark.parametrize("ci", [None, "", "true", "false"])
+    def test_a_checkout_of_the_root_proceeds_in_ci_or_not(self, monkeypatch, tmp_path,
+                                                          nested, ci):
+        base = tmp_path.resolve()
+        if nested:
+            base = _checkout(base / "home")
+        root = _checkout(base / "monitoring")
+        monkeypatch.setitem(globals(), "REPO_ROOT", root)
+        _set_ci(monkeypatch, ci)
+        assert sorted(_tracked_files()) == ["a.txt", "sub/b.txt"]

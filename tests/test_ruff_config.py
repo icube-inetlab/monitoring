@@ -19,8 +19,8 @@ contents, a ``.git`` directory at the top (ruff honors .gitignore files only
 inside a git repository, and none above it), and the files ruff then chooses
 to lint (``--show-files``) with their tracked contents. They skip without
 ruff, outside a git checkout of this repository or with a driver submodule not
-checked out, except in CI (``CI`` set and not empty, as for shellcheck): the
-pytest job of .github/workflows/ci.yml has all three, so there they fail.
+checked out, except in CI (``CI`` set and not empty, ``ci_support``'s rule):
+the pytest job of .github/workflows/ci.yml has all three, so there they fail.
 """
 
 from __future__ import annotations
@@ -33,6 +33,8 @@ import tomllib
 from pathlib import Path
 
 import pytest
+
+from ci_support import skip_unless_ci
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 # The driver submodules the project has at least; .gitmodules may list more.
@@ -50,14 +52,6 @@ UNSORTED = "import sys\nimport os\n"
 DISCOVERY_FILES = {"pyproject.toml", "ruff.toml", ".ruff.toml", ".gitignore", ".ignore"}
 
 
-def _skip_unless_ci(reason: str) -> None:
-    # A missing tool or checkout in CI is a broken run, not a reason to skip.
-    if os.environ.get("CI"):
-        pytest.fail(f"{reason}: required in CI (CI is set), the pytest job of "
-                    ".github/workflows/ci.yml provides it", pytrace=False)
-    pytest.skip(reason)
-
-
 def _git(*args: str) -> subprocess.CompletedProcess:
     # GIT_DIR and the like (set when a git hook runs the suite) would point
     # elsewhere than REPO_ROOT: dropped.
@@ -69,7 +63,7 @@ def _git(*args: str) -> subprocess.CompletedProcess:
 def _submodule_paths() -> list[str]:
     """Every submodule ``path`` of .gitmodules, in file order, as git reads it."""
     if shutil.which("git") is None:
-        _skip_unless_ci("git not available")
+        skip_unless_ci("git not available")
     result = _git("config", "--file", str(REPO_ROOT / ".gitmodules"), "-z",
                   "--get-regexp", r"^submodule\..*\.path$")
     # Exit 1 without output: no path at all (the known drivers' check fails).
@@ -84,31 +78,12 @@ def _ruff_config() -> dict:
 
 def _require_checkout() -> None:
     if shutil.which("git") is None:
-        _skip_unless_ci("git not available")
+        skip_unless_ci("git not available")
     # An extracted archive has no .git; one extracted inside another working
     # tree (a home under git) would answer for that tree: both skip.
     top = _git("rev-parse", "--show-toplevel")
     if top.returncode != 0 or Path(top.stdout.strip()).resolve() != REPO_ROOT:
-        _skip_unless_ci(f"not a git checkout of {REPO_ROOT}: {top.stderr.strip()}")
-
-
-class TestCiRule:
-    def test_in_ci_a_missing_requirement_fails(self, monkeypatch):
-        monkeypatch.setenv("CI", "true")
-        with pytest.raises(pytest.fail.Exception) as failed:
-            _skip_unless_ci("git not available")
-        assert str(failed.value) == ("git not available: required in CI (CI is set), the pytest "
-                                     "job of .github/workflows/ci.yml provides it")
-
-    @pytest.mark.parametrize("ci", [None, ""])
-    def test_elsewhere_a_missing_requirement_skips(self, monkeypatch, ci):
-        if ci is None:
-            monkeypatch.delenv("CI", raising=False)
-        else:
-            monkeypatch.setenv("CI", ci)
-        with pytest.raises(pytest.skip.Exception) as skipped:
-            _skip_unless_ci("git not available")
-        assert str(skipped.value) == "git not available"
+        skip_unless_ci(f"not a git checkout of {REPO_ROOT}: {top.stderr.strip()}")
 
 
 def _gitlinks() -> set[str]:
@@ -159,7 +134,7 @@ def _ruff_binary() -> str:
         # (RuffNotFound is a FileNotFoundError): the one on PATH, if any.
         found = shutil.which("ruff")
         if found is None:
-            _skip_unless_ci("ruff not available (the dev group)")
+            skip_unless_ci("ruff not available (the dev group)")
         return found
 
 
@@ -191,8 +166,8 @@ def _require_drivers_checked_out() -> None:
     tracked = _tracked(with_submodules=True)
     for link in sorted(_gitlinks()):
         if not any(name.startswith(f"{link}/") for name in tracked):
-            _skip_unless_ci(f"driver submodule {link} not checked out "
-                            "(git submodule update --init)")
+            skip_unless_ci(f"driver submodule {link} not checked out "
+                           "(git submodule update --init)")
 
 
 def _lint_copy(dest: Path, with_submodules: bool) -> list[dict]:
