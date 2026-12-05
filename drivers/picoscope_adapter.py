@@ -166,7 +166,7 @@ class PicoScopeDriver:
         """Return every connected unit no other process holds, each one identified.
 
         Each unit is opened, read and closed in the helper process: about 1 s to
-        enumerate, then 3 s per unit (ADR 0013, S9 addendum).
+        enumerate, then 3 s per unit (ADR 0013, addendum A1).
 
         Raises:
             UnsupportedModelError: a unit's variant is not in the model table.

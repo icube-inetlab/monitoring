@@ -380,7 +380,7 @@ class TestPicoscopeInstallStates:
         assert self._list(capsys) == [self.PPK2, "picoscope: usable", self.ADECWATTS, self.MCP39F]
         # It only measures, so the options it cannot honour are refused (ADR 0013, 2.3).
         assert registry.load_driver("picoscope").capabilities == MEASURE_ONLY
-        # Loaded by the helper, never here (ADR 0013, S9 addendum).
+        # Loaded by the helper, never here (ADR 0013, addendum A1).
         assert int((tmp_path / "picosdk" / "loaded_by").read_text()) != os.getpid()
         assert "picosdk.ps2000a" not in sys.modules
 
