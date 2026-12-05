@@ -602,6 +602,11 @@ install_testptp() (
     fi
     case "${status}" in
         2[0-9][0-9]) ;;
+        408|429|500|502|503|504)
+            # curl 8.14 exits 0 after a --fail error it gives up retrying (a
+            # Retry-After beyond --retry-max-time): the status tells it apart.
+            echo "[ERROR] testptp transient download failure; retry count or time budget exhausted (ref: ${TESTPTP_REF}, URL: ${url}, HTTP: ${http}, curl exit: ${curl_rc})." >&2
+            return 1 ;;
         *)
             echo "[ERROR] testptp download failure: expected final HTTP 2xx (ref: ${TESTPTP_REF}, URL: ${url}, HTTP: ${http}, curl exit: ${curl_rc})." >&2
             return 1 ;;

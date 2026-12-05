@@ -100,7 +100,12 @@ if name == "curl":
         for option in ("--retry-max-time", "--max-time"):
             if option in args:
                 args[args.index(option) + 1] = "1"
-    sys.exit(subprocess.run([os.environ["REAL_CURL"], *args], timeout=8).returncode)
+    returncode = subprocess.run([os.environ["REAL_CURL"], *args], timeout=8).returncode
+    # Curl 8.14.1 (Debian 13) exits 0 after printing error 22 when it gives up
+    # retrying; emulate it on any curl, only where a test asks.
+    if os.environ.get("EXIT_22_AS_0") and returncode == 22:
+        returncode = 0
+    sys.exit(returncode)
 if name == "gcc":
     if os.environ.get("GCC_EXIT"):
         sys.exit(int(os.environ["GCC_EXIT"]))
@@ -222,11 +227,58 @@ def test_real_curl_exhausts_three_retries_and_preserves_helper(fetch):
         "[ERROR] testptp transient download failure; retry count or time budget exhausted (")
 
 
-def test_long_retry_after_is_bounded_without_ignoring_server_policy(fetch):
+TRANSIENT = "[ERROR] testptp transient download failure; retry count or time budget exhausted ("
+NOT_2XX = "[ERROR] testptp download failure: expected final HTTP 2xx ("
+
+
+def only_diagnostic(result):
+    diagnostic, = [line for line in result.stderr.splitlines()
+                   if line.startswith("[ERROR] testptp ")]
+    return diagnostic
+
+
+def assert_diagnostic_names(diagnostic, *, ref, http, code):
+    """The ERROR line itself, not the INFO line before it, names every fact."""
+    assert f"ref: {ref}," in diagnostic, diagnostic
+    assert f"URL: {SOURCE_URL.format(ref)}," in diagnostic, diagnostic
+    assert f"HTTP: {http}," in diagnostic, diagnostic
+    assert f"curl exit: {code})" in diagnostic, diagnostic
+
+
+def test_long_retry_after_is_bounded_without_ignoring_server_policy(fetch, tmp_path):
     with responses([(503, {"Retry-After": "3600"}, b"busy")]) as (url, requests):
         result, calls, target = fetch(server=url, BOUND_RETRY="1")
+        assert requests == ["/testptp.c"]
+        # curl versions differ on the exit code once they give up retrying a
+        # Retry-After beyond the budget (22 on some, 0 on others): ask the same
+        # real curl the same request, as the stub forwarded it.
+        probe = [url if arg.startswith("https://raw.githubusercontent.com/") else arg
+                 for arg in curl_args(calls)]
+        for option in ("--retry-max-time", "--max-time"):
+            probe[probe.index(option) + 1] = "1"
+        probe[probe.index("--output") + 1] = str(tmp_path / "probe.c")
+        expected = subprocess.run([shutil.which("curl"), *probe], capture_output=True,
+                                  text=True, timeout=8)
+        assert requests == ["/testptp.c"] * 2, "the probe must be one request too"
+    assert expected.stdout == "503", expected.stdout + expected.stderr
+    # The two known behaviors (curl 8.5.0: 22, curl 8.14.1: 0); anything else
+    # means the probe failed on its own (bad option, timeout), not on the 503.
+    assert expected.returncode in (0, 22), expected.stderr
+    assert_failure(result, calls, target, status="503", code=expected.returncode)
+    diagnostic = only_diagnostic(result)
+    assert diagnostic.startswith(TRANSIENT), result.stderr
+    assert_diagnostic_names(diagnostic, ref="master", http="503", code=expected.returncode)
+
+
+def test_real_curl_giving_up_with_exit_0_is_still_transient(fetch):
+    """Curl 8.14's exit 0 after error 22 on a real 503 response, on any curl."""
+    with responses([(503, {"Retry-After": "3600"}, b"busy")]) as (url, requests):
+        result, calls, target = fetch(server=url, BOUND_RETRY="1", EXIT_22_AS_0="1")
     assert requests == ["/testptp.c"]
-    assert_failure(result, calls, target, status="503", code=22)
+    assert_failure(result, calls, target, status="503", code=0)
+    diagnostic = only_diagnostic(result)
+    assert diagnostic.startswith(TRANSIENT), diagnostic
+    assert_diagnostic_names(diagnostic, ref="master", http="503", code=0)
 
 
 def test_permanent_http_error_is_not_retried(fetch):
@@ -299,6 +351,62 @@ def test_final_http_status_checks_entire_2xx_range(fetch, status):
         assert [name for name, _ in calls].count("gcc") == 1
     else:
         assert_failure(result, calls, target, status=status, code=0)
+
+
+TRANSIENT_STATUSES = ["408", "429", "500", "502", "503", "504"]
+
+
+@pytest.mark.parametrize("code", ["0", "22"])
+@pytest.mark.parametrize("status", TRANSIENT_STATUSES)
+def test_transient_final_status_is_transient_whatever_curl_exit(fetch, status, code):
+    """Some curl versions exit 0 after a --fail error they stop retrying."""
+    ref = "maintainer/transient-check"
+    result, calls, target = fetch(ref=ref, CURL_EXIT=code, CURL_HTTP=status,
+                                 CURL_BODY=SOURCE.decode())
+    assert_failure(result, calls, target, status=status, code=code, ref=ref)
+    diagnostic = only_diagnostic(result)
+    assert diagnostic.startswith(TRANSIENT), diagnostic
+    assert f"HTTP: {status}," in diagnostic
+    assert f"curl exit: {code})" in diagnostic
+    assert_diagnostic_names(diagnostic, ref=ref, http=status, code=code)
+
+
+# Neighbors of the six transient statuses (407/409, 501/505) and other classes.
+@pytest.mark.parametrize("status", ["301", "400", "403", "404", "407", "409", "501", "505",
+                                    "522"])
+def test_other_non_2xx_with_curl_exit_0_is_a_plain_download_failure(fetch, status):
+    ref = "v6.1"
+    result, calls, target = fetch(ref=ref, CURL_EXIT="0", CURL_HTTP=status,
+                                 CURL_BODY=SOURCE.decode())
+    assert_failure(result, calls, target, status=status, code=0, ref=ref)
+    diagnostic = only_diagnostic(result)
+    assert diagnostic.startswith(NOT_2XX), diagnostic
+    assert f"HTTP: {status}," in diagnostic
+    assert "curl exit: 0)" in diagnostic
+    assert "exhaust" not in (result.stdout + result.stderr).lower()
+    assert_diagnostic_names(diagnostic, ref=ref, http=status, code=0)
+
+
+@pytest.mark.parametrize("written", ["000", ""])
+def test_curl_exit_0_without_http_response_is_not_transient(fetch, written):
+    """No final status at all is a non-2xx, never a retry exhaustion."""
+    ref = "v6.1"
+    result, calls, target = fetch(ref=ref, CURL_EXIT="0", CURL_HTTP=written,
+                                 CURL_BODY=SOURCE.decode())
+    assert_failure(result, calls, target, status="no HTTP response", code=0, ref=ref)
+    diagnostic = only_diagnostic(result)
+    assert diagnostic.startswith(NOT_2XX), diagnostic
+    assert "exhaust" not in (result.stdout + result.stderr).lower()
+    assert_diagnostic_names(diagnostic, ref=ref, http="no HTTP response", code=0)
+
+
+def test_curl_exit_0_with_200_and_body_still_installs(fetch):
+    result, calls, target = fetch(CURL_EXIT="0", CURL_HTTP="200", CURL_BODY=SOURCE.decode())
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert target.read_bytes() == b"new helper\n"
+    assert target.stat().st_mode & 0o777 == 0o755
+    assert [name for name, _ in calls].count("gcc") == 1
+    assert "[ERROR]" not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(("signum", "exit_code"), [(2, 130), (15, 143)])
