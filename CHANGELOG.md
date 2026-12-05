@@ -1,12 +1,15 @@
 # Changelog
 
-Notable changes, newest first. No release is tagged yet (`pyproject.toml` says
-0.1.0). Each entry names its decision record in [docs/adr/](docs/adr/README.md);
+Notable changes, newest first. A `v*` tag on a commit of `main` that passed CI
+there makes a release, a pre-release when the tag holds a hyphen (ADR 0025).
+Entries name their decision records in [docs/adr/](docs/adr/README.md);
 `git log` holds the history since the publication. The commits and the
 `legacy/*` branches cited below belong to the development history before it,
 kept in the laboratory's internal repository.
 
 ## Unreleased
+
+## 0.1.0 (2026-12-05)
 
 ### The repositories move to GitHub
 
@@ -18,8 +21,8 @@ Changed:
   keep their relative URLs.
 - The documentation links the drivers' documents by their GitHub URLs, and
   `monitoring.run` downloads from the latest GitHub release when it carries one.
-- The public history starts from a fresh root commit; the commits and branches
-  the documents cite belong to the development history before it (ADR 0025).
+- The public history starts from a fresh root commit; the development commits
+  and branches the documents cite belong to the history before it (ADR 0025).
 - The PPK2 driver is a fork of IRNAS/ppk2-api-python whose history replays
   each dated revision of the driver on the upstream commit it was copied from;
   its README lists the changes by month (ADR 0025, ADR 0002's phase 2).
@@ -68,12 +71,12 @@ Fixed:
 ### MCP39F511N accumulation interval N (ADR 0024)
 
 Changed:
-- The `mcp39f` driver is pinned at `15c7821`: a run's `-s` (the service's
+- The `mcp39f` driver was pinned at `15c7821`: a run's `-s` (the service's
   `samples`), now 1 to 50, picks the chip's accumulation interval N (1-3:
-  N=4, today's 320 ms results; 26-50 and none: N=0, one result per line
-  cycle, about 50 per second). The run's start writes N when the chip holds
-  another (one allowlisted volatile register, read back); `open` and
-  `--check` never write and refuse a chip N outside 0..4.
+  N=4, one result every 320 ms at 50 Hz; 26-50 and none: N=0, one result
+  per line cycle, about 50 per second). The run's start writes N when the
+  chip holds another (one allowlisted volatile register, read back); `open`
+  and `--check` never write and refuse a chip N outside 0..4.
 - `start_workers` starts a records device before forking its workers, so
   both inherit what its start set (ADR 0024 A2).
 - A chip found mid-run at an N outside 0..4 ends the run with
@@ -100,12 +103,13 @@ Fixed:
 Added:
 - Fourth opt-in driver `mcp39f`, submodule and pyserial extra; required
   TOML resolutions, named devices, neutral configuration/channel options.
-- Records adapter for host-clock legacy/rich output, about 3.125 results/s;
-  optional 1..3 rows/s per series. No DUT power control or PPS/PTP.
+- Records adapter for host-clock legacy/rich output: at registration about
+  3.125 results/s (N=4 at 50 Hz) and optional 1..3 rows/s per series; ADR 0024
+  later made N selectable and `-s` 1 to 50. No DUT power control or PPS/PTP.
 - MCP39F suite in the default tier; real hardware behind `--run-mcp39f`.
-- Bare-metal installer map, explicit Docker deployment refusal and a warning
-  that the TCP installer does not manage `MONITORING_MCP39F_CONFIG` yet.
-  Deployment variables, device mapping and wizard support remain deferred.
+- At registration: a bare-metal installer map only (Docker deployment refused,
+  `MONITORING_MCP39F_CONFIG` not managed by the TCP installer); deployment and
+  wizard support came later in this release (the entries above).
 
 Validated on hardware through monitoring
 ([docs/hardware-validation.md](docs/hardware-validation.md)).
@@ -193,7 +197,7 @@ Changed:
   kept) until edited on its own; the Docker Change/Keep screen lists its six
   settings with their values; the MV2's TOML screen offers an existing TOML or
   saving the bundled example to a persistent path, never overwriting; the
-  welcome screen names the three drivers.
+  welcome screen names the supported drivers.
 
 Fixed:
 - `install.sh` fetches `testptp.c` with bounded retries and timeouts, checks
@@ -241,14 +245,14 @@ Added:
 - The Adecwatts MV2 / 6I mains wattmeter (`--driver adecwatts`, submodule
   `adecwatts/`, extra `adecwatts`): voltage, current and power per channel, one
   value per mains half-cycle, host-clock timestamps; its TOML through
-  `--adecwatts-config`, its channels through `--adecwatts-channels`.
+  `--driver-config`, its channels through `--channels` (ADR 0023's names).
 - Records drivers: a driver that timestamps and formats its own lines
   (`DriverEntry.pipeline`, `RecordDriver`, `RecordDevice`,
   `data_collector_records`); `--format legacy|rich`, rich being one JSON
   record per line.
 - The service: `format` and `channels` in `start`, the node's TOML from
   `MONITORING_ADECWATTS_CONFIG`; `client_example --format
-  --adecwatts-channels`; `install-docker.sh` with `ADECWATTS_CONFIG` and
+  --channels`; `install-docker.sh` with `ADECWATTS_CONFIG` and
   `ADECWATTS_PORT`, and its compose overrides; the wizard offers `adecwatts`.
 
 Changed:
