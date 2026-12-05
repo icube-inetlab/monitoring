@@ -272,8 +272,8 @@ def data_collector(file_value: str | None, samples_per_sec: int, device: Device,
                 logger.debug(f"{labeller.label} - PPS count: {pps_detector.ppscount} - Average {len(one_sec_samples)} samples: {mean(one_sec_samples)/MICROAMPS_PER_MILLIAMP:.2f}mA")
 
             rows = average_second_rows(one_sec_samples, samples_per_sec)
-            # The closing period's label; None before the anchor and for a
-            # period that spans a missed edge.
+            # The closing period's label; None before the anchor, for a period
+            # that spans a missed edge and for one off its nominal length.
             label = labeller.close_period(len(one_sec_samples))
 
             if label is not None:

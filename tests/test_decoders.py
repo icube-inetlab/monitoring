@@ -12,6 +12,7 @@ import logging
 import pytest
 
 from data_collector.decoders import (
+    PERIOD_TOLERANCE,
     TIMESTAMP_FRAME_BITS,
     PpsDetector,
     SecondLabeller,
@@ -396,3 +397,374 @@ class TestSecondLabeller:
         assert [m for m in caplog.messages if m.startswith("labels resynced")] == [
             f"labels resynced by +5 s from second {self.T + 9}: "
             f"3 consecutive on-time frames agree"]
+
+
+class TestPeriodOffItsLength:
+    """A period off its nominal length is not one second's rows (ADR 0015 amendment 4).
+
+    A spurious edge splits a second into short periods, and a gap short of two
+    periods rounds to one: once anchored, a period more than 0.5 % off the
+    nominal length (500 samples at 100 000) is dropped with one ERROR, its
+    samples still counting toward the later labels, and it resets the resync
+    streak. A missed edge keeps its own error only, and counts toward a resync
+    as before; frames are judged as before; nothing changes before the anchor.
+    When the dropped period is the anchor's own (the reference period), the
+    anchor is dropped too and the next on-time frame anchors again.
+    """
+
+    T = 1_800_000_000
+    OFF = "PPS period off its length"
+    UNANCHORED = "the anchor's period is off its length: waiting for another on-time Unix time frame"
+
+    def anchored(self, nominal_period=100_000):
+        """A labeller anchored on second T, its first edge passed (T is the reference period)."""
+        labeller = SecondLabeller(nominal_period=nominal_period)
+        assert labeller.close_period(nominal_period * 2 // 5) is None  # partial first period
+        labeller.frame(self.T, self.T + 0.32)
+        assert labeller.label == self.T
+        return labeller
+
+    def primed(self, nominal_period=100_000):
+        """Anchored on T and T written: the current period T+1 is not the reference one."""
+        labeller = self.anchored(nominal_period)
+        assert labeller.close_period(nominal_period) == self.T
+        labeller.frame(self.T + 1, self.T + 1.32)
+        return labeller
+
+    @staticmethod
+    def errors(caplog):
+        return [(r.levelno, r.getMessage()) for r in caplog.records
+                if r.getMessage().startswith(TestPeriodOffItsLength.OFF)]
+
+    def test_the_tolerance_is_half_a_percent(self):
+        assert PERIOD_TOLERANCE == 0.005
+
+    @pytest.mark.parametrize("n", [99_500, 100_500, 99_996, 100_004, 99_759, 100_089, 100_000])
+    @pytest.mark.parametrize("reference", [True, False], ids=["anchors-period", "later-period"])
+    def test_a_period_within_500_samples_is_written(self, caplog, n, reference):
+        # The anchor's own period and any later one share the bound.
+        labeller = self.anchored() if reference else self.primed()
+        closing = self.T if reference else self.T + 1
+        with caplog.at_level(logging.DEBUG, logger="Data collector"):
+            assert labeller.close_period(n) == closing
+        assert labeller.label == closing + 1
+        assert self.errors(caplog) == []
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    # The label after the dropped period, from T's edge: 100 000 + n samples,
+    # rounded to whole periods (1 000 rounds to one, 50 000 half-way to two).
+    @pytest.mark.parametrize(("n", "next_label"), [
+        (99_499, 2), (100_501, 2), (99_000, 2), (101_000, 2), (50_000, 2), (1_000, 1),
+        (130_000, 2), (149_999, 2)])
+    def test_a_period_further_off_is_dropped_with_one_error(self, caplog, n, next_label):
+        labeller = self.primed()
+        with caplog.at_level(logging.DEBUG, logger="Data collector"):
+            assert labeller.close_period(n) is None
+        assert self.errors(caplog) == [(logging.ERROR, (
+            f"PPS period off its length: {n} samples, not 100000 +- 500; "
+            f"second {self.T + 1} dropped"))]
+        # Nothing else is reported: the period held its confirming frame, and
+        # it is not the anchor's own.
+        assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+            self.errors(caplog)[0][1]]
+        assert not [m for m in caplog.messages if m.startswith("missed PPS edge")]
+        # Labels still count from the anchor's edge.
+        assert labeller.label == self.T + next_label
+
+    # Periods after the anchor, and the labels written: offsets from T, or None.
+    @pytest.mark.parametrize(("periods", "expected"), [
+        # A second split by a spurious edge near each end and mid-period.
+        ([100_000, 1_000, 99_000, 100_000, 100_000], [0, None, None, 2, 3]),
+        ([100_000, 49_000, 51_000, 100_000, 100_000], [0, None, None, 2, 3]),
+        ([100_000, 51_000, 49_000, 100_000, 100_000], [0, None, None, 2, 3]),
+        ([100_000, 99_000, 1_000, 100_000, 100_000], [0, None, None, 2, 3]),
+        # Two spurious edges in one period.
+        ([100_000, 30_000, 40_000, 30_000, 100_000], [0, None, None, None, 2]),
+        # A gap rounding to one second: its 30 000 extra samples count on.
+        ([100_000, 130_000, 100_000, 100_000], [0, None, 2, 3]),
+        # 0.49 period ahead after a gap: the next periods still round down.
+        ([100_000, 149_000, 100_000, 100_000], [0, None, 2, 3]),
+        # Just past the bound both ways, which add up to two whole periods.
+        ([100_000, 99_499, 100_501, 100_000], [0, None, None, 3]),
+        # A short period rounding to one: the next is a full second further.
+        ([100_000, 60_000, 100_000, 100_000], [0, None, 2, 3]),
+        # A short period rounding to none: the next keeps its label.
+        ([100_000, 40_000, 100_000, 100_000], [0, None, 1, 2]),
+    ])
+    def test_a_dropped_period_still_counts_toward_later_labels(self, periods, expected):
+        labeller = self.anchored()
+        labels = [labeller.close_period(n) for n in periods]
+        assert labels == [None if e is None else self.T + e for e in expected]
+
+    def test_later_labels_match_a_run_without_the_split(self):
+        # The same samples with and without a spurious edge in the third period:
+        # only that second's label is missing, every other is identical.
+        jitter = [99_997, 100_003, 99_996, 100_002, 100_001, 99_999] * 20
+        plain = self.anchored()
+        plain_labels = [plain.close_period(n) for n in jitter]
+        split = self.anchored()
+        split_labels = []
+        for k, n in enumerate(jitter):
+            if k == 2:
+                split_labels += [split.close_period(37_000), split.close_period(n - 37_000)]
+            else:
+                split_labels.append(split.close_period(n))
+        assert split_labels == plain_labels[:2] + [None, None] + plain_labels[3:]
+        assert plain_labels == list(range(self.T, self.T + len(jitter)))
+        assert split.label == plain.label == self.T + len(jitter)
+
+    # A period and the seconds it spans: 1.99501 periods round to two.
+    @pytest.mark.parametrize(("n", "spanned"), [
+        (200_000, 2), (199_501, 2), (249_000, 2), (300_001, 3), (1_000_000, 10)])
+    @pytest.mark.parametrize("reference", [True, False], ids=["anchors-period", "later-period"])
+    def test_a_missed_edge_logs_only_its_own_error(self, caplog, n, spanned, reference):
+        # In the anchor's own period too: the anchor is kept, labels move on.
+        labeller = self.anchored() if reference else self.primed()
+        first = self.T if reference else self.T + 1
+        with caplog.at_level(logging.DEBUG, logger="Data collector"):
+            assert labeller.close_period(n) is None
+        last = first + spanned - 1
+        assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+            f"missed PPS edge: a period of {n} samples; seconds {first} to {last} dropped"]
+        assert self.errors(caplog) == []
+        assert labeller.label == last + 1
+        labeller.frame(last + 1, last + 1.3)
+        assert labeller.close_period(100_000) == last + 1
+
+    def test_the_count_not_the_period_length_tells_a_missed_edge(self, caplog):
+        # After a 130 000-sample gap (label T+2, 0.3 period ahead), a period of
+        # only 1.4 nominal ones moves the count by two (T+2 to T+4): a missed
+        # edge, its own error only.
+        labeller = self.primed()
+        assert labeller.close_period(130_000) is None     # off, label T+2 next
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            assert labeller.close_period(140_000) is None
+        assert caplog.messages == [
+            f"second {self.T + 2}: no Unix time frame",
+            f"missed PPS edge: a period of 140000 samples; "
+            f"seconds {self.T + 2} to {self.T + 3} dropped"]
+        assert labeller.label == self.T + 4
+        labeller.frame(self.T + 4, self.T + 4.3)
+        assert labeller.close_period(100_000) == self.T + 4
+
+    def test_a_period_of_nearly_two_moving_the_count_by_one_is_off(self, caplog):
+        # After a 60 000-sample period (label T+2, 0.4 period behind), a period of
+        # 1.8 nominal ones moves the count by one only (T+2 to T+3): not a
+        # missed edge but a period off its length.
+        labeller = self.primed()
+        assert labeller.close_period(60_000) is None
+        labeller.frame(self.T + 2, self.T + 2.3)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            assert labeller.close_period(180_000) is None
+        assert caplog.messages == [
+            f"PPS period off its length: 180000 samples, not 100000 +- 500; "
+            f"second {self.T + 2} dropped"]
+        assert labeller.label == self.T + 3
+        labeller.frame(self.T + 3, self.T + 3.3)
+        assert labeller.close_period(100_000) == self.T + 3
+
+    @pytest.mark.parametrize(("nominal", "bound"), [(1_000, 5), (1_380, 7), (1_234, 6), (200_000, 1_000)])
+    def test_the_bound_scales_with_the_nominal_period(self, caplog, nominal, bound):
+        # round(nominal * 0.005): 6.9 rounds to 7 (not truncated to 6), 6.17 to 6.
+        for n, kept in [(nominal - bound, True), (nominal + bound, True),
+                        (nominal - bound - 1, False), (nominal + bound + 1, False)]:
+            caplog.clear()
+            labeller = self.primed(nominal)
+            with caplog.at_level(logging.ERROR, logger="Data collector"):
+                written = labeller.close_period(n)
+            assert written == (self.T + 1 if kept else None), n
+            assert caplog.messages == ([] if kept else [
+                f"PPS period off its length: {n} samples, not {nominal} +- {bound}; "
+                f"second {self.T + 1} dropped"]), n
+            assert labeller.label == self.T + 2
+
+    def test_frames_in_a_dropped_period_are_judged_as_before(self, caplog):
+        labeller = self.anchored()
+        assert labeller.close_period(100_000) == self.T
+        with caplog.at_level(logging.INFO, logger="Data collector"):
+            labeller.frame(self.T, self.T + 1.1)          # late: the previous second
+            labeller.frame(self.T + 1, self.T + 1.3)      # confirms
+            labeller.frame(self.T + 1, self.T + 1.4)      # duplicate
+            labeller.frame(self.T + 9, self.T + 1.5)      # a third, mismatching one
+            assert labeller.close_period(60_000) is None  # 1.6 periods: label T+2 next
+        assert caplog.messages == [
+            f"UNIX time (IN): {self.T} late in second {self.T + 1}; ignored",
+            f"UNIX time (IN): {self.T + 1}",
+            f"UNIX time (IN): {self.T + 1} is a second frame in second {self.T + 1}; ignored",
+            f"UNIX time (IN): {self.T + 9} is a second frame in second {self.T + 1}; ignored",
+            f"PPS period off its length: 60000 samples, not 100000 +- 500; "
+            f"second {self.T + 1} dropped"]
+        caplog.clear()
+        # A frameless dropped period still warns that it has no frame.
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            assert labeller.close_period(40_000) is None  # 2.0 periods: T+2 again
+        assert caplog.messages == [
+            f"second {self.T + 2}: no Unix time frame",
+            f"PPS period off its length: 40000 samples, not 100000 +- 500; "
+            f"second {self.T + 2} dropped"]
+        labeller.frame(self.T + 2, self.T + 2.3)
+        assert labeller.close_period(100_000) == self.T + 2
+
+    def run_with_period_3(self, frames, length):
+        """Periods T+1 to T+5 agree on +5 (on time), but T+3 lasts `length` and holds `frames`."""
+        labeller = self.anchored()
+        labeller.close_period(100_000)
+        written = []
+        for k in (1, 2, 3, 4, 5):
+            agreeing = [(self.T + k + 5, self.T + k + 5.3)]
+            for value, read_time in frames if k == 3 else agreeing:
+                labeller.frame(value, read_time)
+            written.append(labeller.close_period(length if k == 3 else 100_000))
+        return labeller, written
+
+    # The dropped period's length and the seconds it moves the count by, less
+    # one: 40 000 samples round to none, so the next period is T+3 again.
+    @pytest.mark.parametrize(("length", "shift"), [(99_400, 0), (100_600, 0), (40_000, -1),
+                                                   (130_000, 0)])
+    def test_a_dropped_period_resets_the_resync_streak(self, caplog, length, shift):
+        # T+1 and T+2 agree on +5; T+3 is dropped though its on-time frame off by
+        # +5 would be the third in a row: no resync. The streak restarts after
+        # it: T+4, T+5 and T+6 agree, so the labels move by +5 after T+6.
+        labeller = self.anchored()
+        assert labeller.close_period(100_000) == self.T
+        written = []
+        resynced = []
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            for k in (1, 2, 3, 4, 5, 6):
+                label = labeller.label
+                labeller.frame(label + 5, label + 5.3)
+                written.append(labeller.close_period(length if k == 3 else 100_000))
+                resynced.append([m for m in caplog.messages if m.startswith("labels resynced")])
+        assert written == [self.T + 1, self.T + 2, None,
+                           self.T + 4 + shift, self.T + 5 + shift, self.T + 6 + shift]
+        assert resynced[3] == []          # nothing up to T+4's close
+        assert resynced[4] == []
+        assert resynced[5] == [f"labels resynced by +5 s from second {self.T + 12 + shift}: "
+                               f"3 consecutive on-time frames agree"]
+        assert labeller.label == self.T + 12 + shift
+        assert self.errors(caplog) == [(logging.ERROR, (
+            f"PPS period off its length: {length} samples, not 100000 +- 500; "
+            f"second {self.T + 3} dropped"))]
+
+    @pytest.mark.parametrize("length", [200_000, 249_000])
+    def test_a_missed_edge_period_still_counts_toward_a_resync(self, caplog, length):
+        # Unchanged: T+1 and T+2 agree on +5, then a double period whose single
+        # on-time frame agrees too: the third in a row, the labels move by +5.
+        labeller = self.anchored()
+        assert labeller.close_period(100_000) == self.T
+        written = []
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            for k in (1, 2, 3):
+                label = labeller.label
+                labeller.frame(label + 5, label + 5.3)
+                written.append(labeller.close_period(length if k == 3 else 100_000))
+        assert written == [self.T + 1, self.T + 2, None]
+        assert [m for m in caplog.messages if m.startswith("labels resynced")] == [
+            f"labels resynced by +5 s from second {self.T + 10}: "
+            f"3 consecutive on-time frames agree"]
+        assert labeller.label == self.T + 10
+        assert self.errors(caplog) == []
+
+    @pytest.mark.parametrize("n", [60_000, 99_499, 100_501, 1_000, 130_000])
+    def test_an_off_anchor_period_drops_the_anchor(self, caplog, n):
+        # The anchor's own period is off its length: its opening edge may be the
+        # spurious one. Nothing is written, the series is unanchored, and the
+        # next on-time frame anchors it again.
+        labeller = self.anchored()
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="Data collector"):
+            assert labeller.close_period(n) is None
+            assert labeller.label is None
+            # A frame not on time never anchors; the periods go unwritten.
+            labeller.frame(self.T + 1, self.T + 2.3)
+            assert labeller.close_period(100_000) is None
+            assert labeller.close_period(50_000) is None     # unanchored: no error
+            labeller.frame(self.T + 7, self.T + 7.3)
+            assert labeller.label == self.T + 7
+            assert labeller.close_period(100_000) == self.T + 7
+            labeller.frame(self.T + 8, self.T + 8.3)
+            assert labeller.close_period(100_000) == self.T + 8
+        errors = [(r.levelno, r.getMessage()) for r in caplog.records if r.levelno >= logging.ERROR]
+        assert errors == [
+            (logging.ERROR, f"PPS period off its length: {n} samples, not 100000 +- 500; "
+                            f"second {self.T} dropped"),
+            (logging.ERROR, self.UNANCHORED)]
+        assert [m for m in caplog.messages if m.startswith("FIRST Unix time found")] == [
+            f"FIRST Unix time found: {self.T + 7}"]
+
+    def test_an_off_period_after_a_pre_edge_anchor_drops_the_anchor(self, caplog):
+        # The first edge after a pre-edge anchor opens the reference period:
+        # when it is the spurious one, that period is off and the anchor goes.
+        labeller = SecondLabeller()
+        with caplog.at_level(logging.INFO, logger="Data collector"):
+            labeller.frame(self.T, self.T + 0.4)
+            assert labeller.close_period(64_000) is None    # spurious edge at T+0.64
+            assert labeller.label == self.T + 1
+            assert labeller.close_period(36_000) is None    # the real edge of T+1
+            assert labeller.label is None
+            labeller.frame(self.T + 1, self.T + 1.32)
+            assert labeller.close_period(100_000) == self.T + 1
+            labeller.frame(self.T + 2, self.T + 2.32)
+            assert labeller.close_period(100_000) == self.T + 2
+        assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == [
+            f"PPS period off its length: 36000 samples, not 100000 +- 500; "
+            f"second {self.T + 1} dropped",
+            self.UNANCHORED]
+        assert [m for m in caplog.messages if m.startswith("FIRST Unix time found")] == [
+            f"FIRST Unix time found: {self.T} (before the first PPS edge: "
+            f"that partial second is not written)",
+            f"FIRST Unix time found: {self.T + 1}"]
+
+    def test_a_re_anchored_series_drops_its_own_off_anchor_period_again(self, caplog):
+        labeller = self.anchored()
+        with caplog.at_level(logging.ERROR, logger="Data collector"):
+            assert labeller.close_period(50_001) is None
+            labeller.frame(self.T + 1, self.T + 1.3)
+            assert labeller.close_period(30_000) is None
+            labeller.frame(self.T + 2, self.T + 2.3)
+            assert labeller.close_period(100_000) == self.T + 2
+        assert caplog.messages.count(self.UNANCHORED) == 2
+
+    def test_an_off_period_after_the_anchors_keeps_the_anchor(self, caplog):
+        # Only the reference period drops the anchor: the next one, off by the
+        # same amount, keeps it and every later label.
+        labeller = self.primed()
+        with caplog.at_level(logging.ERROR, logger="Data collector"):
+            assert labeller.close_period(60_000) is None
+        assert self.UNANCHORED not in caplog.messages
+        assert labeller.label == self.T + 2
+        labeller.frame(self.T + 2, self.T + 2.3)
+        assert labeller.close_period(100_000) == self.T + 2
+
+    @pytest.mark.parametrize("frames", list(TestSecondLabeller.INTERRUPTIONS.values()),
+                             ids=list(TestSecondLabeller.INTERRUPTIONS))
+    def test_a_dropped_period_restarts_the_resync_count_as_before(self, caplog, frames):
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            labeller, written = self.run_with_period_3(frames, 99_400)
+        assert written == [self.T + 1, self.T + 2, None, self.T + 4, self.T + 5]
+        assert labeller.label == self.T + 6
+        assert not [m for m in caplog.messages if m.startswith("labels resynced")]
+
+    @pytest.mark.parametrize("n", [1_000, 37_000, 99_000, 130_000, 100_000])
+    def test_nothing_changes_before_the_anchor(self, caplog, n):
+        labeller = SecondLabeller()
+        with caplog.at_level(logging.DEBUG, logger="Data collector"):
+            assert labeller.close_period(n) is None
+            labeller.frame(self.T, self.T + 1.5)     # not on time: no anchor
+            assert labeller.close_period(n) is None
+        assert labeller.label is None
+        assert self.errors(caplog) == []
+        assert not [m for m in caplog.messages if m.startswith("missed PPS edge")]
+
+    @pytest.mark.parametrize("n", [1_000, 37_000, 130_000])
+    def test_the_first_edge_after_a_pre_edge_anchor_is_never_off(self, caplog, n):
+        # The partial period before the first edge is never written, whatever
+        # its length, and logs no new error; the next one is labelled T+1.
+        labeller = SecondLabeller()
+        labeller.frame(self.T, self.T + 0.5)
+        with caplog.at_level(logging.DEBUG, logger="Data collector"):
+            assert labeller.close_period(n) is None
+        assert self.errors(caplog) == []
+        assert labeller.close_period(100_000) == self.T + 1

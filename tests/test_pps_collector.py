@@ -442,3 +442,235 @@ def test_a_gap_of_the_limit_does_not_end_the_run(run, caplog):
     assert (f"missed PPS edge: a period of {NO_PPS_LIMIT} samples; "
             f"seconds {FIRST + 1} to {FIRST + NO_PPS_TIMEOUT_S} dropped") in caplog.messages
     assert NO_PPS_END not in caplog.messages
+
+
+# A period off its nominal length (ADR 0015 amendment 4): once anchored, a period
+# more than 500 samples off 100 000 is not one second's rows. A spurious edge
+# used to split a second into two periods, each spread over a whole second, one
+# label written twice and its timestamps going backwards.
+
+OFF_LENGTH = "PPS period off its length"
+
+
+def off_length_errors(caplog):
+    """The new error's messages, each checked to be logged at ERROR."""
+    records = [r for r in caplog.records if r.getMessage().startswith(OFF_LENGTH)]
+    assert [r.levelno for r in records] == [logging.ERROR] * len(records)
+    return [r.getMessage() for r in records]
+
+
+def off_length(samples, label):
+    return f"PPS period off its length: {samples} samples, not 100000 +- 500; second {label} dropped"
+
+
+def frames_at_edges(periods, values, lead_in=LEAD_IN):
+    """One frame per period, FRAME_DELAY samples after its real opening edge."""
+    starts = [lead_in]
+    for length in periods[:-1]:
+        starts.append(starts[-1] + length)
+    return [(start + FRAME_DELAY,
+             rs232_serialize(value, data_bits=32, parity="even", stop_bits=1))
+            for start, value in zip(starts, values)]
+
+
+def assert_strictly_increasing(path):
+    stamps = [(second, offset) for second, offset, _ in _rows(path)]
+    assert stamps, "no row written"
+    assert all(a < b for a, b in zip(stamps, stamps[1:])), stamps
+
+
+# The cuts of FIRST+2's period by its spurious edges, the labels the fragments
+# close under, and the fragments without a frame (the frame of FIRST+2 is sent
+# 300 samples after the real edge and lasts 35 bits of 909 samples).
+SPLITS = {
+    "1pct": ([1_000, 99_000], [2, 2], [2]),
+    "49pct": ([49_000, 51_000], [2, 2], [2]),
+    "51pct": ([51_000, 49_000], [2, 3], [3]),
+    "99pct": ([99_000, 1_000], [2, 3], [3]),
+    "two-edges": ([30_000, 40_000, 30_000], [2, 2, 3], [2, 3]),
+}
+
+
+@pytest.mark.parametrize(("cuts", "fragment_labels", "frameless"), list(SPLITS.values()),
+                         ids=list(SPLITS))
+def test_a_spurious_edge_drops_the_split_second(run, caplog, tmp_path, cuts, fragment_labels,
+                                                frameless):
+    # The split second's rows are absent (a one-second gap in the labels), every
+    # other second keeps its label and its ten rows, no label is written twice,
+    # and the timestamps never go back.
+    labels = run(stream([SECOND, SECOND, *cuts, SECOND, SECOND], normal_frames(5)))
+
+    assert labels == [FIRST, FIRST + 1, FIRST + 3, FIRST + 4]
+    assert_strictly_increasing(tmp_path / "out.csv")
+    assert off_length_errors(caplog) == [
+        off_length(n, FIRST + k) for n, k in zip(cuts, fragment_labels)]
+    # The frames are judged as before: FIRST+2's confirms the fragment it ends in.
+    assert problems(caplog) == [f"second {FIRST + k}: no Unix time frame" for k in frameless]
+    assert f"UNIX time (IN): {FIRST + 2}" in caplog.messages
+    assert not [m for m in caplog.messages if m.startswith("missed PPS edge")]
+
+
+def marked_stream(periods, frames, currents, lead_in=LEAD_IN):
+    """`stream()` with the current constant per period: `currents` are in uA, the
+    lead-in's first, then one per period, the last also after the last edge."""
+    items = stream(periods, frames, lead_in=lead_in)
+    per_sample = [currents[0]] * lead_in
+    for k, length in enumerate(periods):
+        per_sample += [currents[k + 1]] * length
+    marked = []
+    begin = 0
+    for (samples, d0, d1), read_time in items:
+        values = per_sample[begin:begin + len(samples)]
+        values += [currents[-1]] * (len(samples) - len(values))
+        marked.append(((values, d0, d1), read_time))
+        begin += len(samples)
+    return marked
+
+
+def test_a_split_seconds_samples_reach_no_written_row(caplog, tmp_path):
+    # Each period carries its own current. The two fragments of FIRST+2 are
+    # dropped, and no row of the seconds around them averages any of their
+    # samples: every written row is exactly its own period's current, in mA.
+    periods = [SECOND, SECOND, 49_000, 51_000, SECOND, SECOND]
+    currents = [1_000.0, 11_000.0, 12_000.0, 90_000.0, 95_000.0, 13_000.0, 14_000.0]
+    out = tmp_path / "out.csv"
+    with caplog.at_level(logging.INFO, logger="Data collector"):
+        data_collector(str(out), RATE, _FakeDevice(),
+                       _FakeQueue(marked_stream(periods, normal_frames(5), currents)))
+
+    rows = _rows(out)
+    expected = [(FIRST + k, i * 100_000, current) for k, current in
+                [(0, 11.0), (1, 12.0), (3, 13.0), (4, 14.0)] for i in range(RATE)]
+    assert rows == expected
+    assert off_length_errors(caplog) == [off_length(49_000, FIRST + 2),
+                                         off_length(51_000, FIRST + 2)]
+
+
+@pytest.mark.parametrize("gap", [130_000, 149_000])
+def test_a_gap_rounding_to_one_second_is_dropped(run, caplog, tmp_path, gap):
+    # Under the no-PPS limit and short of a missed edge: not one second's rows.
+    # Its samples count on, so the next periods keep their labels.
+    periods = [SECOND, SECOND, gap, SECOND, SECOND]
+    values = [FIRST + k for k in range(5)]
+    labels = run(stream(periods, frames_at_edges(periods, values)))
+
+    assert labels == [FIRST, FIRST + 1, FIRST + 3, FIRST + 4]
+    assert_strictly_increasing(tmp_path / "out.csv")
+    assert off_length_errors(caplog) == [off_length(gap, FIRST + 2)]
+    assert problems(caplog) == []
+    assert not [m for m in caplog.messages if m.startswith("missed PPS edge")]
+    assert NO_PPS_END not in caplog.messages
+
+
+def test_a_short_period_moving_the_count_by_two_is_a_missed_edge(run, caplog, tmp_path):
+    # After a 130 000-sample gap (dropped, 0.3 s ahead), a period of 140 000
+    # samples, under two nominal ones, moves the count from FIRST+3 to FIRST+5:
+    # a missed edge, logged as such only, not as a period off its length.
+    periods = [SECOND, SECOND, 130_000, 140_000, SECOND, SECOND]
+    values = [FIRST, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 5, FIRST + 6]
+    labels = run(stream(periods, frames_at_edges(periods, values)))
+
+    assert labels == [FIRST, FIRST + 1, FIRST + 5, FIRST + 6]
+    assert_strictly_increasing(tmp_path / "out.csv")
+    assert off_length_errors(caplog) == [off_length(130_000, FIRST + 2)]
+    assert problems(caplog) == [
+        f"missed PPS edge: a period of 140000 samples; seconds {FIRST + 3} to {FIRST + 4} dropped"]
+
+
+def test_periods_just_past_the_bound_are_dropped(run, caplog, tmp_path):
+    periods = [SECOND, 99_499, 100_501, SECOND]
+    values = [FIRST + k for k in range(4)]
+    labels = run(stream(periods, frames_at_edges(periods, values)))
+
+    assert labels == [FIRST, FIRST + 3]
+    assert off_length_errors(caplog) == [off_length(99_499, FIRST + 1),
+                                         off_length(100_501, FIRST + 2)]
+    assert problems(caplog) == []
+
+
+UNANCHORED = "the anchor's period is off its length: waiting for another on-time Unix time frame"
+
+
+def first_found(caplog):
+    return [m for m in caplog.messages if m.startswith("FIRST Unix time found")]
+
+
+def test_a_spurious_first_edge_after_a_pre_edge_anchor_anchors_again(run, caplog, tmp_path):
+    # T's frame completes before any edge (a pre-edge anchor on T + 1 = FIRST);
+    # the first edge seen is a spurious one at T + 0.4, 60 000 samples before
+    # FIRST's real edge. The period it opens is the anchor's own and off: the
+    # anchor goes, FIRST's frame anchors again, and every real second keeps its
+    # label (counted from the spurious edge, FIRST would be labelled FIRST + 1).
+    lead_in = 70_000          # the run starts at T - 0.3
+    real = lead_in + 60_000   # FIRST's real edge, in samples
+    frames = [frame(FIRST - 1, lead_in=real), *normal_frames(4, lead_in=real)]
+    # Read times: the first edge of the stream (the spurious one) is at T + 0.4.
+    items = stream([60_000, SECOND, SECOND, SECOND, SECOND], frames, lead_in=lead_in,
+                   clock_steps=[(0, -0.6)])
+    labels = run(items)
+
+    assert labels == [FIRST, FIRST + 1, FIRST + 2, FIRST + 3]
+    assert_strictly_increasing(tmp_path / "out.csv")
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == [
+        off_length(60_000, FIRST), UNANCHORED]
+    assert first_found(caplog) == [
+        f"FIRST Unix time found: {FIRST - 1} (before the first PPS edge: "
+        f"that partial second is not written)",
+        f"FIRST Unix time found: {FIRST}"]
+
+
+def test_a_first_frame_in_a_spurious_fragment_anchors_again(run, caplog, tmp_path):
+    # The sender runs 0.2 s late. A spurious edge half a second before FIRST's
+    # real edge opens a 50 001-sample fragment, and the frame of FIRST - 1 ends
+    # inside it, on time: it anchors there. Counted from that edge, the clean
+    # 99 998-sample periods after it round to FIRST twice; the fragment is the
+    # anchor's own period and off, so the anchor goes and FIRST's frame anchors
+    # again.
+    lead_in = 40_000
+    periods = [50_001] + [99_998] * 5
+    real = lead_in + 50_001
+    starts = [real - 99_998] + [real + k * 99_998 for k in range(5)]
+    frames = [(start + 20_000,
+               rs232_serialize(FIRST - 1 + k, data_bits=32, parity="even", stop_bits=1))
+              for k, start in enumerate(starts)]
+    labels = run(stream(periods, frames, lead_in=lead_in, clock_steps=[(0, -0.50001)]))
+
+    assert labels == [FIRST + k for k in range(5)]
+    assert_strictly_increasing(tmp_path / "out.csv")
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == [
+        off_length(50_001, FIRST - 1), UNANCHORED]
+    assert first_found(caplog) == [f"FIRST Unix time found: {FIRST - 1}",
+                                   f"FIRST Unix time found: {FIRST}"]
+
+
+def test_a_split_period_holding_the_third_agreeing_frame_never_resyncs(run, caplog, tmp_path):
+    # The clock steps back 1 s at FIRST+2's edge: from there each frame is on
+    # time and one second behind its label. FIRST+2 and FIRST+3 agree; FIRST+4
+    # is split 40 000 / 59 998 and its first fragment holds the third such
+    # frame: dropped, it resets the streak, no resync. FIRST+5 to FIRST+7 agree
+    # again: the labels move by -1 after FIRST+7, nothing written under it.
+    step_at = LEAD_IN + 2 * SECOND
+    periods = [SECOND] * 4 + [40_000, 59_998] + [SECOND] * 3
+    frames = normal_frames(2) + [frame(FIRST + k, value=FIRST + k - 1) for k in range(2, 8)]
+    labels = run(stream(periods, frames, clock_steps=[(step_at, -1)]))
+
+    assert labels == [FIRST, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 5, FIRST + 6, FIRST + 7]
+    assert_strictly_increasing(tmp_path / "out.csv")
+    assert off_length_errors(caplog) == [off_length(40_000, FIRST + 4),
+                                         off_length(59_998, FIRST + 4)]
+    assert [m for m in caplog.messages if m.startswith("labels resynced")] == [
+        f"labels resynced by -1 s from second {FIRST + 7}: 3 consecutive on-time frames agree"]
+    assert UNANCHORED not in caplog.messages
+
+
+def test_bench_and_ptp_transient_periods_are_written_as_before(run, caplog, tmp_path):
+    # The benches' normal range (99 996 to 100 004), PTP transients (99 759 to
+    # 100 089) and the bound itself (99 500, 100 500): every second written.
+    periods = [99_996, 100_004, 99_759, 100_089, 99_500, 100_500, 99_996, 100_004]
+    values = [FIRST + k for k in range(len(periods))]
+    labels = run(stream(periods, frames_at_edges(periods, values)))
+
+    assert labels == values
+    assert_strictly_increasing(tmp_path / "out.csv")
+    assert off_length_errors(caplog) == []
+    assert problems(caplog) == []

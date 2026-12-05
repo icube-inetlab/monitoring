@@ -18,6 +18,12 @@ logger = logging.getLogger("Data collector")
 # the layout the sender's constants give (unix_time.unix_time; a test pins it).
 TIMESTAMP_FRAME_BITS = 35
 
+# How far a PPS period may be off its nominal length and still be written as
+# one second, as a fraction of it (ADR 0015, amendment 4): 500 samples at
+# 100 kS/s, twice the worst PTP transient seen on the benches. A period further
+# off is a second split by a spurious edge, or a gap, and its rows are dropped.
+PERIOD_TOLERANCE = 0.005
+
 
 class PpsDetector:
     """Detect the PPS (Pulse Per Second) edge in digital channel 0.
@@ -165,9 +171,14 @@ class SecondLabeller:
     the samples from the reference period's opening edge to this period's
     opening edge. A frameless period is labelled like any other; a period of two
     or more nominal ones (a missed PPS edge) moves the label as far, and its rows
-    are dropped. After the anchor each frame is judged against its period's
-    label; ``resync_after`` consecutive periods whose single frame is on time and
-    off by one same offset move the labels by that offset from the next period.
+    are dropped. So are the rows of any other period off the nominal length by
+    more than :data:`PERIOD_TOLERANCE` (a second split by a spurious edge), whose
+    samples still count toward the later labels; such a period counts toward no
+    resync, and in the anchor's own period it drops the anchor (the next on-time
+    frame anchors the series again). After the anchor each frame is
+    judged against its period's label; ``resync_after`` consecutive periods whose
+    single frame is on time and off by one same offset move the labels by that
+    offset from the next period.
 
     The collector calls :meth:`frame` for each decoded frame and
     :meth:`close_period` at each PPS edge, which returns the label to write the
@@ -178,6 +189,8 @@ class SecondLabeller:
         # nominal_period: samples per PPS period (one second at the PPK2 rate).
         # resync_after: consecutive agreeing on-time frames that move the labels.
         self.nominal_period = nominal_period
+        # The most samples a written period may be off nominal_period.
+        self.max_period_error = round(nominal_period * PERIOD_TOLERANCE)
         self.resync_after = resync_after
         self.edges = 0
         # The current period's label: None until the series is anchored.
@@ -257,14 +270,38 @@ class SecondLabeller:
 
         if not self.frames and not self.late:
             logger.warning(f"second {label}: no Unix time frame")
-        self._count_for_resync(label)
+        reference_period = self.since_reference == 0
         self.since_reference += period_samples
         next_label = self.reference_label + round(self.since_reference / self.nominal_period)
-        written: int | None = label
-        if next_label - label >= 2:
+        missed = next_label - label >= 2
+        # A second split by a spurious edge (each part would be spread over a
+        # whole second, one label written twice), or a gap short of two
+        # periods: not one second's rows.
+        off_length = (not missed
+                      and abs(period_samples - self.nominal_period) > self.max_period_error)
+        if off_length:
+            logger.error(f"PPS period off its length: {period_samples} samples, not "
+                         f"{self.nominal_period} +- {self.max_period_error}; "
+                         f"second {label} dropped")
+            if reference_period:
+                # The anchor's own period: its opening edge may be the spurious
+                # one, and every later label would count from it. Anchor again
+                # on the next on-time frame.
+                logger.error("the anchor's period is off its length: waiting for "
+                             "another on-time Unix time frame")
+                self.label = self.reference_label = None
+                self.since_reference = 0
+                self.agreeing = 0
+                self._new_period()
+                return None
+            # Nor does such a period count toward a resync.
+            self.agreeing = 0
+        else:
+            self._count_for_resync(label)
+        written: int | None = None if missed or off_length else label
+        if missed:
             logger.error(f"missed PPS edge: a period of {period_samples} samples; "
                          f"seconds {label} to {next_label - 1} dropped")
-            written = None
         if self.agreeing == self.resync_after:
             self.reference_label += self.offset
             next_label += self.offset
