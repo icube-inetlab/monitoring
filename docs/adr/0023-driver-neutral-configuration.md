@@ -197,3 +197,12 @@ wizard, with the MV2's screens as the model (ADR 0021 A1):
 
 MV2 texts and behavior are unchanged. Tests (default tier, by the test agents;
 each failed before the change): `tests/test_setup_sh.py`.
+
+### PPK2 V1 (2026-12-05)
+
+V1 ran on `custom-22` and `custom-23` on `03fc9f6`, which carries this ADR's
+argument changes: steps 2 to 5 pass, and step 6 through the processes and
+`process.pid`, the DUTs' power not observed (`docs/hardware-validation.md`,
+V1). That closes the gap noted above for this ADR's argument checks and argv.
+The arm64 default tier's one failure, an installer test that depended on
+curl's version, is fixed by `2c7473e`.

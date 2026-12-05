@@ -253,3 +253,7 @@ timestamps went backwards with only a `PPS period` warning.
 - Not handled: a spurious edge just before a real one can hide it (the
   detector takes one edge per chunk); and a resync by -1, which moves the
   labels back a second, still writes one label twice, as before.
+
+Bench: V1 on `custom-22` and `custom-23` on `03fc9f6` (2026-12-05), with a
+300 s run at `-s 1000` on each: 299 contiguous seconds of exactly 1000 rows,
+no period dropped, PPS periods of 99 997 to 100 003 samples.

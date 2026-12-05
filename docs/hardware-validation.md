@@ -11,9 +11,9 @@ below are ADR 0013's addenda (A2 to A25), where every bench run is recorded
 with its setup, commands and figures, for V4 the effort's phases (P2, P5) and
 the driver's procedures H1 to H19 ([V4](#v4----adecwatts-mv2)), and for V5
 that effort's P6 and the driver's tests M1 to M13 ([V5](#v5----mcp39f511n)).
-The commits cited here belong to the development history before publication,
-kept in the laboratory's internal repository; the public history starts at the
-publication commit.
+The commits cited here up to 2026-12-04 belong to the development history
+before publication, kept in the laboratory's internal repository; the public
+history starts at the publication commit, and later records cite its commits.
 
 - **V1** checks that the PPK2 behaves as before after a change to the pipeline,
   the driver boundary or the install.
@@ -67,8 +67,18 @@ V1 ran after S6 on both PPK2 nodes (2026-10-12), and after S12, which changed
 how the reader reports errors to the parent, on `custom-22` (A10, 2026-10-13).
 It ran there again after `monitor.py`'s log names changed (A11), and on `0fd8225`
 after the timestamp path's tech-debt fixes (ADR 0015 A1) and ADR 0016
-(2026-10-20: all six steps pass; ADR 0016's bench). On `custom-23` it has not
-run since S6; its NE555 is back since 2026-11-06 (below).
+(2026-10-20: all six steps pass; ADR 0016's bench). On `03fc9f6`
+(2026-12-05), after ADR 0023's argument changes, ADR 0015 amendment 4 and
+the 35 s stop deadline, it ran on both nodes. Steps 2 to 5 pass: at `-s 100`,
+18 contiguous seconds of exactly 100 rows (the first frame rejected); a 300 s
+run at `-s 1000` on each node gave 299 contiguous seconds of exactly 1000
+rows, PPS periods of 99 997 to 100 003 samples and no period dropped. Step 6
+passes through the processes and `process.pid` (`--stop` refused,
+`--power-off` ending `--power-only`); the DUTs' power was not observed,
+neither node's DUT showing it on USB. Step 1 gave 9517 passed and one failure,
+`tests/test_testptp_fetch.py`'s long `Retry-After` case: the nodes' curl
+8.14.1 exits 0 when it gives up retrying a 503. `2c7473e` judges that case by
+the HTTP status, and the file then passes on both nodes.
 
 The PicoScope 2205 MSO has not been on a bench yet: V2 runs on it in S15, and
 until then the driver refuses it as `unsupported_model`.
