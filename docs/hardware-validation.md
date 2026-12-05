@@ -303,11 +303,12 @@ awk -F'[. ]' -v grid=10000 '$2 % grid {bad++} END {print bad + 0, "off the grid"
 # PPS periods, in samples
 grep -oE '^INFO.*PPS period = [0-9]+' run.log | grep -oE '[0-9]+$' | sort -n | uniq -c
 # Timestamp faults: anything but the startup ones below is a failure
-grep -E 'no Unix time frame|late in second|second frame in second|does not match|labels kept|missed PPS edge|labels resynced|no pps after|Ignoring first Unix time|unable to find first' run.log
+grep -E 'no Unix time frame|late in second|second frame in second|does not match|labels kept|missed PPS edge|off its length|labels resynced|no pps after|Ignoring first Unix time|unable to find first' run.log
 ```
 
-Expected (ADR 0015's log lines, from `e72eb26`; older runs log ADR 0005's and
-0009's, `corrected value` and `possible timestamp drift`):
+Expected (ADR 0015's log lines, from `e72eb26`, and its amendment 4's; older
+runs log ADR 0005's and 0009's, `corrected value` and `possible timestamp
+drift`):
 
 - The first second written is the anchor, `FIRST Unix time found: <epoch>`:
   a frame read during the second it carries, near `date +%s` at the start.
@@ -327,8 +328,11 @@ Expected (ADR 0015's log lines, from `e72eb26`; older runs log ADR 0005's and
   its rows still carry their own second), `late in second`, `second frame in
   second`, `does not match` or `labels kept` (a frame that disagrees with its
   second; the labels stay), `missed PPS edge` (a period's rows dropped),
-  `labels resynced` (three on-time frames moved the labels), and no `no pps
-  after` past the first edge.
+  `PPS period off its length` (a period more than 500 samples off 100 000,
+  its rows dropped: a spurious PPS edge, a gap or a PTP step; ADR 0015
+  amendment 4) or `the anchor's period is off its length`, `labels resynced`
+  (three on-time frames moved the labels), and no `no pps after` past the
+  first edge.
 - `PPS period` lines below 100 000 samples are also logged as warnings:
   that is the detector's threshold, not a fault. The criterion is V2's
   100 000 +/- 10.
@@ -653,8 +657,9 @@ Formats and limits:
   a PPS armed before ptp4l's first PHC step survive it: the cause is unknown.
 - **PTP transients.** A PTP step (ptp4l rms in milliseconds) shifts PPS
   periods by hundreds of samples and can make the host's Unix time skip a
-  second, giving one second of twice the rows. Check ptp4l's log around it
-  and rerun.
+  second. A period more than 500 samples off 100 000 is dropped (`PPS period
+  off its length`, ADR 0015 amendment 4; `missed PPS edge` for a double one).
+  Check ptp4l's log around it and rerun.
 - **A skipped Unix second.** Up to `4b2c974`, in a `verbose` run, the
   timestamp sender wrote a log line to the service log between reading the
   clock and clocking out its frame. While the node's SD card writes back a

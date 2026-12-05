@@ -140,7 +140,8 @@ Decided with the maintainer before the code:
    -1, which counts toward the resync.
 3. **A spurious short period** (an extra edge splitting a second) gets no new
    handling: the cumulative count keeps every later label right; the split
-   second goes out as computed, one label possibly twice (open).
+   second goes out as computed, one label possibly twice (open). Superseded
+   by amendment 4.
 
 Measured: a PPK2 read starts 0.7 to 3.9 ms (median 1.8 ms) after its chunk's
 last sample (the `pps60` capture below, `wifi-sut-1`), well inside item 2's
@@ -160,7 +161,9 @@ collector calls it at each frame and each PPS edge. Its log lines:
 | `UNIX time (IN): <v> is a second frame in second <s>; ignored` | WARNING | a duplicate |
 | `UNIX time (IN): <v> does not match second <s> (read at <t>); labels kept` | ERROR | a mismatch |
 | `second <s>: Unix time deserialize error; labels kept` | ERROR | a frame that does not deserialize |
-| `missed PPS edge: a period of <n> samples; seconds <s> to <s'> dropped` | ERROR | a double (or longer) period |
+| `missed PPS edge: a period of <n> samples; seconds <s> to <s'> dropped` | ERROR | a period the count advances by two seconds or more |
+| `PPS period off its length: <n> samples, not 100000 +- 500; second <s> dropped` | ERROR | any other period more than 0.5 % off its length (amendment 4) |
+| `the anchor's period is off its length: waiting for another on-time Unix time frame` | ERROR | that period was the anchor's: the series anchors again (amendment 4) |
 | `labels resynced by <d> s from second <s>: 3 consecutive on-time frames agree` | WARNING | the resync |
 
 Golden master: `84c1968` pins the file `data_collector()` writes on two real
@@ -219,3 +222,34 @@ constants, the detector's rate). V1 ran on `custom-22` on `0fd8225`, which
 carries these fixes, on 2026-10-20 and passed all six steps; at `-s 100`, 19
 contiguous seconds of exactly 100 rows, PPS periods of 99 998 to 100 002
 samples, only the startup fault (ADR 0016's bench).
+
+## Amendment 4 (maintainer, 2026-12-05): a period off its length is dropped
+
+This supersedes amendment 3. A spurious PPS edge split a second into two
+periods: the collector spread each part's rows over a whole second, and one
+label was written twice, its rows starting again at `.000000`, so the
+timestamps went backwards with only a `PPS period` warning.
+
+- Once anchored, a period more than 0.5 % off its nominal length
+  (`PERIOD_TOLERANCE` in `data_collector/decoders.py`: 99 500 to 100 500
+  samples are written) is not written, with the error `PPS period off its
+  length`, unless the count advances by two seconds or more over it, which
+  stays a `missed PPS edge`. Each part of a split second is judged on its
+  own: a spurious edge more than 500 samples from both real ones drops both
+  parts; one within 500 samples of a real edge drops only the short part, and
+  the other is written under its own second. A gap the count rounds to one
+  second is dropped too.
+- Its samples still count: every later label stays what it would have been.
+  Its frames are judged as before, but it does not count toward a resync: it
+  restarts the count of agreeing periods.
+- If it is the anchor's own period, whose opening edge may be the spurious
+  one and from which every later label would count, the anchor goes too:
+  nothing is written until the next on-time frame anchors the series again.
+- The bound is twice the largest shift seen: a PTP transient on `custom-22` on
+  2026-10-12 (the one ADR 0013, section 2.6, leaves out) gave periods of
+  99 759 to 100 089 samples. The steady state is 99 996 to 100 004, the golden
+  master's captures 99 997 to 100 003, and the golden master passes
+  unchanged.
+- Not handled: a spurious edge just before a real one can hide it (the
+  detector takes one edge per chunk); and a resync by -1, which moves the
+  labels back a second, still writes one label twice, as before.
