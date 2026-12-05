@@ -53,3 +53,16 @@ Wrap the CLI rather than rewrite it:
   reduced `samples` for real-time consumption. (Historical, in the inverse
   convention: the run took 1.7 times real time. Since ADR 0010 full rate runs at
   0.96x real time, speed convention: `docs/architecture.md`, Performance note.)
+
+## Amendment 1 (maintainer, 2026-12-05): a 35 s stop deadline
+
+`docker stop` gives the container 10 s by default, and the bare-metal unit
+(ADR 0019) had `TimeoutStopSec=10`; the service's own shutdown on `SIGTERM`
+can take up to about 30 s (an acquisition inside a power-only session, ADR
+0014: at worst a 10 s drain, two 5 s aborts, then the session's 5 s stop
+and a 5 s escalation, `service/stopping.py`). A kill in between lost the
+run's tail and skipped the DUT power-off. Both compose files set
+`stop_grace_period: 35s`, the unit `TimeoutStopSec=35`, and
+`install-docker.sh` stops and recreates the container with 35 s; the tests
+derive the worst case from the service's constants, so a longer step fails
+them until the deadline follows.

@@ -76,7 +76,7 @@ Maintainer decisions of 2026-10-20:
 7. **The TCP service as a host unit.**
    - `install.sh --tcp-service` (`TCP_SERVICE=1`) installs `services/monitoring-service.service`. The unit runs `python -m service.server` in `/opt/monitoring` as root, as the container does.
    - The endpoints go to `/etc/default/monitoring-service` (`MONITORING_CONTROL_ADDR`/`DATA_ADDR`).
-   - `KillMode=mixed` and `TimeoutStopSec=10` mirror tini under `docker stop`: SIGTERM to the server, which ends its run, then SIGKILL to what remains.
+   - `KillMode=mixed` and `TimeoutStopSec=10` mirror tini under `docker stop`: SIGTERM to the server, which ends its run, then SIGKILL to what remains (35 s since ADR 0006, amendment 1).
    - Without the flag, an installed unit is left as it is.
 8. **Other wizard steps:**
    - drivers, preselected from the USB devices present (PPK2 `1915:c00a`, Pico vendor `0ce9`), never excluded;

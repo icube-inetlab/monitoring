@@ -284,6 +284,7 @@ on the host). PTP/PPS, GPIO and USB need broad access:
 docker run --name monitoring-service \
   --network host \
   --privileged \
+  --stop-timeout 35 \
   -v /dev/bus/usb:/dev/bus/usb \
   -e PTP_IFACE=eth0 \
   monitoring-service
@@ -543,3 +544,15 @@ printf '{"action":"start","params":{"time":10,"voltage":3300,"samples":100}}\n' 
 `docker stop` sends `SIGTERM` to the service, which stops the active acquisition
 gracefully (the reader gets `SIGALRM` → DUT power off, stop measuring) before
 exiting, so the PPK2 is left in a clean state.
+
+That shutdown can take about 30 s: the acquisition's backlog drains for up to
+10 s, then each escalation step waits 5 s, and an acquisition inside a
+power-only session ends before the session itself (`service/stopping.py`).
+Docker kills a container still running 10 s after `SIGTERM` by default, which
+can cut the flush short or, inside a power-only session, come before the DUT
+is powered off, so both compose files set `stop_grace_period: 35s`,
+`install-docker.sh` stops and recreates the container with the same budget,
+and a plain `docker run` takes `--stop-timeout 35`. The bare-metal unit
+(`services/monitoring-service.service`) has `TimeoutStopSec=35` for the same
+reason. Stop a container created without it (by an older install, or a
+`docker run` without the option) with `docker stop -t 35`.

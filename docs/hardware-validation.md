@@ -493,7 +493,7 @@ restore them afterwards as in [Preparing a session](#preparing-a-session):
 ```sh
 docker build -f docker/Dockerfile --build-arg DRIVERS=ppk2,picoscope -t monitoring-service:pico .
 sudo systemctl stop pps-enable ptp4l-client phc2sys-client
-docker run -d --name monitoring-pico --network host --init --privileged \
+docker run -d --name monitoring-pico --network host --init --privileged --stop-timeout 35 \
     -v /dev/bus/usb:/dev/bus/usb -e PTP_IFACE=eth0 \
     -e MONITORING_CONTROL_ADDR=127.0.0.1:9000 -e MONITORING_DATA_ADDR=127.0.0.1:9001 \
     monitoring-service:pico
