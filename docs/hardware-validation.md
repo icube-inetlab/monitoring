@@ -86,28 +86,31 @@ until then the driver refuses it as `unsupported_model`.
 ## CM5 USB hub workaround
 
 On a CM5 Lite / IO Board 5, connect the PPK2 through an external USB 2.0 hub
-or USB 3 hub, powered or bus-powered. Plugged directly into an IO Board 5
-port, the PPK2 loses about 16.6 percent of its samples, on either port;
-behind each of the three hubs tested, on the same port, every sample
+or USB 3 hub, powered or bus-powered, or through the Waveshare USB HUB HAT,
+itself a USB 2.0 hub. Plugged directly into an IO Board 5 port, the PPK2
+loses about 16.6 percent of its samples, on either port; behind each of the
+three hubs tested and behind the HAT, on the same port, every sample
 arrived. A USB 2.0 hub runs at 480 Mbit/s, which the USB specification calls
 "high speed"; a USB 3 hub contains such a USB 2.0 hub, and the PPK2 (12
 Mbit/s, "full speed") always rides that part. Kernel `6.18.50+rpt-rpi-2712`,
 EEPROM `2026-09-25` (`1accd665`), monitoring `c87d885` and PPK2 driver
-`de5501f` were unchanged across every run, as were the wiring and the PTP
-configuration.
+`de5501f` were unchanged across every run, as was the PTP configuration.
+The wiring was unchanged across the runs on hubs A to C; the HAT was fitted
+later, at a date not recorded.
 
 | Connection | Linux topology (PPK2 at 12 Mbit/s behind it) | Raw, 3 x 30 s | PPS/PTP pipeline, `-s 1000` |
 |---|---|---|---|
 | Hub A, externally powered (2026-11-02) | two cascaded Genesys `05e3:0608` rev 85.32 hub devices, 480 Mbit/s, Single TT each | 100,005.8 to 100,006.1 samples/s; PPS 87/87; D1 87/87 | 30 s: 29,000 rows; 300 s: 299,000 rows; no errors |
 | Hub B, bus-powered USB 2.0 (2026-11-06) | one Genesys `05e3:0608` rev 9.01, 480 Mbit/s, Single TT | 100,005.6 to 100,005.8; PPS 87/87; D1 87/87 | 30 s: 29,000 rows; 300 s: 299,000 rows; no errors |
 | Hub C, bus-powered USB 3.0 (2026-11-06) | VIA VL812: its USB 2.0 part `2109:2812` rev 85.70 (480 Mbit/s, Single TT) carries the PPK2; its USB 3 part `2109:0812` (5 Gbit/s) stays idle | 100,005.8 to 100,006.0; PPS 87/87; D1 87/87 | 300 s: 299,000 rows, no errors; 30 s: 28,000 rows, startup frame ignored (below) |
+| Waveshare USB HUB HAT (2026-12-06), powered from the IO Board's 40-pin header | one Terminus `1a40:0101` rev 1.11 hub device, 480 Mbit/s, Single TT, four ports; upstream by a USB cable to the IO Board 5 port the hubs used | 100,005.7 to 100,006.0; PPS 87/87; D1 87/87 | 30 s: 29,000 rows; 300 s: 299,000 rows; no errors |
 | Direct, root bus 2 (2026-10-30) | PPK2 on an IO Board 5 port | 83,318 to 83,457 (16.54 to 16.68 percent lost); PPS 0/77; D1 0/86 | 30 s: 19,000 rows, 21 D1 errors, 4 missed PPS edges, timestamp gaps, 2 repeated seconds |
 | Direct, root bus 4, the hubs' port (2026-11-06) | PPK2 on the port the hubs used | one capture: 83,347 (16.65 percent lost); PPS 0/23; D1 0/29 | - |
 
 Raw rates count samples against the captures' read timestamps (gate: within
 0.1 percent of 100,000). PPS: complete intervals within 50 samples of 100,000;
-behind the hubs every one held 100,001 or 100,002, except one startup
-interval below. D1: steady-state frames whose serialized Unix time is valid
+behind the hubs and the HAT every one held 100,001 or 100,002, except one
+startup interval below. D1: steady-state frames whose serialized Unix time is valid
 and on time. Pipeline: contiguous second blocks with exact 1 ms steps, no D1
 error and no missed PPS edge; each run's initial partial PPS interval warns.
 
@@ -126,11 +129,17 @@ error and no missed PPS edge; each run's initial partial PPS interval warns.
   (reading its port's `disable` attribute in sysfs, or replugging the hub)
   brings the PPK2 back at once; the other resets reattached within 0.4 s. Hub B
   reattached after all 5 of its resets, and hub A's runs all found the PPK2.
+  Behind the HAT, whose hub has the same autosuspend setting, the PPK2
+  reattached after all 25 resets (20 short captures and the 5 acquisitions);
+  the kernel reported its new device within 0.6 s of each disconnect.
   Disabling the hub's runtime autosuspend was not tested.
 - **Power.** Both bus-powered hubs pass, so the hub needs no external
   supply. The CM5 logged a two-second under-voltage when hub C was
   hot-plugged and another at boot; none during any acquisition
-  (`vcgencmd get_throttled` keeps both as sticky bits, `0x50000`).
+  (`vcgencmd get_throttled` keeps both as sticky bits, `0x50000`). With the
+  HAT powered from its 40-pin header, the CM5 logged no under-voltage
+  (`get_throttled` read `0x0` before and after the HAT's runs), and none of
+  the HAT's four ports reported an over-current.
 
 The hub's transaction translator changes the full-speed scheduling path.
 This is consistent with the [Raspberry Pi maintainer's observations](https://github.com/raspberrypi/linux/issues/6141#issuecomment-2457483587)
@@ -158,7 +167,7 @@ need not match.
 | `custom-22` | Raspberry Pi CM4, Debian 13 arm64 | PPK2 `E761E53F` | host units (`ptp4l-client`, `phc2sys-client`, `pps-enable`), linuxptp 4.2, since 2026-11-06; the service in the `monitoring-service` container (`--ptp host`) | DUT externally powered: **ampere-meter only, never source mode**; `5b21b63` installed from an archive on 2026-11-07, PPS proven through the service (20 s at `-s 100`: 18 contiguous seconds of exactly 100 rows); before, `23a3772` from 2026-11-06 (until then the container ran the stack); no forge credentials on the node |
 | `custom-23` | Raspberry Pi CM4, Debian 13 arm64 | PPK2 `E6F6FC62` | host units (`ptp4l-client`, `phc2sys-client`, `pps-enable`), linuxptp 4.2, since 2026-11-06; the service in the `monitoring-service` container (`--ptp host`) | DUT externally powered: **ampere-meter only, never source mode**; `5b21b63` installed from an archive on 2026-11-07, PPS proven through the service (20 s at `-s 100`: 19 contiguous seconds of exactly 100 rows); before, `23a3772` from 2026-11-06 (until then a pre-ADR-0013 image whose container ran the stack) |
 | `wifi-sut-1` | Raspberry Pi CM4 on an IO Board 4, Debian 13 arm64 (since 2026-10-28: the former CM4, Debian 12, failed) | PPK2 `FC637F17` since 2026-10-15; its PicoScope 2206B MSO `13033/0024` and current sensor unplugged since then | host units (`ptp4l-client`, `phc2sys-client`, `pps-enable`), linuxptp 4.2; the service in the `monitoring-service` container (`--ptp host`) | the PPK2 in series with the 3.3 V of a PCIe WiFi card in a LattePanda Mu: **ampere-meter only** (A19); installed from an archive |
-| `cm5` | Raspberry Pi CM5 Lite on an IO Board 5, Debian 13 arm64, kernel 6.18.50 (since 2026-10-29), EEPROM 2026-09-25 (updated 2026-10-30) | PPK2 `D3955D0A48FB` | host units (`ptp4l-client`, `phc2sys-client`, `pps-enable`), linuxptp 4.2; the service as the host unit `monitoring-service` (bare metal, `--ptp host --tcp-service`); `systemd-timesyncd` disabled | DUT externally powered: **ampere-meter only, never source mode**; installed from an archive; follows its own LAN's grandmaster (`d83add.fffe.dffc47`), not `custom-24`; PHC = the PHY's `/dev/ptp0` (`SYNC_OUT`). **USB hub workaround:** the PPK2 goes through an external USB 2.0 or USB 3 hub, powered or bus-powered; three hubs pass (2026-11-02, 2026-11-06), direct USB loses about 16.6 percent. Since 2026-11-06 the PPK2 sits behind hub B (bus-powered USB 2.0, Genesys `05e3:0608` rev 9.01). See the CM5 USB hub workaround above |
+| `cm5` | Raspberry Pi CM5 Lite on an IO Board 5, Debian 13 arm64, kernel 6.18.50 (since 2026-10-29), EEPROM 2026-09-25 (updated 2026-10-30) | PPK2 `D3955D0A48FB` | host units (`ptp4l-client`, `phc2sys-client`, `pps-enable`), linuxptp 4.2; the service as the host unit `monitoring-service` (bare metal, `--ptp host --tcp-service`); `systemd-timesyncd` disabled | DUT externally powered: **ampere-meter only, never source mode**; installed from an archive; follows its own LAN's grandmaster (`d83add.fffe.dffc47`), not `custom-24`; PHC = the PHY's `/dev/ptp0` (`SYNC_OUT`). **USB hub workaround:** the PPK2 goes through an external USB 2.0 or USB 3 hub, powered or bus-powered, or the Waveshare USB HUB HAT; three hubs (2026-11-02, 2026-11-06) and the HAT (2026-12-06) pass, direct USB loses about 16.6 percent. The PPK2 sits behind the HAT, left in place after its validation on 2026-12-06; from 2026-11-06 until the HAT was fitted (date not recorded) it sat behind hub B (bus-powered USB 2.0, Genesys `05e3:0608` rev 9.01). See the CM5 USB hub workaround above |
 | `custom-24` | Raspberry Pi CM5 Lite, Debian 13 arm64 | none: the PTP grandmaster | itself (`ptp4l-grandmaster`, `phc2sys-grandmaster`), linuxptp 4.2 | shared infrastructure, read-only for this project except its PTP units' boot order (2026-10-16) and its announced UTC offset (2026-10-20), both below; serves `eth0` (`custom-22`, `custom-23`) and VLAN 472 (`wifi-sut-1`) |
 
 All three slaves follow `custom-24`, which has no external reference,
