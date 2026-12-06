@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Shell options inherited through SHELLOPTS or BASHOPTS would change what the
+# wizard exports (allexport), prints (xpg_echo) or matches (nocasematch).
+set +o allexport
+shopt -u nocasematch xpg_echo
 
 # Install wizard (ADR 0019): a whiptail front end to install.sh (bare metal) and
 # install-docker.sh (Docker). It probes the host first (board, PTP hardware
@@ -35,8 +39,10 @@ DEVICE_TREE_MODEL="${DEVICE_TREE_MODEL:-/proc/device-tree/model}"
 SYS_ROOT="${SYS_ROOT:-/sys}"
 DEV_ROOT="${DEV_ROOT:-/dev}"
 INSTALL_DIR="${INSTALL_DIR:-/opt/monitoring}"
-DOCKER_DIR="${MONITORING_DOCKER_DIR:-/opt/monitoring-docker}"
-DEFAULT_DOCKER_DIR="${DOCKER_DIR}"
+# The deployment directory whose .env a re-run reads: the wizard's own input,
+# passed to install-docker.sh by the command when it differs from the default.
+DEFAULT_DOCKER_DIR="/opt/monitoring-docker"
+DOCKER_DIR="${MONITORING_DOCKER_DIR:-${DEFAULT_DOCKER_DIR}}"
 WHIPTAIL="${WHIPTAIL:-whiptail}"
 LOG_FILE="${LOG_FILE:-/var/log/monitoring-install.log}"
 
@@ -62,6 +68,16 @@ NET_URLS=(https://astral.sh https://github.com https://raw.githubusercontent.com
           https://download.docker.com https://registry-1.docker.io)
 DEFAULT_CONTROL_ADDR="0.0.0.0:9000"
 DEFAULT_DATA_ADDR="0.0.0.0:9001"
+# The installers' settings and the variables their compose files interpolate.
+# The wizard's command is their only source (ADR 0019, amendment 4): the
+# command unsets those this shell would pass on and does not assign.
+INSTALLER_SETTINGS=(ARCHIVE BUILD_TESTPTP FORCE_EXTRA INSTALL_DEV INSTALL_SERVICES PTP_STACK
+    SKIP_CLONE STOP_HOST_PTP TCP_SERVICE TESTPTP_REF UV_PYTHON_INSTALL_DIR
+    MONITORING_CONTROL_ADDR MONITORING_DATA_ADDR MONITORING_ADECWATTS_CONFIG
+    MONITORING_MCP39F_CONFIG REPO_URL REPO_REF PTP_ONLY GPIO_EXTRA MONITORING_DOCKER_DIR
+    MONITORING_IMAGE MONITORING_IMAGE_NAME MONITORING_CONTAINER MONITORING_PROJECT
+    ADECWATTS_CONFIG ADECWATTS_PORT MCP39F_CONFIG MCP39F_PORT MONITORING_PTP_STACK
+    MONITORING_GPIO_EXTRA)
 # install-docker.sh's defaults for its image, container and Compose project.
 DEFAULT_IMAGE_NAME="monitoring-service"
 DEFAULT_CONTAINER_NAME="monitoring-service"
@@ -738,12 +754,44 @@ render_line() {
     echo "${line% }"
 }
 
+# The names of INSTALLER_SETTINGS that a child of this shell would inherit (set
+# and exported) and that the command's assignments ($@, NAME=value words) do
+# not set, one per line.
+inherited_settings() {
+    local name word assigned
+    for name in "${INSTALLER_SETTINGS[@]}"; do
+        [ -n "${!name+set}" ] || continue
+        [[ "$(declare -p "${name}" 2>/dev/null)" =~ ^declare\ -[A-Za-z]*x ]] || continue
+        assigned=0
+        for word in "$@"; do
+            [ "${word%%=*}" != "${name}" ] || assigned=1
+        done
+        [ "${assigned}" = "1" ] || echo "${name}"
+    done
+}
+
+# Fill the array named $1 with a command as it runs and as it is shown: env,
+# which unsets the inherited installer settings and sets the command's
+# assignments (the array named $2), then the command itself (named $3).
+run_words() {
+    local -n words="$1" assignments="$2" command="$3"
+    local name
+    words=(env)
+    while IFS= read -r name; do
+        words+=(-u "${name}")
+    done < <(inherited_settings "${assignments[@]}")
+    words+=(DEBIAN_FRONTEND=noninteractive "${assignments[@]}" "${command[@]}")
+}
+
 # The command as one shell line, after the one run before it, if any.
 render_command() {
+    local -a pre_words=() main_words=()
     if [ "${#PRE_CMD[@]}" -gt 0 ]; then
-        render_line "${PRE_ENV[@]}" "${PRE_CMD[@]}"
+        run_words pre_words PRE_ENV PRE_CMD
+        render_line "${pre_words[@]}"
     fi
-    render_line "${CMD_ENV[@]}" "${CMD[@]}"
+    run_words main_words CMD_ENV CMD
+    render_line "${main_words[@]}"
 }
 
 # ------------------------------------------------------------------- UI -----
@@ -1521,22 +1569,23 @@ run_install() {
     } >>"${LOG_FILE}"
     log "Running: $(render_command)"
     log "Log: ${LOG_FILE}"
+    # The commands run are the ones shown: the installers get the settings
+    # the command names and no others from this environment.
+    local -a pre_words=() main_words=()
+    if [ "${#PRE_CMD[@]}" -gt 0 ]; then
+        run_words pre_words PRE_ENV PRE_CMD
+    fi
+    run_words main_words CMD_ENV CMD
     set +e
     (
         set -e
         ensure_prerequisites
-        # The installers get the records drivers' settings the command
-        # names, and no others from this environment (install-docker.sh
-        # refuses them without their driver, install.sh without its TCP
-        # unit). install.sh first when it installs the host's units: a
-        # failure stops here, before install-docker.sh.
-        local -a clean_env=(env -u ADECWATTS_CONFIG -u ADECWATTS_PORT
-            -u MONITORING_ADECWATTS_CONFIG -u MCP39F_CONFIG -u MCP39F_PORT
-            -u MONITORING_MCP39F_CONFIG DEBIAN_FRONTEND=noninteractive)
-        if [ "${#PRE_CMD[@]}" -gt 0 ]; then
-            "${clean_env[@]}" "${PRE_ENV[@]}" "${PRE_CMD[@]}"
+        # install.sh first when it installs the host's units: a failure stops
+        # here, before install-docker.sh.
+        if [ "${#pre_words[@]}" -gt 0 ]; then
+            "${pre_words[@]}"
         fi
-        "${clean_env[@]}" "${CMD_ENV[@]}" "${CMD[@]}"
+        "${main_words[@]}"
     ) </dev/null 2>&1 | tee -a "${LOG_FILE}"
     rc="${PIPESTATUS[0]}"
     set -e

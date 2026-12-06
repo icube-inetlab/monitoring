@@ -559,13 +559,84 @@ class TestParseArgs:
 
 
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# ADR 0019 amendment 4, 4.2: the names an installer command unsets (`-u NAME`)
+# when set (even empty) in the wizard's launch environment and not assigned by
+# the command, in this order: the installers' settings and the variables their
+# compose files interpolate (DRIVERS and DEBIAN_FRONTEND always assigned).
+ISOLATED = ("ARCHIVE BUILD_TESTPTP FORCE_EXTRA INSTALL_DEV INSTALL_SERVICES PTP_STACK SKIP_CLONE "
+            "STOP_HOST_PTP TCP_SERVICE TESTPTP_REF UV_PYTHON_INSTALL_DIR MONITORING_CONTROL_ADDR "
+            "MONITORING_DATA_ADDR MONITORING_ADECWATTS_CONFIG MONITORING_MCP39F_CONFIG REPO_URL "
+            "REPO_REF PTP_ONLY GPIO_EXTRA MONITORING_DOCKER_DIR MONITORING_IMAGE MONITORING_IMAGE_NAME "
+            "MONITORING_CONTAINER MONITORING_PROJECT ADECWATTS_CONFIG ADECWATTS_PORT MCP39F_CONFIG "
+            "MCP39F_PORT MONITORING_PTP_STACK MONITORING_GPIO_EXTRA").split()
+# Every rendered installer command starts so (4.1).
+ENV_PREFIX = "env"
+FRONTEND = "DEBIAN_FRONTEND=noninteractive"
+
+
+def shell_words(line: str) -> list[str]:
+    """``line``'s words as bash reads them: shlex, but bash itself for a printf %q
+    ``$'...'`` word (a newline in a value), which shlex does not know."""
+    if "$'" not in line:
+        return shlex.split(line)
+    result = subprocess.run(["bash", "-c", 'eval "set -- $1"; printf "%s\\0" "$@"', "words", line],
+                            capture_output=True, text=True, check=True, timeout=TIMEOUT)
+    return result.stdout.split("\0")[:-1]
+
+
+def split_full(line: str) -> tuple[list[str], list[str], list[str]]:
+    """An installer command as the wizard renders it (ADR 0019 amendment 4, 4.1):
+    ``env [-u NAME]... DEBIAN_FRONTEND=noninteractive NAME=value... bash ...``, read
+    back as a shell would. Its unset names (in order), its assignments after
+    DEBIAN_FRONTEND (in order), then the command's words; the form is checked."""
+    words = shell_words(line)
+    assert words[:1] == [ENV_PREFIX], line
+    i, unset = 1, []
+    while words[i] == "-u":
+        unset.append(words[i + 1])
+        i += 2
+    assert words[i] == FRONTEND, line
+    count = next(j for j in range(i + 1, len(words)) if not ASSIGNMENT.match(words[j]))
+    assigns = words[i + 1:count]
+    assert words[count] == "bash", line
+    # The list's order, each once, none of them assigned too.
+    assert unset == [name for name in ISOLATED if name in unset], line
+    assert not {word.split("=", 1)[0] for word in assigns} & {*unset, "DEBIAN_FRONTEND"}, line
+    return unset, assigns, words[count:]
 
 
 def split_command(line: str) -> tuple[list[str], list[str]]:
-    """A shell line's leading variable assignments (sorted), then the command's words."""
-    words = shlex.split(line)
-    count = next(i for i, word in enumerate(words) if not ASSIGNMENT.match(word))
-    return sorted(words[:count]), words[count:]
+    """An installer command's assignments (sorted, DEBIAN_FRONTEND apart), then the
+    command's words (:func:`split_full`)."""
+    _, assigns, command = split_full(line)
+    return sorted(assigns), command
+
+
+UNSET_WORDS = re.compile(r" -u (?:" + "|".join(ISOLATED) + r")(?= )")
+
+
+def no_unset(text: str) -> str:
+    """``text`` without its commands' ``-u NAME`` words: what a run shows apart from
+    the launch environment's cleanup (4.2), which run_setup checks on every command."""
+    return UNSET_WORDS.sub("", text)
+
+
+def unset_free(screens: list[dict]) -> list[dict]:
+    """Each screen with :func:`no_unset` applied to its text."""
+    return [{**screen, "text": no_unset(screen.get("text", ""))} if "text" in screen else screen
+            for screen in screens]
+
+
+def expected_unset(environment: dict[str, str], assigns: list[str]) -> list[str]:
+    """The ``-u`` names of a command assigning ``assigns`` from ``environment`` (4.2)."""
+    assigned = {word.split("=", 1)[0] for word in assigns}
+    return [name for name in ISOLATED if name in environment and name not in assigned]
+
+
+def assert_isolated(line: str, environment: dict[str, str]) -> None:
+    """The command ``line`` unsets exactly what ``environment`` sets and it does not assign."""
+    unset, assigns, _ = split_full(line)
+    assert unset == expected_unset(environment, assigns), line
 
 
 def rendered(**answers: str) -> tuple[list[str], list[str]]:
@@ -573,6 +644,7 @@ def rendered(**answers: str) -> tuple[list[str], list[str]]:
     assigns = "; ".join(f"{name}={shlex.quote(value)}" for name, value in answers.items())
     out = lines(source(f"{assigns}; build_command; render_command"))
     assert len(out) == 1, out
+    assert_isolated(out[0], {"PATH": os.environ["PATH"]})
     return split_command(out[0])
 
 
@@ -726,6 +798,7 @@ def rendered_in(environment: dict[str, str], **answers: str) -> tuple[list[str],
     assigns = "; ".join(f"{name}={shlex.quote(value)}" for name, value in answers.items())
     out = lines(source(f"{assigns}; build_command; render_command", environment))
     assert len(out) == 1, out
+    assert_isolated(out[0], {"PATH": os.environ["PATH"], **environment})
     return split_command(out[0])
 
 
@@ -1655,6 +1728,14 @@ def run_setup(host: Host, answers: list, *args: str, stdin_tty: bool = True,
     # Every answer given was asked for: a question the wizard skipped shows.
     assert int(host.index.read_text() or 0) == len(answers), (
         f"answers left unasked: {answers[int(host.index.read_text() or 0):]}; screens: {screens}")
+    # Every command printed (a dry run's) or shown (a summary's) unsets exactly
+    # the listed names this launch environment sets and it does not assign
+    # (ADR 0019 amendment 4, 4.2).
+    shown = [*command_lines(stdout), *(line for screen in screens if screen["kind"] == "yesno"
+                                       for line in command_lines(screen["text"]))]
+    for line in shown:
+        assert_isolated(line[line.index(ENV_PREFIX + " "):] if not line.startswith(ENV_PREFIX)
+                        else line, host.env())
     return Run(proc.returncode, stdout, err_file.read_text(), screens)
 
 
@@ -1746,10 +1827,12 @@ def printf_q(words: list[str]) -> list[str]:
     return quoted
 
 
-def shell_line(env: list[str], cmd: list[str]) -> str:
-    """A command as render_command gives it: each word as bash's printf %q gives it, the
-    variables first, joined by single spaces."""
-    return " ".join(printf_q([*env, *cmd]))
+def shell_line(env: list[str], cmd: list[str], unset: list[str] | tuple[str, ...] = ()) -> str:
+    """A command as render_command gives it (ADR 0019 amendment 4, 4.1): ``env``, a
+    ``-u NAME`` per ``unset``, DEBIAN_FRONTEND, the variables, the command; each word
+    as bash's printf %q gives it, joined by single spaces."""
+    words = [ENV_PREFIX, *(word for name in unset for word in ("-u", name)), FRONTEND, *env, *cmd]
+    return " ".join(printf_q(words))
 
 
 def tree_of(root: Path) -> dict[str, bytes | None]:
@@ -1874,7 +1957,7 @@ class TestDryRun:
                                no(), yes()])
         assert run.returncode == 0, run.stderr
         assert printed_command(run.stdout) == (
-            ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "container"])
+            docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "container"])
         # The deployment's directory, MONITORING_DOCKER_DIR's, is in the summary.
         assert str(host.docker_dir) in run.stdout
         assert_nothing_changed(host)
@@ -1909,6 +1992,8 @@ class TestDryRun:
         assert run.returncode == 0, run.stderr
         assert run.kinds == [*START, "yesno", "yesno"]
         env, (installer, *rest) = command
+        if target == "docker":
+            env = docker_env(host, *env)
         assert printed_command(run.stdout) == (
             env, ["bash", str(host.setup_sh.parent / installer), *rest])
         assert_nothing_changed(host)
@@ -1950,7 +2035,7 @@ class TestDryRun:
         if target == "bare-metal":
             assert "--tcp-service" in cmd
         else:
-            assert env == ["DRIVERS=ppk2", "STOP_HOST_PTP=1"]
+            assert env == docker_env(host, "DRIVERS=ppk2", "STOP_HOST_PTP=1")
         assert_nothing_changed(host)
 
     def test_a_dry_run_without_curl_installs_nothing(self, host, tools_without_curl):
@@ -2375,7 +2460,7 @@ class TestNavigation:
         assert again_asked["text"] == first["text"]
         stack = "container" if before == "ptp" else "none"
         assert printed_command(run.stdout) == (
-            ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", stack])
+            docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", stack])
         assert_nothing_changed(host)
 
     # A test deployment's names, directory and endpoints (ADR 0019 s8).
@@ -2520,7 +2605,7 @@ class TestDrivers:
                                menu("container"), no(), yes()])
         assert run.returncode == 0, run.stderr
         assert run.questions == [*START, "checklist", "menu", "yesno", "yesno"]
-        assert printed_command(run.stdout)[0] == ["DRIVERS=picoscope"]
+        assert printed_command(run.stdout)[0] == docker_env(host, "DRIVERS=picoscope")
 
     @pytest.mark.parametrize(("devices", "pico"), [
         ([("1-1", "1915", "c00a")], "OFF"),
@@ -2548,7 +2633,7 @@ class TestDrivers:
                                         "mcp39f": "OFF"}
         assert dict(again["items"]) == {"ppk2": "OFF", "picoscope": "ON", "adecwatts": "OFF",
                                         "mcp39f": "OFF"}
-        assert printed_command(run.stdout)[0] == ["DRIVERS=picoscope"]
+        assert printed_command(run.stdout)[0] == docker_env(host, "DRIVERS=picoscope")
 
     # USB devices: the PPK2, a PicoScope, a CP2102 (the MV2's bridge, a generic chip).
     PPK2 = ("1-1", "1915", "c00a")
@@ -2587,7 +2672,7 @@ class TestDrivers:
         assert drivers["items"] == items
         assert drivers["labels"] == self.labels("PPK2" in devices, "PICO" in devices,
                                                 "CP2102" in devices)
-        assert printed_command(run.stdout)[0] == ["DRIVERS=ppk2"]
+        assert printed_command(run.stdout)[0] == docker_env(host, "DRIVERS=ppk2")
 
     @pytest.mark.parametrize("device", [
         ("1-3", "10c4", "ea70"), ("1-3", "10c4", "ea61"), ("1-3", "1a86", "ea60"),
@@ -2626,7 +2711,7 @@ class TestDrivers:
                               *(["mv2_action", "mv2_config", "mv2_port"] if docker else []), "summary"]
         env, cmd = printed_command(run.stdout)
         if target == "docker":
-            assert (env, cmd) == (sorted([f"DRIVERS={','.join(ticked)}", *settings]),
+            assert (env, cmd) == (docker_env(host, f"DRIVERS={','.join(ticked)}", *settings),
                                   ["bash", str(host.install_docker_sh), "--ptp", "none"])
         else:
             assert (env, cmd) == (sorted([f"DRIVERS={','.join(ticked)}", "INSTALL_SERVICES=0"]),
@@ -2658,15 +2743,15 @@ class TestDrivers:
         assert first["items"] == [["ppk2", "ON"], ["picoscope", "OFF"], ["adecwatts", "OFF"],
                                   ["mcp39f", "OFF"]]
         assert second["items"] == again
-        assert printed_command(run.stdout)[0] == sorted(
-            [f"DRIVERS={','.join(chosen)}", *(settings if with_mv2 else [])])
+        assert printed_command(run.stdout)[0] == docker_env(
+            host, f"DRIVERS={','.join(chosen)}", *(settings if with_mv2 else []))
 
     def test_unticking_adecwatts_on_the_way_back_drops_it(self, host):
         host.model(PI4B)
         run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2", "adecwatts"),
                                esc("yesno"), checklist("ppk2"), no(), yes()])
         assert run.returncode == 0, run.stderr
-        assert printed_command(run.stdout)[0] == ["DRIVERS=ppk2"]
+        assert printed_command(run.stdout)[0] == docker_env(host, "DRIVERS=ppk2")
 
     @pytest.mark.parametrize("back", [cancel("checklist"), esc("checklist")], ids=["back", "esc"])
     def test_back_or_esc_on_the_drivers_keeps_adecwatts_chosen(self, host, back):
@@ -2687,7 +2772,7 @@ class TestDrivers:
         _, backed, last = screens_named(run, "drivers")
         expected = [["ppk2", "OFF"], ["picoscope", "OFF"], ["adecwatts", "ON"], ["mcp39f", "OFF"]]
         assert (backed["items"], last["items"]) == (expected, expected)
-        assert printed_command(run.stdout)[0] == sorted(["DRIVERS=adecwatts", *settings])
+        assert printed_command(run.stdout)[0] == docker_env(host, "DRIVERS=adecwatts", *settings)
 
     @pytest.mark.parametrize(("answer", "expected"), [
         ("ppk2\npicoscope\nadecwatts\n", "ppk2,picoscope,adecwatts"),
@@ -2831,7 +2916,7 @@ class TestPtpScreen:
         # The host's stack is kept: no consent screen.
         assert run.kinds == [*START, "menu", "yesno", "yesno"]
         assert printed_command(run.stdout) == (
-            ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "host"])
+            docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "host"])
 
     @pytest.mark.parametrize(("active", "enabled"), [
         ([], HOST_UNITS), (HOST_UNITS[:2], HOST_UNITS), (HOST_UNITS[1:], []),
@@ -2853,7 +2938,7 @@ class TestPtpScreen:
         assert ptp["descriptions"][2] == HOST_INSTALLED_FIRST
         assert not_offered(ptp) == []
         assert printed_command(run.stdout) == (
-            ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "none"])
+            docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "none"])
 
     def test_the_container_stack_retires_the_units_in_use_after_consent(self, host):
         host.extra["STUB_ENABLED"] = "pps-enable.service"
@@ -2862,7 +2947,7 @@ class TestPtpScreen:
         assert run.returncode == 0, run.stderr
         assert run.kinds == [*START, "menu", "yesno", "yesno", "yesno"]
         assert printed_command(run.stdout) == (
-            ["DRIVERS=ppk2", "STOP_HOST_PTP=1"],
+            docker_env(host, "DRIVERS=ppk2", "STOP_HOST_PTP=1"),
             ["bash", str(host.install_docker_sh), "--ptp", "container"])
         assert_nothing_changed(host)
 
@@ -2887,7 +2972,7 @@ class TestPtpScreen:
         assert run.kinds == [*START, "menu", "yesno", "menu", "yesno", "yesno"]
         assert run.screens[7]["items"] == run.screens[5]["items"]
         assert printed_command(run.stdout) == (
-            ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "none"])
+            docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "none"])
         assert_nothing_changed(host)
 
     def test_the_consent_is_asked_again_after_a_refusal(self, host):
@@ -2897,7 +2982,7 @@ class TestPtpScreen:
         assert run.returncode == 0, run.stderr
         assert run.kinds == [*START, "menu", "yesno", "menu", "yesno", "yesno", "yesno"]
         assert run.screens[8]["text"] == run.screens[6]["text"]
-        assert printed_command(run.stdout)[0] == ["DRIVERS=ppk2", "STOP_HOST_PTP=1"]
+        assert printed_command(run.stdout)[0] == docker_env(host, "DRIVERS=ppk2", "STOP_HOST_PTP=1")
 
     def test_a_consent_given_then_undone_on_the_way_back_is_not_kept(self, host):
         host.extra.update({"STUB_ACTIVE": " ".join(HOST_UNITS),
@@ -2911,7 +2996,7 @@ class TestPtpScreen:
         assert run.kinds == [*START, "menu", "yesno", "yesno", "inputbox", "menu", "yesno",
                              "yesno"]
         assert printed_command(run.stdout) == (
-            ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "host"])
+            docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "host"])
 
     # A host whose PPS/PTP units are in use, where the container's stack is
     # offered: Docker (always offered), or bare metal beside a container's
@@ -2926,6 +3011,8 @@ class TestPtpScreen:
         env = ["DRIVERS=ppk2", *(["STOP_HOST_PTP=1"] if stop else [])]
         if target == "bare-metal" and stack == "none":
             return sorted([*env, "INSTALL_SERVICES=0"]), ["bash", str(installer)]
+        if target == "docker":
+            env = with_six(host, env)
         return sorted(env), ["bash", str(installer), "--ptp", stack]
 
     @pytest.mark.parametrize("target", ["docker", "bare-metal"])
@@ -3042,7 +3129,7 @@ class TestPtpScreen:
         note = [line for line in ptp["text"].splitlines()
                 if line.startswith("Not offered: container")]
         assert len(note) == 1 and "ptp-container" in note[0], ptp["text"]
-        docker = (sorted(["DRIVERS=adecwatts", *settings]),
+        docker = (docker_env(host, "DRIVERS=adecwatts", *settings),
                   ["bash", str(host.install_docker_sh), "--ptp", default])
         first = default == "host" and not active
         commands = printed_commands(run.stdout)
@@ -3091,7 +3178,8 @@ class TestPtpScreen:
         assert "container" not in not_offered(ptp)
         env, cmd = printed_command(run.stdout)
         installer = host.install_docker_sh if target == "docker" else host.install_sh
-        assert (env, cmd) == (sorted([f"DRIVERS={','.join(drivers)}", *(given if settings else [])]),
+        mine = [f"DRIVERS={','.join(drivers)}", *(given if settings else [])]
+        assert (env, cmd) == (docker_env(host, *mine) if target == "docker" else sorted(mine),
                               ["bash", str(installer), "--ptp", default])
         assert_nothing_changed(host)
         if target == "docker":
@@ -3135,7 +3223,7 @@ class TestPtpScreen:
         first_run = ([([f"DRIVERS={','.join(then)}"], ["bash", str(host.install_sh), "--ptp", "host"])]
                      if stack == "host" else [])
         assert printed_commands(run.stdout) == [*first_run, (
-            sorted([f"DRIVERS={','.join(then)}", *given]),
+            docker_env(host, f"DRIVERS={','.join(then)}", *given),
             ["bash", str(host.install_docker_sh), "--ptp", stack])]
         assert_nothing_changed(host)
 
@@ -3409,7 +3497,7 @@ class TestPtpContainerScreen:
         assert summary_block_of(summary) == ["PPS/PTP:      ptp-container",
                                              "              container monitoring-service-ptp"]
         env, cmd = printed_command(run.stdout)
-        assert (env, cmd) == (["DRIVERS=ppk2"],
+        assert (env, cmd) == (docker_env(host, "DRIVERS=ppk2"),
                               ["bash", str(host.install_docker_sh), "--ptp", "ptp-container"])
         assert_nothing_changed(host)
         checks = install_docker_checks(host, env, cmd[2:])
@@ -3428,7 +3516,7 @@ class TestPtpContainerScreen:
                                                   MV2_ALONE_NEW_DEFAULT)
         assert self._described(ptp, "ptp-container") == self.DOCKER_ITEM
         env, cmd = printed_command(run.stdout)
-        assert (env, cmd) == (sorted(["DRIVERS=adecwatts", *settings]),
+        assert (env, cmd) == (docker_env(host, "DRIVERS=adecwatts", *settings),
                               ["bash", str(host.install_docker_sh), "--ptp", "ptp-container"])
         assert_nothing_changed(host)
         checks = install_docker_checks(host, env, cmd[2:])
@@ -3506,7 +3594,8 @@ class TestPtpContainerScreen:
         assert "pps-enable.service" in consent["text"]
         installer = host.install_docker_sh if target == "docker" else host.install_sh
         env, cmd = printed_command(run.stdout)
-        assert (env, cmd) == (["DRIVERS=ppk2", "STOP_HOST_PTP=1"],
+        stop = ["DRIVERS=ppk2", "STOP_HOST_PTP=1"]
+        assert (env, cmd) == (docker_env(host, *stop) if target == "docker" else stop,
                               ["bash", str(installer), "--ptp", "ptp-container"])
         (summary,) = screens_named(run, "summary")
         block = summary_block_of(summary)
@@ -3544,7 +3633,7 @@ class TestPtpContainerScreen:
         # can install them (ADR 0019 amendment 2 s4).
         assert first["default"] == ("host" if target == "docker" else "none")
         assert again["default"] == "ptp-container"
-        expected = ((["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        expected = ((docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "none"])
                     if target == "docker" else
                     (["DRIVERS=ppk2", "INSTALL_SERVICES=0"], ["bash", str(host.install_sh)]))
         assert printed_command(run.stdout) == expected
@@ -3561,7 +3650,9 @@ class TestPtpContainerScreen:
         first, again = screens_named(run, "consent")
         assert again["text"] == first["text"]
         assert (first["defaultno"], again["defaultno"]) == (True, True)
-        assert printed_command(run.stdout)[0] == ["DRIVERS=ppk2", "STOP_HOST_PTP=1"]
+        stop = ["DRIVERS=ppk2", "STOP_HOST_PTP=1"]
+        assert printed_command(run.stdout)[0] == (docker_env(host, *stop) if target == "docker"
+                                                  else stop)
         assert_nothing_changed(host)
 
     def test_the_consent_given_then_undone_on_the_way_back_is_not_kept(self, host):
@@ -3574,7 +3665,7 @@ class TestPtpContainerScreen:
         assert names(run) == [*START_NAMES, "ptp", "consent", "names", "ptp", "names", "summary"]
         assert screens_named(run, "ptp")[1]["default"] == "ptp-container"
         assert printed_command(run.stdout) == (
-            ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "none"])
+            docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "none"])
 
     @pytest.mark.parametrize("back", [cancel("menu"), esc("menu")], ids=["cancel", "esc"])
     def test_back_from_the_menu_keeps_the_other_answers(self, host, back):
@@ -3598,7 +3689,8 @@ class TestPtpContainerScreen:
         assert drivers["items"] == [["ppk2", "OFF"], ["picoscope", "ON"], ["adecwatts", "OFF"],
                                     ["mcp39f", "OFF"]]
         assert printed_command(run.stdout) == (
-            ["DRIVERS=picoscope"], ["bash", str(host.install_docker_sh), "--ptp", "ptp-container"])
+            docker_env(host, "DRIVERS=picoscope"),
+            ["bash", str(host.install_docker_sh), "--ptp", "ptp-container"])
         assert_nothing_changed(host)
 
     def test_changed_names_name_the_ptp_container(self, host):
@@ -3739,7 +3831,7 @@ class TestPtpContainerScreen:
                                           no(), yes()), "--dry-run", as_root=True)
         assert run.returncode == 0, run.stderr
         assert printed_command(run.stdout) == (
-            ["DRIVERS=ppk2", "STOP_HOST_PTP=1"],
+            docker_env(host, "DRIVERS=ppk2", "STOP_HOST_PTP=1"),
             ["bash", str(host.install_docker_sh), "--ptp", "ptp-container"])
         assert "container monitoring-service-ptp" in run.stdout
         assert_nothing_changed(host)
@@ -4143,7 +4235,8 @@ class TestHostUnitsCommand:
         expected = (["DRIVERS=ppk2,adecwatts"],
                     ["bash", INSTALL_SH, "--archive", "/srv/m.tar.gz", "--ptp", "host"])
         assert split_command(out[0]) == expected
-        assert out[0] == shell_line(*expected)
+        # The launch environment's listed names unset, none assigned (amendment 4, 4.2).
+        assert out[0] == shell_line(*expected, expected_unset(environment, expected[0]))
 
     @pytest.mark.parametrize(("target", "stack", "active", "installer"), [
         ("docker", "host", "3", INSTALL_DOCKER_SH), ("docker", "container", "0", INSTALL_DOCKER_SH),
@@ -4364,7 +4457,7 @@ class TestHostUnitsScreens:
         assert RETIRED_HOST_NOTE not in ptp["text"]
         # none answered: install-docker.sh alone.
         assert printed_commands(run.stdout) == [(
-            sorted([f"DRIVERS={drivers}", *settings]),
+            docker_env(host, f"DRIVERS={drivers}", *settings),
             ["bash", str(host.install_docker_sh), *source_words(host, archive), "--ptp", "none"])]
         assert_nothing_changed(host, installed=before)
         for screen in run.screens:
@@ -4444,9 +4537,11 @@ class TestHostUnitsScreens:
         assert printed_commands(run.stdout) == [
             *([([f"DRIVERS={drivers}"], ["bash", str(host.install_sh), *words, "--ptp", "host"])]
               if first else []),
-            (sorted([f"DRIVERS={drivers}", *settings, *(["STOP_HOST_PTP=1"] if consent else []),
-                     # A .env read: the six settings (ADR 0019, amendment 3).
-                     *(deployed_settings(host) if recorded else [])]),
+            (docker_env(host, f"DRIVERS={drivers}", *settings,
+                        *(["STOP_HOST_PTP=1"] if consent else []),
+                        # A .env read: the six settings (ADR 0019, amendment 3);
+                        # none read, the launch ones (amendment 4, 4.3).
+                        *(deployed_settings(host) if recorded else [])),
              ["bash", str(host.install_docker_sh), *words, "--ptp", default])]
         (shown,) = screens_named(run, "summary")
         label, commands = summary_commands(shown["text"])
@@ -4487,9 +4582,10 @@ class TestHostUnitsScreens:
         assert printed_commands(run.stdout) == [
             *([(["DRIVERS=adecwatts"], ["bash", str(host.install_sh), *words, "--ptp", "host"])]
               if default == H else []),
-            (sorted(["DRIVERS=adecwatts", *settings,
-                     # A .env read: the six settings (ADR 0019, amendment 3).
-                     *(deployed_settings(host) if recorded else [])]),
+            (docker_env(host, "DRIVERS=adecwatts", *settings,
+                        # A .env read: the six settings (ADR 0019, amendment 3);
+                        # none read, the launch ones (amendment 4, 4.3).
+                        *(deployed_settings(host) if recorded else [])),
              ["bash", str(host.install_docker_sh), *words, "--ptp", default])]
         (shown,) = screens_named(run, "summary")
         assert summary_commands(shown["text"])[0] == ("Commands:" if default == H else "Command:")
@@ -4507,7 +4603,7 @@ class TestHostUnitsScreens:
         assert (first["default"], highlighted(again)) == ("container", "host")
         assert printed_commands(run.stdout) == [
             (["DRIVERS=ppk2"], ["bash", str(host.install_sh), "--ptp", "host"]),
-            (["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "host"])]
+            (docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "host"])]
         assert_nothing_changed(host)
 
     @pytest.mark.parametrize("back", [no(), esc("yesno")], ids=["back", "esc"])
@@ -4524,11 +4620,11 @@ class TestHostUnitsScreens:
                               "names", "summary"]
         assert [highlighted(screen) for screen in screens_named(run, "ptp")] == [
             "container", "host", other]
-        line1 = shell_line(["DRIVERS=ppk2"], ["bash", str(host.install_sh), "--ptp", "host"])
+        line1 = host_line(host, ["DRIVERS=ppk2"], ["bash", str(host.install_sh), "--ptp", "host"])
         for screen, stack in zip(screens_named(run, "summary"), ["host", other, "host"],
                                  strict=True):
-            line2 = shell_line(["DRIVERS=ppk2"],
-                               ["bash", str(host.install_docker_sh), "--ptp", stack])
+            line2 = host_line(host, ["DRIVERS=ppk2"],
+                              ["bash", str(host.install_docker_sh), "--ptp", stack])
             if stack == "host":
                 assert summary_commands(screen["text"]) == ("Commands:", [line1, line2])
                 assert summary_block_of(screen) == ["PPS/PTP:      host",
@@ -4538,8 +4634,8 @@ class TestHostUnitsScreens:
                 assert summary_block_of(screen) == [
                     f"PPS/PTP:      {stack}",
                     *(["              container monitoring-service-ptp"] if stack == P else [])]
-        assert command_lines(run.stdout) == [line1, shell_line(
-            ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "host"])]
+        assert command_lines(run.stdout) == [line1, host_line(
+            host, ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "host"])]
         assert_nothing_changed(host)
 
     @pytest.mark.parametrize("back", [cancel("menu"), esc("menu")], ids=["cancel", "esc"])
@@ -4552,7 +4648,7 @@ class TestHostUnitsScreens:
         assert names(run) == [*START_NAMES, "ptp", "names", "ptp", "drivers", "ptp", "names",
                               "summary"]
         assert printed_commands(run.stdout) == [
-            (["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "container"])]
+            (docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "container"])]
         (shown,) = screens_named(run, "summary")
         assert summary_block_of(shown) == ["PPS/PTP:      container"]
         assert summary_commands(shown["text"])[0] == "Command:"
@@ -4602,7 +4698,7 @@ class TestHostUnitsScreens:
         assert names(run) == [*START_NAMES, "ptp", "consent", "names", "ptp", "names", "summary"]
         assert printed_commands(run.stdout) == [
             (["DRIVERS=ppk2"], ["bash", str(host.install_sh), "--ptp", "host"]),
-            (["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "host"])]
+            (docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "host"])]
         (shown,) = screens_named(run, "summary")
         assert summary_block_of(shown) == ["PPS/PTP:      host",
                                            HOST_FIRST_LINE.format(host.install_dir)]
@@ -4649,7 +4745,7 @@ class TestHostUnitsScreens:
         (first_env, first_cmd), (env, cmd) = printed_commands(run.stdout)
         assert (first_env, first_cmd) == ([f"DRIVERS={drivers}"],
                                           ["bash", str(host.install_sh), *words, "--ptp", "host"])
-        assert (env, cmd) == (sorted([f"DRIVERS={drivers}", *settings]),
+        assert (env, cmd) == (docker_env(host, f"DRIVERS={drivers}", *settings),
                               ["bash", str(host.install_docker_sh), *words, "--ptp", "host"])
         accepted = install_sh_checks(host, first_env, first_cmd[2:])
         assert accepted.returncode == 0, accepted.stderr
@@ -4677,7 +4773,7 @@ class TestHostUnitsScreens:
         assert run.returncode == 0, run.stderr
         assert names(run) == [*START_NAMES, "names", "summary"]
         assert printed_commands(run.stdout) == [
-            (["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "none"])]
+            (docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "none"])]
         assert summary_commands(screens_named(run, "summary")[0]["text"])[0] == "Command:"
         assert_nothing_changed(host)
 
@@ -4746,8 +4842,8 @@ class TestHostUnitsDryRun:
             "Deployment:   image monitoring-service, container monitoring-service, project monitoring",
             f"Directory:    {host.docker_dir}", "Endpoints:    0.0.0.0:9000, 0.0.0.0:9001", "",
             "Commands:",
-            shell_line(["DRIVERS=ppk2"], ["bash", str(host.install_sh), "--ptp", "host"]),
-            shell_line(["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "host"]),
+            host_line(host, ["DRIVERS=ppk2"], ["bash", str(host.install_sh), "--ptp", "host"]),
+            host_line(host, ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "host"]),
             "", f"Log: {host.log_file}"]
         assert shown["text"].splitlines() == expected
         # The same summary printed.
@@ -4774,8 +4870,8 @@ class TestHostUnitsInstall:
 
     @staticmethod
     def lines_of(host: Host, words: list[str], drivers: str = "ppk2") -> list[str]:
-        return [shell_line([f"DRIVERS={drivers}"],
-                           ["bash", str(installer), *words, "--ptp", "host"])
+        return [host_line(host, [f"DRIVERS={drivers}"],
+                          ["bash", str(installer), *words, "--ptp", "host"])
                 for installer in (host.install_sh, host.install_docker_sh)]
 
     @pytest.mark.parametrize(("model", "archive"), [(CM4, None), (CM4, "/srv/m.tar.gz"),
@@ -4913,7 +5009,7 @@ class TestHostUnitsInstall:
         assert first.get("DEBIAN_FRONTEND") == second.get("DEBIAN_FRONTEND") == "noninteractive"
         assert [split_command(line) for line in log_commands(host)] == [
             ([f"DRIVERS={drivers}"], ["bash", str(host.install_sh), "--ptp", "host"]),
-            (sorted([f"DRIVERS={drivers}", *settings]),
+            (docker_env(host, f"DRIVERS={drivers}", *settings),
              ["bash", str(host.install_docker_sh), "--ptp", "host"])]
         # The last screen: the host units' line right after the Docker lines,
         # before the MV2's.
@@ -4992,7 +5088,7 @@ class TestHostUnitsInstall:
         assert names(run) == [*START_NAMES, "ptp", "names", "summary", "names", "ptp", "drivers",
                               "target", "drivers", "ptp", "service", "summary", "msgbox"]
         first, last = screens_named(run, "summary")
-        line = shell_line(["DRIVERS=ppk2"], ["bash", str(host.install_sh), "--ptp", "host"])
+        line = host_line(host, ["DRIVERS=ppk2"], ["bash", str(host.install_sh), "--ptp", "host"])
         # The control: the Docker summary showed both commands.
         assert summary_commands(first["text"]) == ("Commands:", self.lines_of(host, []))
         assert summary_commands(last["text"]) == ("Command:", [line])
@@ -5228,12 +5324,14 @@ class TestAdecwattsRuns:
         return [*queue, yes()], settings
 
     @staticmethod
-    def expected_env(target: str, drivers: str, tcp: bool, settings: dict[str, str]) -> list[str]:
+    def expected_env(host: Host, target: str, drivers: str, tcp: bool,
+                     settings: dict[str, str]) -> list[str]:
         bare = target == "bare-metal"
-        return sorted([f"DRIVERS={drivers}", *(f"{name}={value}" for name, value in settings.items()),
-                       *(["INSTALL_SERVICES=0"] if bare else []),
-                       *(["MONITORING_CONTROL_ADDR=0.0.0.0:9000", "MONITORING_DATA_ADDR=0.0.0.0:9001"]
-                         if bare and tcp else [])])
+        words = [f"DRIVERS={drivers}", *(f"{name}={value}" for name, value in settings.items()),
+                 *(["INSTALL_SERVICES=0"] if bare else []),
+                 *(["MONITORING_CONTROL_ADDR=0.0.0.0:9000", "MONITORING_DATA_ADDR=0.0.0.0:9001"]
+                   if bare and tcp else [])]
+        return sorted(words) if bare else docker_env(host, *words)
 
     @pytest.mark.parametrize("decoys", [False, True], ids=["clean", "decoys"])
     @pytest.mark.parametrize(("target", "drivers", "tcp"), CASES, ids=CASE_IDS)
@@ -5246,7 +5344,7 @@ class TestAdecwattsRuns:
         run = run_setup(host, answers)
         assert run.returncode == 0, run.stderr
         env, cmd = printed_command(run.stdout)
-        assert env == self.expected_env(target, drivers, tcp, settings)
+        assert env == self.expected_env(host, target, drivers, tcp, settings)
         installer = host.install_docker_sh if target == "docker" else host.install_sh
         assert cmd == ["bash", str(installer), *(["--ptp", "none"] if target == "docker" else []),
                        *(["--tcp-service"] if target == "bare-metal" and tcp else [])]
@@ -5300,7 +5398,7 @@ class TestAdecwattsRuns:
         log = host.log_file.read_text().splitlines()
         header = next(i for i, line in enumerate(log) if line.startswith("=== "))
         env, _ = split_command(log[header + 1])
-        assert env == self.expected_env(target, drivers, tcp, settings)
+        assert env == self.expected_env(host, target, drivers, tcp, settings)
 
     @pytest.mark.parametrize(("target", "drivers", "tcp"), CASES, ids=CASE_IDS)
     def test_a_real_run_s_last_screen_tells_where_the_toml_went(self, host, target, drivers, tcp):
@@ -5361,8 +5459,9 @@ def assert_no_mcp39f_setting(run: Run, host: Host, environment: dict[str, str]) 
     of ``environment`` (setup.sh's own: the wizard's screens are its only source)."""
     # Every screen as logged: its text, items, descriptions, labels, an
     # inputbox's initial value.
-    shown = "\n".join([run.stdout, *(json.dumps(screen) for screen in run.screens),
-                       host.log_file.read_text() if host.log_file.exists() else ""])
+    # The commands' -u words apart (amendment 4, 4.2: run_setup checks them).
+    shown = no_unset("\n".join([run.stdout, *(json.dumps(screen) for screen in run.screens),
+                                host.log_file.read_text() if host.log_file.exists() else ""]))
     assert MCP39F_SETTING.search(shown) is None, shown
     assert [value for value in environment.values() if value and value in shown] == [], shown
 
@@ -5419,7 +5518,7 @@ class TestMcp39fSettingsRuns:
         assert {name: environment.get(name) for name in MV2_VARIABLES} == {
             name: settings.get(name) for name in MV2_VARIABLES}
         assert [split_command(line)[0] for line in log_commands(host)] == [
-            TestAdecwattsRuns.expected_env(target, drivers, tcp, settings)]
+            TestAdecwattsRuns.expected_env(host, target, drivers, tcp, settings)]
         assert_no_mcp39f_setting(run, host, mine)
 
     @pytest.mark.parametrize("kind", ["set", "empty"])
@@ -5442,7 +5541,8 @@ class TestMcp39fSettingsRuns:
         assert host.events() == [f"start {installer}", f"end {installer} 0"] * 2
         last = run.screens[-1]
         assert (last["kind"], last["text"].split("\n")[0]) == ("msgbox", "Installation complete.")
-        assert run.screens == without.screens
+        # Apart from the commands' -u words (amendment 4, 4.2).
+        assert unset_free(run.screens) == unset_free(without.screens)
 
     @pytest.mark.parametrize("kind", KINDS)
     @pytest.mark.parametrize("drivers", ["ppk2", "adecwatts", "ppk2,adecwatts"])
@@ -5472,7 +5572,7 @@ class TestMcp39fSettingsRuns:
             assert environment.get("DRIVERS") == drivers
         assert [split_command(line) for line in log_commands(host)] == [
             ([f"DRIVERS={drivers}"], ["bash", str(host.install_sh), "--ptp", "host"]),
-            (sorted([f"DRIVERS={drivers}", *settings]),
+            (docker_env(host, f"DRIVERS={drivers}", *settings),
              ["bash", str(host.install_docker_sh), "--ptp", "host"])]
         assert_no_mcp39f_setting(run, host, mine)
 
@@ -5492,9 +5592,9 @@ class TestMcp39fSettingsRuns:
         run = run_setup(host, answers)
         assert run.returncode == 0, run.stderr
         assert printed_command(run.stdout)[0] == TestAdecwattsRuns.expected_env(
-            target, drivers, tcp, settings)
+            host, target, drivers, tcp, settings)
         (shown,) = screens_named(run, "summary")
-        assert MCP39F_SETTING.search(shown["text"]) is None, shown["text"]
+        assert MCP39F_SETTING.search(no_unset(shown["text"])) is None, shown["text"]
         assert_no_mcp39f_setting(run, host, mine)
         # The driver is offered, not ticked (ADR 0023): the drivers screen's
         # tags and states, in order.
@@ -5503,9 +5603,10 @@ class TestMcp39fSettingsRuns:
                                     ["mcp39f", "OFF"]]
         # Its environment is no source: every screen as logged (text, items,
         # their states, descriptions, buttons, initial values) and the output
-        # are those of the run without the MCP39F's names.
-        assert run.screens == without.screens
-        assert run.stdout == without.stdout
+        # are those of the run without the MCP39F's names, the commands' -u
+        # words apart (amendment 4, 4.2: run_setup checks them).
+        assert unset_free(run.screens) == unset_free(without.screens)
+        assert no_unset(run.stdout) == no_unset(without.stdout)
         assert_nothing_changed(host)
 
     # Answers as the wizard holds them before its command: Docker (the MV2
@@ -5537,7 +5638,11 @@ class TestMcp39fSettingsRuns:
         script = (f"BOARD=cm4; {assigns}; build_command; render_command; echo '|'; "
                   "summary_text; echo '|'; next_steps")
         clean = lines(source(script))
-        out = lines(source(script, environment))
+        raw = lines(source(script, environment))
+        # Apart from the commands' -u words, which unset them (amendment 4, 4.2).
+        for line in command_lines("\n".join(raw)):
+            assert_isolated(line, {"PATH": os.environ["PATH"], **environment})
+        out = [no_unset(line) for line in raw]
         assert out == clean
         assert out.count("|") == 2 and command_lines("\n".join(out[:out.index("|")])), out
         assert [line for line in out if MCP39F_SETTING.search(line)] == [], out
@@ -5559,9 +5664,44 @@ TO_MV2_NAMES = {"docker": [*START_NAMES, "names"],
                 "bare-metal": [*START_NAMES, "service", "input", "input"]}
 
 
+def launch_six(host: Host) -> list[str]:
+    """The six Docker settings Keep passes on a fresh install (no .env), the launch
+    MONITORING_DOCKER_DIR (the host's) differing from install-docker.sh's default
+    /opt/monitoring-docker (ADR 0019 amendment 4, 4.3)."""
+    return passed_settings(host.docker_dir, DEFAULT_SETTINGS)
+
+
+def with_six(host: Host, words: list[str]) -> list[str]:
+    """``words`` and, when they hold none of the six settings, the launch ones (4.3)."""
+    if any(word.startswith("MONITORING_DOCKER_DIR=") for word in words):
+        return list(words)
+    return [*words, *launch_six(host)]
+
+
+def host_line(host: Host, env: list[str], cmd: list[str]) -> str:
+    """A command line of a run on ``host``, as :func:`shell_line` renders it: an
+    install-docker.sh command without a deployment directory gets the launch six
+    after ``env`` (4.3), in the Change screens' order; the ``-u`` names those of
+    the host's launch environment the command does not assign (4.2)."""
+    if cmd[1].endswith("/install-docker.sh") and not any(
+            word.startswith("MONITORING_DOCKER_DIR=") for word in env):
+        env = [*env, "MONITORING_IMAGE_NAME=monitoring-service",
+               "MONITORING_CONTAINER=monitoring-service", "MONITORING_PROJECT=monitoring",
+               f"MONITORING_DOCKER_DIR={host.docker_dir}", "MONITORING_CONTROL_ADDR=0.0.0.0:9000",
+               "MONITORING_DATA_ADDR=0.0.0.0:9001"]
+    return shell_line(env, cmd, expected_unset(host.env(), env))
+
+
+def docker_env(host: Host, *words: str) -> list[str]:
+    """A Docker command's assignments (sorted): ``words``, the launch six unless they
+    hold a deployment directory (:func:`with_six`)."""
+    return sorted(with_six(host, list(words)))
+
+
 def docker_command(host: Host, drivers: str, toml, port: str,
                    stack: str = "none") -> tuple[list[str], list[str]]:
-    return (sorted([f"DRIVERS={drivers}", f"ADECWATTS_CONFIG={toml}", f"ADECWATTS_PORT={port}"]),
+    return (sorted(with_six(host, [f"DRIVERS={drivers}", f"ADECWATTS_CONFIG={toml}",
+                                   f"ADECWATTS_PORT={port}"])),
             ["bash", str(host.install_docker_sh), "--ptp", stack])
 
 
@@ -6028,7 +6168,7 @@ class TestMv2Screens:
         assert names(run) == [*TO_MV2_NAMES["docker"], "mv2_action", "mv2_config", "mv2_port", "summary",
                               "mv2_port", "mv2_action", "mv2_config", "names", "drivers", "names", "summary"]
         assert printed_command(run.stdout) == (
-            ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "none"])
+            docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "none"])
         assert summary_adecwatts(run) == []
         assert str(toml) not in screens_named(run, "summary")[-1]["text"]
 
@@ -6167,7 +6307,7 @@ class TestMv2Screens:
         assert run.returncode == 0, run.stderr
         assert names(run) == [*START_NAMES, *(["ptp"] if ptp else []), "names", "mv2_action", "mv2_config",
                               "mv2_port", "summary"]
-        env, cmd = sorted([f"DRIVERS={drivers}", *settings]), [
+        env, cmd = docker_env(host, f"DRIVERS={drivers}", *settings), [
             "bash", str(host.install_docker_sh), "--ptp", stack]
         assert printed_commands(run.stdout) == [(env, cmd)]
         checks = install_docker_checks(host, env, cmd[2:])
@@ -6683,9 +6823,9 @@ class TestRecordedDockerSettings:
         values = RECORDED if deployment == "recorded" else DEFAULT_SETTINGS
         (shown,) = screens_named(run, "names")
         assert shown["text"] == names_text(host.docker_dir, values)
+        # Elsewhere: no .env read, the launch six (amendment 4, 4.3), the defaults.
         assert printed_command(run.stdout) == (
-            sorted(["DRIVERS=ppk2", *(passed_settings(host.docker_dir, values)
-                                      if deployment == "recorded" else [])]),
+            docker_env(host, "DRIVERS=ppk2", *passed_settings(host.docker_dir, values)),
             ["bash", str(host.install_docker_sh), "--ptp", "none"])
         if deployment == "recorded":
             assert_nothing_changed(host, before)
@@ -6742,7 +6882,9 @@ class TestRecordedDockerRuns:
         assert shown["text"] == names_text(host.docker_dir, values)
         (summary,) = screens_named(run, "summary")
         assert docker_lines_of(summary) == summary_docker_lines(host.docker_dir, values)
-        six = passed_settings(host.docker_dir, values) if before is not None else []
+        # No .env: the launch directory differs from /opt/monitoring-docker,
+        # so the six too (amendment 4, 4.3; TestLaunchDockerDir has the default).
+        six = passed_settings(host.docker_dir, values)
         expected = (sorted(["DRIVERS=ppk2", *six]),
                     ["bash", str(host.install_docker_sh), "--ptp", "none"])
         if mode == "real":
@@ -6753,8 +6895,7 @@ class TestRecordedDockerRuns:
             # The five names reach the installer only through the command
             # (MONITORING_DOCKER_DIR is also in the test's own environment).
             assert {PASSED_AS[label]: environment.get(PASSED_AS[label]) for label in SETTING_LABELS} == {
-                PASSED_AS[label]: (values[label] if before is not None else None)
-                for label in SETTING_LABELS}
+                PASSED_AS[label]: values[label] for label in SETTING_LABELS}
             assert environment["MONITORING_DOCKER_DIR"] == str(host.docker_dir)
             assert "ADECWATTS_PORT" not in environment
             last = run.screens[-1]["text"].split("\n")
@@ -7105,8 +7246,7 @@ class TestRecordedDockerRuns:
                 f"In a container of its own, beside the service's ({container}-ptp)")
             values = RECORDED if deployment == "recorded" else DEFAULT_SETTINGS
             assert printed_command(run.stdout) == (
-                sorted(["DRIVERS=ppk2", *(passed_settings(host.docker_dir, values)
-                                          if deployment == "recorded" else [])]),
+                docker_env(host, "DRIVERS=ppk2", *passed_settings(host.docker_dir, values)),
                 ["bash", str(host.install_docker_sh), "--ptp", stack])
         assert_nothing_changed(host, before)
 
@@ -7216,7 +7356,7 @@ class TestRecordedDockerRuns:
         (shown,) = screens_named(run, "names")
         assert shown["text"] == names_text(host.docker_dir, DEFAULT_SETTINGS)
         assert printed_command(run.stdout) == (
-            ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "container"])
+            docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "container"])
         assert str(env) not in run.stdout and str(env) not in run.stderr, (run.stdout, run.stderr)
         if before is not None:
             assert {path.name: path.read_bytes() for path in host.docker_dir.iterdir()} == before
@@ -7953,8 +8093,8 @@ def record_lines(text: str, prefix: str = "") -> list[str]:
 def mcp_docker(host: Host, drivers: str, toml, port, *extra: str,
                stack: str = "none") -> tuple[list[str], list[str]]:
     """Docker's command with the MCP39F511N's two settings (``extra``: the others)."""
-    return (sorted([f"DRIVERS={drivers}", f"MCP39F_CONFIG={toml}", f"MCP39F_PORT={port}",
-                    *extra]),
+    return (sorted(with_six(host, [f"DRIVERS={drivers}", f"MCP39F_CONFIG={toml}",
+                                   f"MCP39F_PORT={port}", *extra])),
             ["bash", str(host.install_docker_sh), "--ptp", stack])
 
 
@@ -8006,7 +8146,7 @@ class TestMcp39fDrivers:
         assert drivers["labels"] == TestDrivers.labels("PPK2" in devices, "PICO" in devices,
                                                        "CP2102" in devices, "MCP2221" in devices)
         assert printed_command(run.stdout) == (
-            ["DRIVERS=ppk2"], ["bash", str(host.install_docker_sh), "--ptp", "none"])
+            docker_env(host, "DRIVERS=ppk2"), ["bash", str(host.install_docker_sh), "--ptp", "none"])
         assert_nothing_changed(host)
 
     @pytest.mark.parametrize("ids", list(NOT_MCP2221.values()), ids=list(NOT_MCP2221))
@@ -8054,7 +8194,7 @@ class TestMcp39fDrivers:
                               *((mv2_names(mv2) + MCP_NAMES) if docker else []), "summary"]
         if docker:
             assert printed_command(run.stdout) == (
-                sorted([f"DRIVERS={drivers}", *mv2_settings, *mcp_settings]),
+                docker_env(host, f"DRIVERS={drivers}", *mv2_settings, *mcp_settings),
                 ["bash", str(host.install_docker_sh), "--ptp", "none"])
         else:
             assert printed_command(run.stdout) == (
@@ -8090,8 +8230,8 @@ class TestMcp39fDrivers:
         assert first["items"] == [["ppk2", "ON"], ["picoscope", "OFF"], ["adecwatts", "OFF"],
                                   ["mcp39f", "OFF"]]
         assert (backed["items"], last["items"]) == (again, again)
-        assert printed_command(run.stdout)[0] == sorted(
-            [f"DRIVERS={','.join(chosen)}", *mv2_settings, *mcp_settings])
+        assert printed_command(run.stdout)[0] == docker_env(
+            host, f"DRIVERS={','.join(chosen)}", *mv2_settings, *mcp_settings)
 
     @pytest.mark.parametrize(("answer", "expected"), [
         ("mcp39f\n", "mcp39f"),
@@ -8170,8 +8310,8 @@ class TestMcp39fPtpScreen:
         assert not_offered(ptp) == (["container"] if note else [])
         assert MV2_CONTAINER_NOTE not in ptp["text"]
         first = default == H and not active
-        docker = (sorted([f"DRIVERS={drivers}", *mv2_settings, *mcp_settings,
-                          *(deployed_settings(host) if recorded else [])]),
+        docker = (docker_env(host, f"DRIVERS={drivers}", *mv2_settings, *mcp_settings,
+                             *(deployed_settings(host) if recorded else [])),
                   ["bash", str(host.install_docker_sh), "--ptp", default])
         assert printed_commands(run.stdout) == [
             *([([f"DRIVERS={drivers}"], ["bash", str(host.install_sh), "--ptp", "host"])]
@@ -8235,7 +8375,7 @@ class TestMcp39fPtpScreen:
         assert (last["items"], highlighted(last)) == (items, N)
         assert last["text"].split("\n\n") == [PTP_QUESTION, note]
         assert printed_commands(run.stdout) == [(
-            sorted([f"DRIVERS={','.join(then)}", *mv2_settings, *mcp_settings]),
+            docker_env(host, f"DRIVERS={','.join(then)}", *mv2_settings, *mcp_settings),
             ["bash", str(host.install_docker_sh), "--ptp", "none"])]
         assert_nothing_changed(host)
 
@@ -8258,7 +8398,7 @@ class TestMcp39fPtpScreen:
         first, again = screens_named(run, "ptp")
         assert (highlighted(first), highlighted(again)) == (N, stack)
         commands = printed_commands(run.stdout)
-        assert commands[-1] == (sorted(["DRIVERS=mcp39f", *mcp_settings]),
+        assert commands[-1] == (docker_env(host, "DRIVERS=mcp39f", *mcp_settings),
                                 ["bash", str(host.install_docker_sh), "--ptp", stack])
         assert len(commands) == (2 if stack == H else 1)
         assert_nothing_changed(host)
@@ -8349,7 +8489,8 @@ class TestMcp39fScreens:
         assert not [word for word in env if MCP39F_SETTING.match(word)], env
         (shown,) = screens_named(run, "summary")
         assert [line for line in record_lines(shown["text"]) if line.startswith("MCP39F")] == []
-        assert MCP39F_SETTING.search(run.stdout) is None
+        # The commands' -u words apart (amendment 4, 4.2: run_setup checks them).
+        assert MCP39F_SETTING.search(no_unset(run.stdout)) is None
         assert_nothing_changed(host)
 
     @pytest.mark.parametrize("groups", [False, True], ids=["no-groups", "groups"])
@@ -8970,7 +9111,7 @@ class TestMcp39fScreens:
                                checklist(*then), no(), *mv2, yes()])
         assert run.returncode == 0, run.stderr
         assert printed_command(run.stdout) == (
-            sorted([f"DRIVERS={','.join(then)}", *mv2_settings]),
+            docker_env(host, f"DRIVERS={','.join(then)}", *mv2_settings),
             ["bash", str(host.install_docker_sh), "--ptp", "none"])
         last = screens_named(run, "summary")[-1]["text"]
         assert [line for line in record_lines(last) if line.startswith("MCP39F")] == []
@@ -9603,13 +9744,15 @@ class TestMcp39fRuns:
         return [*queue, yes()], mv2_settings, settings
 
     @staticmethod
-    def expected_env(target: str, drivers: str, tcp: bool, *settings: dict[str, str]) -> list[str]:
+    def expected_env(host: Host, target: str, drivers: str, tcp: bool,
+                     *settings: dict[str, str]) -> list[str]:
         bare = target == "bare-metal"
-        return sorted([f"DRIVERS={drivers}",
-                       *(f"{name}={value}" for group in settings for name, value in group.items()),
-                       *(["INSTALL_SERVICES=0"] if bare else []),
-                       *(["MONITORING_CONTROL_ADDR=0.0.0.0:9000", "MONITORING_DATA_ADDR=0.0.0.0:9001"]
-                         if bare and tcp else [])])
+        words = [f"DRIVERS={drivers}",
+                 *(f"{name}={value}" for group in settings for name, value in group.items()),
+                 *(["INSTALL_SERVICES=0"] if bare else []),
+                 *(["MONITORING_CONTROL_ADDR=0.0.0.0:9000", "MONITORING_DATA_ADDR=0.0.0.0:9001"]
+                   if bare and tcp else [])]
+        return sorted(words) if bare else docker_env(host, *words)
 
     @staticmethod
     def expected_lines(host: Host, target: str, drivers: str, tcp: bool) -> tuple[list, list]:
@@ -9648,7 +9791,7 @@ class TestMcp39fRuns:
         run = run_setup(host, answers)
         assert run.returncode == 0, run.stderr
         env, cmd = printed_command(run.stdout)
-        assert env == self.expected_env(target, drivers, tcp, mv2_settings, settings)
+        assert env == self.expected_env(host, target, drivers, tcp, mv2_settings, settings)
         installer = host.install_docker_sh if target == "docker" else host.install_sh
         assert cmd == ["bash", str(installer), *(["--ptp", "none"] if target == "docker" else []),
                        *(["--tcp-service"] if target == "bare-metal" and tcp else [])]
@@ -9685,7 +9828,7 @@ class TestMcp39fRuns:
             name: {**mv2_settings, **settings}.get(name)
             for name in (*MV2_VARIABLES, *MCP39F_VARIABLES)}
         assert [split_command(line)[0] for line in log_commands(host)] == [
-            self.expected_env(target, drivers, tcp, mv2_settings, settings)]
+            self.expected_env(host, target, drivers, tcp, mv2_settings, settings)]
         last = run.screens[-1]
         assert (last["kind"], last["text"].split("\n")[0]) == ("msgbox", "Installation complete.")
         _, expected = self.expected_lines(host, target, drivers, tcp)
@@ -9719,7 +9862,7 @@ class TestMcp39fRuns:
             assert recorded.get("DRIVERS") == drivers
         assert [split_command(line) for line in log_commands(host)] == [
             ([f"DRIVERS={drivers}"], ["bash", str(host.install_sh), "--ptp", "host"]),
-            (sorted([f"DRIVERS={drivers}", *mv2_settings, *settings]),
+            (docker_env(host, f"DRIVERS={drivers}", *mv2_settings, *settings),
              ["bash", str(host.install_docker_sh), "--ptp", "host"])]
 
     @pytest.mark.parametrize("target", ["docker", "bare-metal"])
@@ -9730,7 +9873,7 @@ class TestMcp39fRuns:
         run = run_setup(host, answers, "--dry-run", as_root=True)
         assert run.returncode == 0, run.stderr
         assert (run.screens[-1]["yes"], run.screens[-1]["no"]) == ("Print", "Back")
-        expected = self.expected_env(target, "adecwatts,mcp39f", True, mv2_settings, settings)
+        expected = self.expected_env(host, target, "adecwatts,mcp39f", True, mv2_settings, settings)
         assert printed_command(run.stdout)[0] == expected
         assert_nothing_changed(host)
         host.without_curl(tools_without_curl)
@@ -9753,7 +9896,7 @@ class TestMcp39fRuns:
         run = run_setup(host, [yes(), yes(), menu("docker"), checklist(*ticked), *ptp, no(),
                                *mv2, *mcp, yes()])
         assert run.returncode == 0, run.stderr
-        env, cmd = sorted([f"DRIVERS={drivers}", *mv2_settings, *settings]), [
+        env, cmd = docker_env(host, f"DRIVERS={drivers}", *mv2_settings, *settings), [
             "bash", str(host.install_docker_sh), "--ptp", stack]
         assert printed_commands(run.stdout) == [(env, cmd)]
         checks = install_docker_checks(host, env, cmd[2:])
@@ -9817,7 +9960,9 @@ class TestMcp39fRuns:
         host.extra.update(mine)
         run = run_setup(host, answers)
         assert run.returncode == 0, run.stderr
-        assert (run.screens, run.stdout) == (without.screens, without.stdout)
+        # Apart from the commands' -u words (amendment 4, 4.2).
+        assert (unset_free(run.screens), no_unset(run.stdout)) == (
+            unset_free(without.screens), no_unset(without.stdout))
         assert screens_named(run, "mcp39f_config")[0]["init"] == ""
         if docker:
             assert highlighted(screens_named(run, "mcp39f_port")[0]) == MCP_1
@@ -9831,10 +9976,11 @@ class TestMcp39fRuns:
             host.extra.update(extra)
             real = run_setup(host, answers, as_root=True)
             assert real.returncode == 0, real.stderr
+            # Apart from the commands' -u words (amendment 4, 4.2).
             if extra:
-                with_them = real.screens
+                with_them = unset_free(real.screens)
             else:
-                assert real.screens == with_them
+                assert unset_free(real.screens) == with_them
 
     @pytest.mark.parametrize("target", ["docker", "bare-metal"])
     def test_no_screen_gives_usb_advice(self, host, target):
@@ -10262,3 +10408,409 @@ class TestServiceQuestionFocus:
         assert printed_command(run.stdout) == (["DRIVERS=ppk2", "INSTALL_SERVICES=0"],
                                                ["bash", str(host.install_sh)])
         assert_nothing_changed(host)
+
+
+# ADR 0019 amendment 4, commit 4: the wizard's command is the installers' only
+# input. Decoys for every listed name but MONITORING_DOCKER_DIR (the wizard's
+# own input, 4.3): the spec's examples, on/off values neither 0 nor 1, and
+# set-but-empty.
+ON_OFF = ("BUILD_TESTPTP", "INSTALL_DEV", "INSTALL_SERVICES", "SKIP_CLONE", "STOP_HOST_PTP",
+          "TCP_SERVICE", "PTP_ONLY")
+SPEC_DECOYS = {
+    **{name: f"/srv/decoy/{name.lower()}" for name in ISOLATED if name != "MONITORING_DOCKER_DIR"},
+    "PTP_ONLY": "1", "INSTALL_SERVICES": "0", "TCP_SERVICE": "1", "STOP_HOST_PTP": "1",
+    "BUILD_TESTPTP": "1", "INSTALL_DEV": "1", "SKIP_CLONE": "1",
+    "MONITORING_CONTROL_ADDR": "192.0.2.7:9700", "MONITORING_DATA_ADDR": "192.0.2.7:9701",
+    "ARCHIVE": "/srv/decoy/m.tar.gz", "MONITORING_PTP_STACK": "container", "PTP_STACK": "none",
+    "FORCE_EXTRA": "cm5", "GPIO_EXTRA": "cm5", "MONITORING_GPIO_EXTRA": "cm5",
+    "REPO_URL": "https://example.org/decoy.git", "REPO_REF": "decoy",
+    "MONITORING_IMAGE_NAME": "decoy-image", "MONITORING_CONTAINER": "decoy-container",
+    "MONITORING_PROJECT": "decoy-project", "MONITORING_IMAGE": "decoy/image:1"}
+ODD_DECOYS = {**SPEC_DECOYS, **dict.fromkeys(ON_OFF, "true")}
+EMPTY_DECOYS = dict.fromkeys(SPEC_DECOYS, "")
+DECOY_SETS = {"spec": SPEC_DECOYS, "true": ODD_DECOYS, "empty": EMPTY_DECOYS}
+# Not listed: they pass through (the positive control).
+PASSING = {"http_proxy": "http://192.0.2.1:3128", "UV_INDEX_URL": "https://192.0.2.2/simple",
+           "FOO": "kept foo"}
+# Variables a shell keeps for itself, never compared.
+SHELL_OWN = {"_", "SHLVL", "PWD", "OLDPWD"}
+
+
+def recorded_env_of(host: Host, installer: str) -> dict[str, str]:
+    """The stub ``installer``'s recorded environment, without the shell's own variables."""
+    return {name: value for name, value in host.installer_run_of(installer)[1].items()
+            if name not in SHELL_OWN}
+
+
+def clear_records(host: Host) -> None:
+    for path in host.root.glob("installer.record*"):
+        path.unlink()
+
+
+def paste(host: Host, lines: list[str], environment: dict[str, str]) -> None:
+    """The printed command ``lines`` pasted into bash, from the wizard's directory."""
+    result = subprocess.run(["bash", "-c", "\n".join(lines)], env=environment, cwd=host.root,
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=TIMEOUT, start_new_session=True)
+    assert result.returncode == 0, result.stderr
+
+
+def running_lines(stdout: str) -> list[str]:
+    """The command lines of a real run's stdout, its "[INFO] Running: " prefix removed."""
+    return [line.removeprefix("[INFO] Running: ") for line in command_lines(stdout)]
+
+
+class TestInstallerIsolation:
+    """ADR 0019 amendment 4, 4.1 and 4.2: each command is
+    ``env [-u NAME]... DEBIAN_FRONTEND=noninteractive NAME=value... bash <installer> ...``,
+    printf %q word by word, the same in the summary, the dry run, the log and the
+    ``[INFO] Running:`` line; ``-u NAME`` for each listed name set (even empty) at
+    launch and not assigned, in the list's order; other variables pass through."""
+
+    @pytest.mark.parametrize("value", ["decoy-value", ""], ids=["set", "empty"])
+    @pytest.mark.parametrize("name", ISOLATED)
+    def test_each_listed_name_set_at_launch_is_unset(self, name, value):
+        # Bare metal, host stack, no TCP unit: the command assigns DRIVERS
+        # only, so every listed name set at launch is unset, alone.
+        out = lines(source("TARGET=bare-metal; DRIVERS=ppk2; PTP_STACK=host; TCP_SERVICE=0; "
+                           "build_command; render_command", {name: value}))
+        (line,) = out
+        unset, assigns, cmd = split_full(line)
+        assert (unset, assigns, cmd) == ([name], ["DRIVERS=ppk2"],
+                                         ["bash", INSTALL_SH, "--ptp", "host"])
+        assert line == shell_line(["DRIVERS=ppk2"], ["bash", INSTALL_SH, "--ptp", "host"], [name])
+
+    def test_without_a_listed_name_there_is_no_u(self):
+        out = lines(source("TARGET=bare-metal; DRIVERS=ppk2; PTP_STACK=host; TCP_SERVICE=0; "
+                           "build_command; render_command", PASSING))
+        assert out == [shell_line(["DRIVERS=ppk2"], ["bash", INSTALL_SH, "--ptp", "host"])]
+        assert out[0].startswith("env DEBIAN_FRONTEND=noninteractive DRIVERS=ppk2 bash ")
+
+    @pytest.mark.parametrize("value", ["x", ""], ids=["set", "empty"])
+    def test_all_of_them_in_the_list_s_order(self, value):
+        environment = {name: value for name in ISOLATED if name != "MONITORING_DOCKER_DIR"}
+        out = lines(source("TARGET=bare-metal; DRIVERS=ppk2; PTP_STACK=host; TCP_SERVICE=0; "
+                           "build_command; render_command", environment))
+        expected = [name for name in ISOLATED if name != "MONITORING_DOCKER_DIR"]
+        assert split_full(out[0])[0] == expected
+        # An assigned name is not unset: the TCP unit's endpoints.
+        out = lines(source("TARGET=bare-metal; DRIVERS=ppk2; PTP_STACK=none; TCP_SERVICE=1; "
+                           "CONTROL_ADDR=127.0.0.1:9100; DATA_ADDR=127.0.0.1:9101; "
+                           "build_command; render_command", environment))
+        unset, assigns, _ = split_full(out[0])
+        assert unset == [name for name in expected if name not in (
+            "INSTALL_SERVICES", "MONITORING_CONTROL_ADDR", "MONITORING_DATA_ADDR")]
+        assert sorted(assigns) == ["DRIVERS=ppk2", "INSTALL_SERVICES=0",
+                                   "MONITORING_CONTROL_ADDR=127.0.0.1:9100",
+                                   "MONITORING_DATA_ADDR=127.0.0.1:9101"]
+
+    def test_two_commands_each_with_its_own_env(self):
+        # Docker with the host's units to install (amendment 2): install.sh
+        # first; each line its own env prefix and its own -u names.
+        environment = {"MONITORING_CONTAINER": "decoy", "PTP_ONLY": "1"}
+        out = lines(source("TARGET=docker; DRIVERS=ppk2; PTP_STACK=host; HOST_UNITS_ACTIVE=0; "
+                           "CUSTOM_DOCKER=1; IMAGE_NAME=i1; CONTAINER_NAME=c1; PROJECT_NAME=p1; "
+                           "DOCKER_DIR=/srv/d1; CONTROL_ADDR=127.0.0.1:9100; "
+                           "DATA_ADDR=127.0.0.1:9101; build_command; render_command", environment))
+        assert len(out) == 2, out
+        first, second = (split_full(line) for line in out)
+        assert first == (["PTP_ONLY", "MONITORING_CONTAINER"], ["DRIVERS=ppk2"],
+                         ["bash", INSTALL_SH, "--ptp", "host"])
+        assert (second[0], second[2]) == (["PTP_ONLY"], ["bash", INSTALL_DOCKER_SH, "--ptp", "host"])
+        assert sorted(second[1]) == sorted([
+            "DRIVERS=ppk2", "MONITORING_IMAGE_NAME=i1", "MONITORING_CONTAINER=c1",
+            "MONITORING_PROJECT=p1", "MONITORING_DOCKER_DIR=/srv/d1",
+            "MONITORING_CONTROL_ADDR=127.0.0.1:9100", "MONITORING_DATA_ADDR=127.0.0.1:9101"])
+
+    def test_an_assigned_value_holding_an_equals_sign_is_not_unset(self):
+        # The assigned name is all before the FIRST '=': a TOML path holding
+        # one is still the command's assignment, never unset as well.
+        environment = {"ADECWATTS_CONFIG": "/srv/decoy.toml", "MONITORING_DATA_ADDR": ""}
+        out = lines(source("TARGET=docker; DRIVERS=adecwatts; PTP_STACK=none; CUSTOM_DOCKER=0; "
+                           "MV2_CONFIG=/srv/a=b.toml; MV2_PORT=/dev/ttyUSB7; "
+                           "build_command; render_command", environment))
+        (line,) = out
+        assert split_full(line) == (
+            ["MONITORING_DATA_ADDR"],
+            ["DRIVERS=adecwatts", "ADECWATTS_CONFIG=/srv/a=b.toml", "ADECWATTS_PORT=/dev/ttyUSB7"],
+            ["bash", INSTALL_DOCKER_SH, "--ptp", "none"])
+
+    BARE_TCP =[yes(), yes(), menu("bare-metal"), checklist("ppk2"), menu("host"), yes(),
+                text("127.0.0.1:9100"), text("127.0.0.1:9101"), yes()]
+    BARE_NO_TCP = [yes(), yes(), menu("bare-metal"), checklist("ppk2"), menu("host"), no(), yes()]
+    DOCKER_KEEP = [yes(), yes(), menu("docker"), checklist("ppk2"), menu("container"), no(), yes()]
+    HOST_UNITS = [yes(), yes(), menu("docker"), checklist("ppk2"), menu("host"), no(), yes()]
+    RUNS = {"bare-tcp": BARE_TCP, "bare-no-tcp": BARE_NO_TCP, "docker-keep": DOCKER_KEEP,
+            "host-units": HOST_UNITS}
+
+    @pytest.mark.parametrize("decoys", list(DECOY_SETS))
+    @pytest.mark.parametrize("case", list(RUNS))
+    def test_the_environment_is_no_source(self, host, case, decoys):
+        # A dry run's screens and output with every decoy set, as without
+        # them, the commands' -u words apart (which run_setup checks).
+        without = run_setup(host, self.RUNS[case])
+        assert without.returncode == 0, without.stderr
+        host.extra.update(DECOY_SETS[decoys])
+        run = run_setup(host, self.RUNS[case])
+        assert run.returncode == 0, run.stderr
+        assert unset_free(run.screens) == unset_free(without.screens)
+        assert no_unset(run.stdout) == no_unset(without.stdout)
+        expected = [name for name in ISOLATED if name in DECOY_SETS[decoys]
+                    or name == "MONITORING_DOCKER_DIR"]
+        for line in command_lines(run.stdout):
+            unset, assigns, _ = split_full(line)
+            assigned = {word.split("=", 1)[0] for word in assigns}
+            assert unset == [name for name in expected if name not in assigned]
+        assert_nothing_changed(host)
+
+    @staticmethod
+    def expected_runs(host: Host, case: str) -> dict[str, tuple[list[str], dict[str, str]]]:
+        """Per installer, in order: its argv and the command's assignments."""
+        six = dict(word.split("=", 1) for word in launch_six(host))
+        docker = ["--ptp", "container"] if case == "docker-keep" else ["--ptp", "host"]
+        return {
+            "bare-tcp": {"install.sh": (["--ptp", "host", "--tcp-service"], {
+                "DRIVERS": "ppk2", "MONITORING_CONTROL_ADDR": "127.0.0.1:9100",
+                "MONITORING_DATA_ADDR": "127.0.0.1:9101"})},
+            "bare-no-tcp": {"install.sh": (["--ptp", "host"], {"DRIVERS": "ppk2"})},
+            "docker-keep": {"install-docker.sh": (docker, {"DRIVERS": "ppk2", **six})},
+            "host-units": {"install.sh": (["--ptp", "host"], {"DRIVERS": "ppk2"}),
+                           "install-docker.sh": (docker, {"DRIVERS": "ppk2", **six})},
+        }[case]
+
+    @pytest.mark.parametrize("decoys", list(DECOY_SETS))
+    @pytest.mark.parametrize("case", list(RUNS))
+    def test_a_real_run_s_installers_get_only_their_command_s_settings(self, host, case, decoys):
+        host.extra.update({**DECOY_SETS[decoys], **PASSING})
+        run = run_setup(host, self.RUNS[case], as_root=True)
+        assert run.returncode == 0, run.stderr
+        expected = self.expected_runs(host, case)
+        assert host.events() == [event for name in expected
+                                 for event in (f"start {name}", f"end {name} 0")]
+        for installer, (argv, assigned) in expected.items():
+            assert sorted(host.argv_of(installer)) == sorted(printf_q(argv)), installer
+            environment = recorded_env_of(host, installer)
+            # Each listed name: the command's value, else absent.
+            assert {name: environment.get(name) for name in ISOLATED} == {
+                name: assigned.get(name) for name in ISOLATED}, installer
+            assert environment["DRIVERS"] == assigned["DRIVERS"]
+            assert environment["DEBIAN_FRONTEND"] == "noninteractive"
+            # The others pass through.
+            assert {name: environment.get(name) for name in PASSING} == PASSING, installer
+            assert environment["PATH"] == host.env()["PATH"]
+        # The summary's, the log's and the [INFO] Running: lines: the same.
+        (summary,) = screens_named(run, "summary")
+        shown = command_lines(summary["text"])
+        assert len(shown) == len(expected)
+        assert log_commands(host) == shown
+        assert running_lines(run.stdout) == shown
+
+    @pytest.mark.parametrize("case", list(RUNS))
+    def test_a_printed_command_pasted_runs_what_the_wizard_runs(self, host, case):
+        host.extra.update({**SPEC_DECOYS, **PASSING})
+        dry = run_setup(host, self.RUNS[case])
+        assert dry.returncode == 0, dry.stderr
+        printed = command_lines(dry.stdout)
+        run = run_setup(host, self.RUNS[case], as_root=True)
+        assert run.returncode == 0, run.stderr
+        installers = list(self.expected_runs(host, case))
+        ran = {name: (host.argv_of(name), recorded_env_of(host, name)) for name in installers}
+        events = host.events()
+        clear_records(host)
+        paste(host, printed, host.env())
+        assert host.events() == events
+        assert {name: (host.argv_of(name), recorded_env_of(host, name))
+                for name in installers} == ran
+
+    @pytest.mark.parametrize("name", ["my mv2.toml", "my\nmv2.toml", "my\\mv2.toml"],
+                             ids=["space", "newline", "backslash"])
+    def test_a_docker_toml_path_pastes_as_one_argument_of_env(self, host, name):
+        # 4.1: a NAME=value word quoted by %q is an argument of env, never a
+        # command name; the installer gets the path whole.
+        host.model(PI4B)
+        toml = host.toml(name)
+        port = host.serial(LINK_1, target="/dev/null")
+        answers = [yes(), yes(), menu("docker"), checklist("adecwatts"), no(), menu("existing"),
+                   text(str(toml)), menu(LINK_1), yes()]
+        dry = run_setup(host, answers)
+        assert dry.returncode == 0, dry.stderr
+        printed = command_lines(dry.stdout)
+        assert [split_command(line) for line in printed] == [
+            docker_command(host, "adecwatts", toml, port)]
+        run = run_setup(host, answers, as_root=True)
+        assert run.returncode == 0, run.stderr
+        dump = (host.root / "installer.record.install-docker.sh.env").read_text()
+        assert f"\nADECWATTS_CONFIG={toml}\n" in f"\n{dump}"
+        ran = (host.argv_of("install-docker.sh"), recorded_env_of(host, "install-docker.sh"))
+        clear_records(host)
+        paste(host, printed, host.env())
+        assert (host.argv_of("install-docker.sh"), recorded_env_of(host, "install-docker.sh")) == ran
+        # The value whole, its newline included: the stub's env dump.
+        dump = (host.root / "installer.record.install-docker.sh.env").read_text()
+        assert f"\nADECWATTS_CONFIG={toml}\n" in f"\n{dump}"
+
+
+class TestLaunchDockerDir:
+    """ADR 0019 amendment 4, 4.3: MONITORING_DOCKER_DIR at launch is the wizard's own
+    input (the .env read, the Change screen's initial directory). A launch value
+    differing from /opt/monitoring-docker makes Keep pass all six settings, a fresh
+    install included; one equal to it passes none (unchanged)."""
+
+    SIX_NAMES = ("MONITORING_IMAGE_NAME", "MONITORING_CONTAINER", "MONITORING_PROJECT",
+                 "MONITORING_DOCKER_DIR", "MONITORING_CONTROL_ADDR", "MONITORING_DATA_ADDR")
+
+    DEPLOYMENT_ENV = Path("/opt/monitoring-docker/.env")
+
+    @classmethod
+    def _without_a_deployment(cls) -> list[str]:
+        """A prefix running the child where /opt/monitoring-docker holds no .env: none
+        where it holds none (CI), else bwrap mounting an empty tmpfs over it for that
+        child alone (nothing in /opt touched); skipped without a working bwrap."""
+        if not cls.DEPLOYMENT_ENV.exists():
+            return []
+        prefix = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", str(cls.DEPLOYMENT_ENV.parent),
+                  "--die-with-parent", "--"]
+        try:
+            probe = subprocess.run([*prefix, "test", "!", "-e", str(cls.DEPLOYMENT_ENV)],
+                                   capture_output=True, timeout=TIMEOUT)
+        except (OSError, subprocess.SubprocessError):
+            pytest.skip("this host has a deployment in /opt/monitoring-docker, and no bwrap")
+        if probe.returncode != 0:
+            pytest.skip("this host has a deployment in /opt/monitoring-docker, which bwrap "
+                        f"cannot hide: {probe.stderr!r}")
+        return prefix
+
+    @pytest.mark.parametrize(("launch", "six"), [
+        ({}, False), ({"MONITORING_DOCKER_DIR": "/opt/monitoring-docker"}, False),
+        # Set but empty: the default directory, as install-docker.sh reads it
+        # (4.3 clarified): none passed, the inherited empty variable unset.
+        ({"MONITORING_DOCKER_DIR": ""}, False),
+        ({"MONITORING_DOCKER_DIR": "/srv/other-docker"}, True),
+    ], ids=["unset", "the-default", "empty", "another"])
+    def test_keep_on_a_fresh_install(self, host, launch, six):
+        # The probes a run makes first (the .env read: none), then Keep on
+        # the Change/Keep screen (step_service sourced on the whiptail stub).
+        # Where /opt/monitoring-docker holds a deployment (a dev PC), the
+        # child runs with it hidden.
+        prefix = [] if six else self._without_a_deployment()
+        environment = {name: value for name, value in host.env().items()
+                       if name != "MONITORING_DOCKER_DIR"}
+        host.queue.write_text(json.dumps([no()]))
+        host.index.write_text("0")
+        script = "\n".join([
+            f"source {shlex.quote(str(host.setup_sh))}", "probe_all >/dev/null", "ui_init",
+            "TARGET=docker; DRIVERS=ppk2; PTP_STACK=container",
+            "step_service >/dev/null && build_command && render_command"])
+        result = subprocess.run([*prefix, "bash", "-c", script], env={**environment, **launch},
+                                cwd=host.root, stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=TIMEOUT, start_new_session=True)
+        assert result.returncode == 0, result.stderr
+        assert host.index.read_text() == "1"
+        (screen,) = [json.loads(line) for line in host.screens_log.read_text().splitlines()]
+        assert screen_name(screen) == "names"
+        out = command_lines(result.stdout)
+        (line,) = out
+        unset, assigns, cmd = split_full(line)
+        expected = ["DRIVERS=ppk2", *(
+            ["MONITORING_IMAGE_NAME=monitoring-service", "MONITORING_CONTAINER=monitoring-service",
+             "MONITORING_PROJECT=monitoring",
+             f"MONITORING_DOCKER_DIR={launch.get('MONITORING_DOCKER_DIR')}",
+             "MONITORING_CONTROL_ADDR=0.0.0.0:9000", "MONITORING_DATA_ADDR=0.0.0.0:9001"]
+            if six else [])]
+        assert sorted(assigns) == sorted(expected)
+        assert cmd == ["bash", str(host.install_docker_sh), "--ptp", "container"]
+        # Equal to the default and set: unset, not passed.
+        assert unset == (["MONITORING_DOCKER_DIR"] if launch and not six else [])
+
+    def test_a_fresh_keep_run_passes_the_six(self, host):
+        # A real run: the installer gets the six from its command, the launch
+        # directory included, and none of them from setup.sh's environment.
+        host.extra.update({"MONITORING_CONTROL_ADDR": "192.0.2.7:9700",
+                           "MONITORING_CONTAINER": "decoy-container"})
+        assert not host.docker_dir.exists()
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), menu("container"),
+                               no(), yes()], as_root=True)
+        assert run.returncode == 0, run.stderr
+        environment = recorded_env_of(host, "install-docker.sh")
+        assert {name: environment.get(name) for name in self.SIX_NAMES} == dict(
+            word.split("=", 1) for word in launch_six(host))
+        (summary,) = screens_named(run, "summary")
+        assert docker_lines_of(summary) == summary_docker_lines(host.docker_dir, DEFAULT_SETTINGS)
+
+    def test_with_a_env_keep_passes_its_six(self, host):
+        host.model(PI4B)
+        before = recorded_deployment(host)
+        run = run_setup(host, [*TO_NAMES, no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert printed_command(run.stdout) == (
+            sorted(["DRIVERS=ppk2", *passed_settings(host.docker_dir, RECORDED)]),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert_nothing_changed(host, before)
+
+    def test_the_change_screen_starts_from_the_launch_directory(self, host):
+        host.model(PI4B)
+        host.docker_dir = host.root / "srv" / "launch-docker"
+        run = run_setup(host, [*TO_NAMES, yes(), text("mon-image"), text("mon-test"),
+                               text("mon-project"), text("/srv/mon-test"), text("127.0.0.1:9100"),
+                               text("127.0.0.1:9101"), yes()])
+        assert run.returncode == 0, run.stderr
+        inits = [screen["init"] for screen in screens_named(run, "input")]
+        assert inits[3] == str(host.docker_dir)
+
+
+class TestInheritedShellOptions:
+    """ADR 0019 amendment 4, review additions to 4.1/4.2: shell options inherited
+    through SHELLOPTS or BASHOPTS change nothing."""
+
+    ALLEXPORT = "braceexpand:hashall:interactive-comments:allexport"
+
+    def test_allexport_leaks_no_wizard_variable(self, host):
+        # A bare-metal run with the TCP unit: the installer's environment as
+        # without allexport, SHELLOPTS itself apart.
+        answers = TestInstallerIsolation.BARE_TCP
+        run = run_setup(host, answers, as_root=True)
+        assert run.returncode == 0, run.stderr
+        plain = recorded_env_of(host, "install.sh")
+        clear_records(host)
+        host.extra["SHELLOPTS"] = self.ALLEXPORT
+        run = run_setup(host, answers, as_root=True)
+        assert run.returncode == 0, run.stderr
+        exported = recorded_env_of(host, "install.sh")
+        assert {name: value for name, value in exported.items() if name != "SHELLOPTS"} == plain
+        # The host's MONITORING_DOCKER_DIR the only listed name set: its -u alone.
+        (line,) = running_lines(run.stdout)
+        assert split_full(line)[0] == ["MONITORING_DOCKER_DIR"]
+
+    def test_allexport_without_a_listed_name_gives_no_u(self):
+        out = lines(source("TARGET=bare-metal; DRIVERS=ppk2; PTP_STACK=host; TCP_SERVICE=0; "
+                           "build_command; render_command", {"SHELLOPTS": self.ALLEXPORT}))
+        assert out == [shell_line(["DRIVERS=ppk2"], ["bash", INSTALL_SH, "--ptp", "host"])]
+
+    def test_xpg_echo_keeps_a_backslash_pasteable(self, host):
+        archive = "/tmp/a\\b.tar.gz"
+        host.extra["BASHOPTS"] = "xpg_echo"
+        answers = TestInstallerIsolation.BARE_NO_TCP
+        dry = run_setup(host, answers, "--dry-run", "--archive", archive)
+        assert dry.returncode == 0, dry.stderr
+        printed = command_lines(dry.stdout)
+        assert [split_command(line)[1] for line in printed] == [
+            ["bash", str(host.install_sh), "--archive", archive, "--ptp", "host"]]
+        run = run_setup(host, answers, "--archive", archive, as_root=True)
+        assert run.returncode == 0, run.stderr
+        ran = host.argv_of("install.sh")
+        assert ran == printf_q(["--archive", archive, "--ptp", "host"])
+        clear_records(host)
+        environment = {name: value for name, value in host.env().items() if name != "BASHOPTS"}
+        paste(host, printed, environment)
+        assert host.argv_of("install.sh") == ran
+
+    def test_nocasematch_does_not_pass_an_uppercase_name(self, host):
+        host.model(PI4B)
+        host.extra["BASHOPTS"] = "nocasematch"
+        run = run_setup(host, [*TO_NAMES, yes(), text("MON-IMAGE"), text("mon-image"),
+                               text("mon-test"), text("mon-project"), text("/srv/mon-test"),
+                               text("127.0.0.1:9100"), text("127.0.0.1:9101"), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "names", "input", "msgbox", *["input"] * 6, "summary"]
+        assert screens_named(run, "msgbox")[0]["text"].startswith("MON-IMAGE: ")
+        assert "MONITORING_IMAGE_NAME=mon-image" in printed_command(run.stdout)[0]
