@@ -280,12 +280,15 @@ probe_ptp_state() {
 }
 
 # The value of NAME ($1) in an environment file's text ($2): its last
-# assignment, even empty, as Compose takes it; blanks and "export " may precede
-# the name, and a line starting with # is a comment. The value is raw: where
-# Compose would interpret quotes, a CR or a comment after it, they stay part of
-# it, so that the checks of the screen refuse it.
+# assignment, even empty, as Compose takes it; the file may start with a UTF-8
+# BOM, blanks and "export " may precede the name, '=' or ':' separates it from
+# the value, blanks (spaces, tabs) may stand around the separator and end the
+# value, which Compose drops, and a line starting with # is a comment. The
+# value is otherwise raw: where Compose would interpret quotes, a CR or a
+# comment after it, they stay part of it, so that the checks of the screen
+# refuse it.
 env_file_value() {
-    local name="$1" line value=""
+    local name="$1" text="${2#$'\xef\xbb\xbf'}" line rest value="" blanks=$' \t'
     while IFS= read -r line || [ -n "${line}" ]; do
         line="${line#"${line%%[![:space:]]*}"}"
         case "${line}" in
@@ -294,9 +297,17 @@ env_file_value() {
                 line="${line#"${line%%[![:space:]]*}"}" ;;
         esac
         case "${line}" in
-            "${name}="*) value="${line#"${name}="}" ;;
+            "${name}"*) rest="${line#"${name}"}" ;;
+            *) continue ;;
         esac
-    done <<< "$2"
+        rest="${rest#"${rest%%[!${blanks}]*}"}"
+        case "${rest}" in
+            [=:]*) rest="${rest:1}" ;;
+            *) continue ;;
+        esac
+        rest="${rest#"${rest%%[!${blanks}]*}"}"
+        value="${rest%"${rest##*[!${blanks}]}"}"
+    done <<< "${text}"
     printf '%s\n' "${value}"
 }
 
@@ -345,8 +356,9 @@ probe_docker() {
         return 0
     fi
     DOCKER_STATE="up"
-    # docker's name filter is a regular expression: a '.' of the name is
-    # matched literally.
+    # docker's name filter is a regular expression: a recorded name the wizard
+    # refuses never reaches it, and a '.' of a valid one is matched literally.
+    valid_container "${CONTAINER_NAME}" || return 0
     local name="${CONTAINER_NAME//./\\.}"
     DOCKER_CONTAINER="$(docker ps -a --filter "name=^${name}\$" \
         --format '{{.Names}} ({{.Status}})' 2>/dev/null || true)"
@@ -658,12 +670,20 @@ missing_groups() {
     done
 }
 
-# HOST:PORT, the port within 1..65535.
+# The ASCII sets of the checks below, spelled out: a range such as a-z follows
+# the locale's collation, which can put accented letters inside it.
+LOWER_DIGITS="abcdefghijklmnopqrstuvwxyz0123456789"
+ALNUM="ABCDEFGHIJKLMNOPQRSTUVWXYZ${LOWER_DIGITS}"
+
+# HOST:PORT: HOST of letters, digits, '.', '-', ':', '[', ']', not starting
+# with '-'; the port within 1..65535.
 valid_addr() {
     local host="${1%:*}" port="${1##*:}"
+    local host_re="^[][${ALNUM}.:][][${ALNUM}.:-]*\$" port_re='^[0123456789]+$'
     [ -n "${host}" ] && [ "${host}" != "$1" ] || return 1
-    [[ "${port}" =~ ^[0-9]+$ ]] || return 1
-    [ "${port}" -ge 1 ] && [ "${port}" -le 65535 ]
+    [[ "${host}" =~ ${host_re} ]] || return 1
+    [[ "${port}" =~ ${port_re} ]] || return 1
+    [ "${port}" -ge 1 ] 2>/dev/null && [ "${port}" -le 65535 ] 2>/dev/null
 }
 
 # Whether a Docker setting (name, directory, endpoint) differs from
@@ -678,14 +698,33 @@ docker_settings_changed() {
         || [ "${DATA_ADDR}" != "${DEFAULT_DATA_ADDR}" ]
 }
 
-# A Docker image, container or Compose project name.
-valid_name() {
-    [[ "$1" =~ ^[a-z0-9][a-z0-9_.-]*$ ]]
+# A Compose project name, as Compose accepts it.
+valid_project() {
+    local re="^[${LOWER_DIGITS}][${LOWER_DIGITS}_-]*\$"
+    [[ "$1" =~ ${re} ]]
 }
 
-# An absolute directory path, without spaces or shell characters.
+# A Docker image name: a lowercase reference, its path parts separated by '/',
+# and an optional tag.
+valid_image() {
+    local part="[${LOWER_DIGITS}]+((\\.|_|__|-+)[${LOWER_DIGITS}]+)*"
+    local re="^${part}(/${part})*(:[${ALNUM}_][${ALNUM}_.-]{0,127})?\$"
+    [[ "$1" =~ ${re} ]]
+}
+
+# A container name, as Docker accepts it (two characters at least), in
+# lowercase.
+valid_container() {
+    local re="^[${LOWER_DIGITS}][${LOWER_DIGITS}_.-]+\$"
+    [[ "$1" =~ ${re} ]]
+}
+
+# An absolute directory path, without spaces, shell characters, or '.' and
+# '..' components.
 valid_dir() {
-    [[ "$1" =~ ^/[A-Za-z0-9._/-]+$ ]]
+    local re="^/[${ALNUM}._/-]+\$"
+    [[ "$1" =~ ${re} ]] || return 1
+    [[ "/$1/" != */./* && "/$1/" != */../* ]]
 }
 
 # Fill CMD_ENV and CMD, and PRE_ENV and PRE_CMD, from the answers.
@@ -1024,7 +1063,11 @@ step_ptp() {
             text+=$'\n\n'"Not offered: host (install.sh, which installs the host's units, does not overwrite the git checkout ${INSTALL_DIR} with an archive)."
         fi
     fi
-    if [ "${TARGET}" = "docker" ] && [ "${#FOREIGN_PTP[@]}" -gt 0 ]; then
+    local container_offered=0
+    for choice in "${choices[@]}"; do
+        [ "${choice}" != "container" ] || container_offered=1
+    done
+    if [ "${TARGET}" = "docker" ] && [ "${#FOREIGN_PTP[@]}" -gt 0 ] && [ "${container_offered}" = "1" ]; then
         text+=$'\n\n'"A stack already runs (${FOREIGN_PTP[*]}): with container, it must be this deployment's container, which is replaced."
     fi
     # An earlier answer is focused while it is offered: Back to other drivers
@@ -1066,7 +1109,7 @@ ask_addr() {
             printf -v "$2" '%s' "${value}"
             return 0
         fi
-        ui_msg "${value}: expected HOST:PORT, the port within 1..65535." || true
+        ui_msg "${value}: expected HOST:PORT (HOST: letters, digits, '.', '-', ':', '[', ']', not starting with '-'), the port within 1..65535." || true
     done
 }
 
@@ -1084,16 +1127,17 @@ ask_endpoints() {
     check_ports_free || return 1
 }
 
-# Ask for a Docker name: prompt, variable name, current value; 1 on Cancel.
+# Ask for a Docker name: prompt, variable name, current value, its check and
+# the rule the refusal states; 1 on Cancel.
 ask_name() {
     local value="$3"
     while true; do
         value="$(ui_input "$1:" "${value}")" || return 1
-        if valid_name "${value}"; then
+        if "$4" "${value}"; then
             printf -v "$2" '%s' "${value}"
             return 0
         fi
-        ui_msg "${value}: lowercase letters, digits, '_', '.', '-', starting with a letter or digit." || true
+        ui_msg "${value}: $5" || true
     done
 }
 
@@ -1107,7 +1151,7 @@ ask_dir() {
             printf -v "$2" '%s' "${value}"
             return 0
         fi
-        ui_msg "${value}: expected an absolute path (letters, digits, '.', '_', '-', '/')." || true
+        ui_msg "${value}: expected an absolute path (letters, digits, '.', '_', '-', '/') without '.' or '..' components." || true
     done
 }
 
@@ -1149,7 +1193,7 @@ step_service() {
                      "Control endpoint" "Data endpoint")
     local -a values=("${IMAGE_NAME}" "${CONTAINER_NAME}" "${PROJECT_NAME}" "${DOCKER_DIR}"
                      "${CONTROL_ADDR}" "${DATA_ADDR}")
-    local -a checks=(valid_name valid_name valid_name : valid_addr valid_addr)
+    local -a checks=(valid_image valid_container valid_project : valid_addr valid_addr)
     local text="Current Docker settings:" refused="" line i
     for i in "${!labels[@]}"; do
         line="- ${labels[i]}: ${values[i]}"
@@ -1167,9 +1211,12 @@ step_service() {
         case "${rc}" in
             0)
                 CUSTOM_DOCKER=1
-                ask_name "Image name" IMAGE_NAME "${IMAGE_NAME}" || return 1
-                ask_name "Container name" CONTAINER_NAME "${CONTAINER_NAME}" || return 1
-                ask_name "Compose project" PROJECT_NAME "${PROJECT_NAME}" || return 1
+                ask_name "Image name" IMAGE_NAME "${IMAGE_NAME}" valid_image \
+                    "an image name: lowercase letters and digits, '.', '_' or '-' between them, '/' between path parts, an optional :tag." || return 1
+                ask_name "Container name" CONTAINER_NAME "${CONTAINER_NAME}" valid_container \
+                    "lowercase letters, digits, '_', '.', '-', starting with a letter or digit, two characters at least." || return 1
+                ask_name "Compose project" PROJECT_NAME "${PROJECT_NAME}" valid_project \
+                    "lowercase letters, digits, '_', '-', starting with a letter or digit (a Compose project name)." || return 1
                 ask_dir "Deployment directory (its compose file and .env)" DOCKER_DIR "${DOCKER_DIR}" || return 1
                 ask_endpoints || return 1
                 return 0 ;;

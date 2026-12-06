@@ -489,44 +489,114 @@ class TestPtpChoices:
         assert out == [expected]
 
 
-def _valid(function: str, value: str) -> bool:
-    result = source(f"if {function} {shlex.quote(value)}; then echo yes; else echo no; fi")
+def _valid(function: str, value: str, env: dict | None = None) -> bool:
+    result = source(f"if {function} {shlex.quote(value)}; then echo yes; else echo no; fi", env)
     assert result.returncode == 0, result.stderr
+    # A check prints nothing (an oversized port included, amendment 4).
+    assert result.stderr == "", result.stderr
     return result.stdout == "yes\n"
 
 
+def _locales() -> list:
+    """UTF-8 locales to run the checks under: C.UTF-8 and fr_FR.UTF-8, each skipped
+    where this host lacks it."""
+    # Read at collection: a PATH without locale (a child pytest's) lists none.
+    try:
+        found = subprocess.run(["locale", "-a"], capture_output=True, text=True,
+                               timeout=TIMEOUT).stdout.lower().replace("-", "").split()
+    except (OSError, subprocess.SubprocessError):
+        found = []
+    return [pytest.param(name, marks=pytest.mark.skipif(
+        name.lower().replace("-", "") not in found, reason=f"no {name} locale"))
+        for name in ("C.UTF-8", "fr_FR.UTF-8")]
+
+
+E_ACUTE = chr(0xE9)
+EM_SPACE = chr(0x2003)
+TAG_128 = "t" * 128
+
+
 class TestValidation:
+    """Each Docker setting's own check (ADR 0019 amendment 4, commit 5), its
+    boundaries from the spec's accept/refuse lists; ASCII only in every locale."""
+
     @pytest.mark.parametrize("value", ["0.0.0.0:9000", "127.0.0.1:65535", "localhost:1",
-                                       "192.0.2.10:9101"])
+                                       "192.0.2.10:9101", "127.0.0.1:9100", "[::1]:9000",
+                                       "node-1:9000", "a.b-c:1", "fe80::1:9000"])
     def test_an_endpoint_is_accepted(self, value):
         assert _valid("valid_addr", value)
 
     @pytest.mark.parametrize("value", ["9000", ":9000", "host:", "host:0", "host:65536",
                                        "host:abc", "host:-1", "host:9000x", "host:99999999999999999999",
-                                       ""])
+                                       "node:99999999999999999999", "", "-x:9101", "a b:9000",
+                                       "a;b:9000", "a_b:9000", "a/b:9000", "-:9000",
+                                       "a:0", "a:65536", "a:9000 ", " a:9000",
+                                       f"h{E_ACUTE}:9000",
+                                       # HOST is all before the last ':', checked whole.
+                                       "a:b c:9000", "a:b;c:9000", "[::1]:x/y:9000"])
     def test_an_endpoint_is_refused(self, value):
         assert not _valid("valid_addr", value)
 
-    @pytest.mark.parametrize("value", ["monitoring", "monitoring-service", "mon-test", "0abc",
-                                       "a.b_c-d", "m"])
-    def test_a_name_is_accepted(self, value):
-        assert _valid("valid_name", value)
+    @pytest.mark.parametrize("value", ["monitoring", "rec-project", "a", "0", "a_b-c", "9x",
+                                       "mon-test", "a--b", "a__b"])
+    def test_a_project_is_accepted(self, value):
+        assert _valid("valid_project", value)
 
-    @pytest.mark.parametrize("value", ["Monitoring", "mon-Test", "", "-mon", "_mon", ".mon",
-                                       "mon test", "mon/test"])
-    def test_a_name_is_refused(self, value):
-        assert not _valid("valid_name", value)
+    @pytest.mark.parametrize("value", ["a.b", "A-b", "_ab", "-ab", "", "a b", "ab/c", "abC",
+                                       "Monitoring", f"ab{E_ACUTE}"])
+    def test_a_project_is_refused(self, value):
+        assert not _valid("valid_project", value)
+
+    @pytest.mark.parametrize("value", ["monitoring-service:test", "lab/monitoring:v1.2",
+                                       "monitoring-service", "a", "a.b", "a__b", "a---b",
+                                       "a/b/c", "a:_x", "a:X", f"a:{TAG_128}", "a:1.2-rc_3"])
+    def test_an_image_is_accepted(self, value):
+        assert _valid("valid_image", value)
+
+    @pytest.mark.parametrize("value", ["a-", "a..b", "-a", "a:", "a:-x", "A", f"a:{TAG_128}t",
+                                       "a___b", "a/", "/a", "a//b", "a:b:c", "a b", "a.", "",
+                                       "a:.x", f"a{E_ACUTE}", "Rec-Image"])
+    def test_an_image_is_refused(self, value):
+        assert not _valid("valid_image", value)
+
+    @pytest.mark.parametrize("value", ["ab", "a.b", "a_", "0-", "rec-container", "a.",
+                                       "monitoring-service", "lab.test"])
+    def test_a_container_is_accepted(self, value):
+        assert _valid("valid_container", value)
+
+    @pytest.mark.parametrize("value", ["a", "0", "", "_a", ".a", "-a", "Ab", "a b", "a/b",
+                                       "a:b", f"a{E_ACUTE}"])
+    def test_a_container_is_refused(self, value):
+        assert not _valid("valid_container", value)
 
     @pytest.mark.parametrize("value", ["/opt/monitoring-docker", "/srv/mon_test.2/deploy",
-                                       "/A/b-C"])
+                                       "/A/b-C", "/opt/.hidden", "/opt/x..y", "/opt/..x",
+                                       "/opt/x."])
     def test_a_directory_is_accepted(self, value):
         assert _valid("valid_dir", value)
 
     @pytest.mark.parametrize("value", ["opt/monitoring-docker", "./deploy", "", "/",
                                        "/srv/mon test", "/srv/mon;rm", "/srv/$HOME", "/srv/`id`",
-                                       "~/deploy"])
+                                       "~/deploy", "/opt/./x", "/opt/../x", "/opt/x/..", "/.",
+                                       "/..", "/opt/x/.", f"/opt/{E_ACUTE}"])
     def test_a_directory_is_refused(self, value):
         assert not _valid("valid_dir", value)
+
+    @pytest.mark.parametrize("locale", _locales())
+    @pytest.mark.parametrize(("function", "value"), [
+        ("valid_project", f"a{E_ACUTE}"), ("valid_image", f"a{E_ACUTE}"),
+        ("valid_container", f"a{E_ACUTE}"), ("valid_addr", f"a{E_ACUTE}:9000"),
+        ("valid_dir", f"/opt/a{E_ACUTE}"), ("valid_project", f"{E_ACUTE}a"),
+        ("valid_container", f"{E_ACUTE}ab"), ("valid_image", f"lab/a{E_ACUTE}:v1"),
+        # The tag's own sets: its first character, then the others.
+        ("valid_image", f"a:{E_ACUTE}x"), ("valid_image", f"a:v{E_ACUTE}"),
+        ("valid_addr", f"{E_ACUTE}a:9000"), ("valid_dir", f"/{E_ACUTE}")])
+    def test_an_accented_letter_is_refused_in_a_utf8_locale(self, function, value, locale):
+        environment = {"LC_ALL": locale, "LANG": locale}
+        assert not _valid(function, value, environment)
+        # The control: the same check takes an ASCII value there.
+        ascii_value = value.replace(E_ACUTE, "e")
+        assert _valid(function, ascii_value, environment)
 
 
 class TestParseArgs:
@@ -4412,7 +4482,8 @@ class TestHostUnitsScreens:
         ("nothing", "fresh", "adecwatts", CM4, [P, H, N], MV2_ALONE_NEW_DEFAULT,
          HOST_INSTALLED_FIRST, ["mv2"]),
         ("enabled", "git-archive", "adecwatts", CM4, [P, N], N, None, ["mv2", "git"]),
-        ("foreign", "fresh", "adecwatts", CM4, [P, N], N, None, ["mv2", "foreign", "runs"]),
+        # No "runs" note: container is not offered (amendment 4, commit 5).
+        ("foreign", "fresh", "adecwatts", CM4, [P, N], N, None, ["mv2", "foreign"]),
         ("enabled", "fresh", "ppk2,adecwatts", CM4, [C, P, H, N], H, HOST_INSTALLED_FIRST, []),
         ("nothing", "fresh", "ppk2", CM5, [C, P, H, N], C, HOST_INSTALLED_FIRST, []),
         ("enabled", "fresh", "ppk2", CM5, [C, P, H, N], H, HOST_INSTALLED_FIRST, []),
@@ -6578,8 +6649,17 @@ STALE = {"Image": "old-image", "Container": "old-container", "Compose project": 
          "Control endpoint": "192.0.2.66:9300", "Data endpoint": "192.0.2.66:9301"}
 NOT_ACCEPTED = " (not accepted: Change it)"
 NAMES_QUESTION = "Change these names and endpoints (for a test deployment beside another one)?"
-NAME_REFUSAL = "{}: lowercase letters, digits, '_', '.', '-', starting with a letter or digit."
-ADDR_REFUSAL = "{}: expected HOST:PORT, the port within 1..65535."
+# Each kind's own refusal box (ADR 0019 amendment 4, commit 5).
+PROJECT_REFUSAL = ("{}: lowercase letters, digits, '_', '-', starting with a letter or digit "
+                   "(a Compose project name).")
+IMAGE_REFUSAL = ("{}: an image name: lowercase letters and digits, '.', '_' or '-' between them, "
+                 "'/' between path parts, an optional :tag.")
+CONTAINER_REFUSAL = ("{}: lowercase letters, digits, '_', '.', '-', starting with a letter or "
+                     "digit, two characters at least.")
+ADDR_REFUSAL = ("{}: expected HOST:PORT (HOST: letters, digits, '.', '-', ':', '[', ']', not "
+                "starting with '-'), the port within 1..65535.")
+DIR_REFUSAL = ("{}: expected an absolute path (letters, digits, '.', '_', '-', '/') without '.' "
+               "or '..' components.")
 TOML_COPY_REFUSAL = ("{}: this is the deployment's copy ({}/adecwatts.toml), which the install "
                      "replaces: give the original or a copy elsewhere.")
 # A Pi 4B (no PPS/PTP screen) on Docker with the PPK2, up to the Change/Keep screen.
@@ -6663,9 +6743,9 @@ def docker_lines_of(screen: dict) -> list[str]:
 
 
 def lookalikes(values: dict[str, str]) -> list[str]:
-    """Lines naming no setting: other names holding one's, a blank before =, no blank
-    after export."""
-    return [line for template in ("X{}={}", "{}_OLD={}", "{}ESS={}", "{} ={}", "export{}={}")
+    """Lines naming no setting: other names holding one's, no blank after export (a
+    blank before = assigns since amendment 4, as Compose reads it)."""
+    return [line for template in ("X{}={}", "{}_OLD={}", "{}ESS={}", "export{}={}")
             for line in env_lines(values, template)]
 
 
@@ -6715,13 +6795,13 @@ class TestRecordedDockerSettings:
                            {**DEFAULT_SETTINGS, "Container": "rec-container # renamed",
                             "Data endpoint": "127.0.0.1:9101 # old"},
                            ("Container", "Data endpoint")),
+        # Blanks around the value dropped, as Compose does (amendment 4, commit 5).
         "trailing-blanks": (["COMPOSE_PROJECT_NAME=rec-project  ",
                              "MONITORING_CONTROL_ADDR=127.0.0.1:9100\t"], True,
-                            {**DEFAULT_SETTINGS, "Compose project": "rec-project  ",
-                             "Control endpoint": "127.0.0.1:9100\t"},
-                            ("Compose project", "Control endpoint")),
+                            {**DEFAULT_SETTINGS, "Compose project": "rec-project",
+                             "Control endpoint": "127.0.0.1:9100"}, ()),
         "blank-after-equals": (["MONITORING_IMAGE_NAME= rec-image"], True,
-                               {**DEFAULT_SETTINGS, "Image": " rec-image"}, ("Image",)),
+                               {**DEFAULT_SETTINGS, "Image": "rec-image"}, ()),
         "equals-in-the-value": (["MONITORING_CONTAINER=rec=container"], True,
                                 {**DEFAULT_SETTINGS, "Container": "rec=container"}, ("Container",)),
         "crlf": ([ENV_COMMENT, *env_lines(RECORDED)], True,
@@ -6743,8 +6823,7 @@ class TestRecordedDockerSettings:
                       True, {**DEFAULT_SETTINGS, "Image": "rec\\-image",
                              "Container": "rec-container\\"}, ("Image", "Container")),
         "blanks-around-alone": (["MONITORING_CONTAINER= \trec-container \t"], True,
-                                {**DEFAULT_SETTINGS, "Container": " \trec-container \t"},
-                                ("Container",)),
+                                {**DEFAULT_SETTINGS, "Container": "rec-container"}, ()),
         # Values whiptail would take for options were they not after "--".
         "leading-dash": (["MONITORING_IMAGE_NAME=--bogus", "MONITORING_CONTAINER=-x",
                           "MONITORING_DATA_ADDR=-9101"], True,
@@ -7149,7 +7228,7 @@ class TestRecordedDockerRuns:
         assert shown[3]["text"] == names_text(host.docker_dir, RECORDED)
         boxes = [screen["text"] for screen in screens_named(run, "msgbox")]
         refusal = keep_refusal(host.docker_dir, self.REFUSED, refused)
-        assert boxes == [refusal, refusal, NAME_REFUSAL.format(container),
+        assert boxes == [refusal, refusal, CONTAINER_REFUSAL.format(container),
                          ADDR_REFUSAL.format(control)]
         assert [screen["init"] for screen in screens_named(run, "input")] == [
             "rec-image", container, container, "rec-project", str(host.docker_dir), control,
@@ -7384,8 +7463,8 @@ class TestRecordedDockerRuns:
 
     # A value starting with '-' typed in each Change input but the directory:
     # (the value, its refusal box), the inputs' valid answers otherwise.
-    DASHED = {"image": ("--bogus", NAME_REFUSAL), "container": ("-x", NAME_REFUSAL),
-              "project": ("-x", NAME_REFUSAL), "control": ("-x", ADDR_REFUSAL),
+    DASHED = {"image": ("--bogus", IMAGE_REFUSAL), "container": ("-x", CONTAINER_REFUSAL),
+              "project": ("-x", PROJECT_REFUSAL), "control": ("-x", ADDR_REFUSAL),
               "data": ("-x", ADDR_REFUSAL)}
     VALID = ["new-image", "new-container", "new-project", None, "192.0.2.50:9100",
              "192.0.2.50:9101"]
@@ -10814,3 +10893,276 @@ class TestInheritedShellOptions:
         assert names(run) == [*START_NAMES, "names", "input", "msgbox", *["input"] * 6, "summary"]
         assert screens_named(run, "msgbox")[0]["text"].startswith("MON-IMAGE: ")
         assert "MONITORING_IMAGE_NAME=mon-image" in printed_command(run.stdout)[0]
+
+
+# ADR 0019 amendment 4, commit 5: valid values under the new checks that the
+# old shared name check did not cover (a tag, a path, an IPv6 host, a dashed host).
+NEW_VALID = {"Image": "lab/monitoring:v1.2", "Container": "rec.container",
+             "Compose project": "rec_project-1", "Control endpoint": "[::1]:9000",
+             "Data endpoint": "node-1:9001"}
+
+
+def docker_names(calls: list[str]) -> list[str]:
+    """The names the docker calls give (a word, or a ``name=`` filter's value), each
+    read as the name it matches: anchors and regex escapes removed."""
+    found = []
+    for call in calls:
+        if not call.startswith("docker "):
+            continue
+        for word in call.split()[2:]:
+            value = word.split("name=", 1)[1] if "name=" in word else word
+            found.append(value.removeprefix("^").removesuffix("$").replace("\\", ""))
+    return found
+
+
+class TestDockerNamesChecks:
+    """ADR 0019 amendment 4, commit 5: each Docker setting checked by its own rule
+    where it is typed (Change) and where a recorded value is marked (Keep); the
+    probes never give docker a recorded container name its check refuses; the
+    container note only where container is offered. A Pi 4B unless named."""
+
+    def test_change_refuses_each_kind_with_its_own_box(self, host):
+        # Each value refused only by its own kind's rule (a dotted project, a
+        # one-character container, an image ending with '-', a '.'
+        # component, a dashed host, an oversized port), then a valid one.
+        host.model(PI4B)
+        directory = str(host.root / "srv" / "deploy")
+        pairs = [("a-", NEW_VALID["Image"]), ("r", NEW_VALID["Container"]),
+                 ("rec.project", NEW_VALID["Compose project"]), ("/opt/./x", directory),
+                 ("-x:9101", NEW_VALID["Control endpoint"]),
+                 ("a:65536", NEW_VALID["Data endpoint"])]
+        run = run_setup(host, [*TO_NAMES, yes(), *[text(value) for pair in pairs for value in pair],
+                               yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "names", *["input", "msgbox", "input"] * 6, "summary"]
+        assert [screen["text"] for screen in screens_named(run, "msgbox")] == [
+            IMAGE_REFUSAL.format("a-"), CONTAINER_REFUSAL.format("r"),
+            PROJECT_REFUSAL.format("rec.project"), DIR_REFUSAL.format("/opt/./x"),
+            ADDR_REFUSAL.format("-x:9101"), ADDR_REFUSAL.format("a:65536")]
+        # Each refused value shown again in its input.
+        inits = [screen["init"] for screen in screens_named(run, "input")]
+        assert inits[1::2] == [bad for bad, _ in pairs]
+        assert printed_command(run.stdout) == (
+            sorted(["DRIVERS=ppk2", *passed_settings(directory, NEW_VALID)]),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert_nothing_changed(host)
+
+    @pytest.mark.parametrize(("label", "value"), [
+        ("Compose project", "rec.project"), ("Compose project", "Rec"), ("Image", "a-"),
+        ("Image", "a:-x"), ("Image", "a..b"), ("Container", "r"), ("Container", "_rc"),
+        ("Control endpoint", "-x:9101"), ("Control endpoint", "[::1]:0"),
+        ("Data endpoint", "a b:9000"), ("Data endpoint", "node:99999999999999999999")])
+    def test_keep_marks_a_recorded_value_its_check_refuses(self, host, label, value):
+        host.model(PI4B)
+        values = {**NEW_VALID, label: value}
+        before = recorded_deployment(host, values)
+        run = run_setup(host, [*TO_NAMES, no(), *ABORT_FROM_NAMES])
+        assert run.returncode == 1, run.stderr
+        assert names(run) == [*START_NAMES, "names", "msgbox", *ABORT_NAMES]
+        assert screens_named(run, "names")[0]["text"] == names_text(host.docker_dir, values,
+                                                                    (label,))
+        assert screens_named(run, "msgbox")[0]["text"] == keep_refusal(host.docker_dir, values,
+                                                                       (label,))
+        assert command_lines(run.stdout) == []
+        assert_nothing_changed(host, before)
+
+    def test_keep_passes_recorded_values_the_new_checks_accept(self, host):
+        host.model(PI4B)
+        before = recorded_deployment(host, NEW_VALID)
+        run = run_setup(host, [*TO_NAMES, no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert screens_named(run, "names")[0]["text"] == names_text(host.docker_dir, NEW_VALID)
+        assert printed_command(run.stdout) == (
+            sorted(["DRIVERS=ppk2", *passed_settings(host.docker_dir, NEW_VALID)]),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("recorded", ["r", "lab.*", "rec[", "_rec"])
+    def test_the_probes_never_give_docker_a_refused_container_name(self, host, recorded):
+        # Containers the name would match as a regex or a prefix run: no
+        # docker call names it, and the hardware screen shows no container.
+        host.model(PI4B)
+        host.extra.update({**DAEMON, "STUB_CONTAINERS": (
+            "monitoring-service:running r:running lab.test:running labXtest:running "
+            "rec:running _rec:running r-ptp:running")})
+        values = {**RECORDED, "Container": recorded}
+        before = recorded_deployment(host, values)
+        run = run_setup(host, [*TO_NAMES, no(), *ABORT_FROM_NAMES])
+        assert run.returncode == 1, run.stderr
+        hardware = screens_named(run, "hardware")[0]
+        assert [line for line in hardware["text"].split("\n") if line.startswith("Docker:")] == [
+            "Docker:      running"]
+        docker_calls = [call for call in host.calls() if call.startswith("docker ")]
+        assert any(call.startswith("docker info") or call.startswith("docker ps")
+                   for call in docker_calls), docker_calls
+        assert [name for name in docker_names(docker_calls)
+                if name in (recorded, f"{recorded}-ptp")] == [], docker_calls
+        assert screens_named(run, "names")[0]["text"] == names_text(host.docker_dir, values,
+                                                                    ("Container",))
+        assert_nothing_changed(host, before)
+
+    def test_a_valid_recorded_name_is_probed_exactly(self, host):
+        # The control: a valid dotted name reaches docker, matched exactly
+        # (labXtest, a regex match of lab.test, is not it).
+        host.model(PI4B)
+        host.extra.update({**DAEMON, "STUB_CONTAINERS": "labXtest:running lab.test:exited"})
+        values = {**RECORDED, "Container": "lab.test"}
+        before = recorded_deployment(host, values)
+        run = run_setup(host, [*TO_NAMES, no(), yes()])
+        assert run.returncode == 0, run.stderr
+        (hardware,) = screens_named(run, "hardware")
+        assert [line for line in hardware["text"].split("\n") if line.startswith("Docker:")] == [
+            "Docker:      running; container lab.test (Exited (0) 5 minutes ago)"]
+        assert "lab.test" in docker_names(host.calls()), host.calls()
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize(("drivers", "noted"), [
+        (("ppk2",), True), (("ppk2", "adecwatts"), True), (("adecwatts",), False),
+        (("mcp39f",), False), (("adecwatts", "mcp39f"), False), (("ppk2", "mcp39f"), True)])
+    def test_the_stack_note_shows_only_where_container_is_offered(self, host, drivers, noted):
+        # A CM4 on Docker beside a foreign stack: the note about container is
+        # shown when container is offered (not with records drivers only).
+        host.extra.update(FOREIGN)
+        mv2, _ = mv2_on(host) if "adecwatts" in drivers else ([], [])
+        mcp, _ = mcp39f_on(host) if "mcp39f" in drivers else ([], [])
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist(*drivers), menu("none"),
+                               no(), *mv2, *mcp, yes()])
+        assert run.returncode == 0, run.stderr
+        (ptp,) = screens_named(run, "ptp")
+        assert ("container" in ptp["items"]) == noted
+        paragraphs = ptp["text"].split("\n\n")
+        assert (STACK_RUNS_NOTE in paragraphs) == noted, ptp["text"]
+        assert ("it must be this deployment's container" in ptp["text"]) == noted
+        assert_nothing_changed(host)
+
+
+class TestEnvReadAsCompose:
+    """ADR 0019 amendment 4, commit 5: the wizard reads the .env as Compose v5.8.1
+    does: ``NAME = value`` (spaces or tabs around '=' or ':'), after optional blanks
+    and ``export `` plus blanks; the value's leading and trailing spaces and tabs
+    dropped, nothing else (quotes, a CR, a comment, U+2003 kept: marked); a UTF-8
+    BOM at the start dropped; the last assignment wins, even empty; look-alike
+    names not read. A Pi 4B, Keep (or the refusal, then abort)."""
+
+    CASES = {
+        "spaces-around-equals": (env_lines(RECORDED, "{} = {}"), RECORDED, ()),
+        "tabs-around-equals": (env_lines(RECORDED, "{}\t=\t{}"), RECORDED, ()),
+        "mixed-blanks": (env_lines(RECORDED, " \t{} \t= \t{}"), RECORDED, ()),
+        "export-spaced": (env_lines(RECORDED, "export {} = {}"), RECORDED, ()),
+        "export-blanks": (env_lines(RECORDED, "  export   {}\t= {}"), RECORDED, ()),
+        "trailing-blanks-trimmed": (env_lines(RECORDED, "{}={} \t "), RECORDED, ()),
+        "both-sides-trimmed": (env_lines(RECORDED, "{}= \t{}\t "), RECORDED, ()),
+        "the-last-wins": ([*env_lines(STALE, "{} = {}"), *env_lines(RECORDED, "{}\t=\t{}")],
+                          RECORDED, ()),
+        "the-last-wins-even-empty": ([*env_lines(RECORDED, "{} = {}"),
+                                      *env_lines(dict.fromkeys(RECORDED, ""), "{} = {}")],
+                                     DEFAULT_SETTINGS, ()),
+        "comment-after-a-real-line": ([*env_lines(RECORDED, "{} = {}"),
+                                       *env_lines(STALE, "# {} = {}"),
+                                       *env_lines(STALE, " \t#{}={}")], RECORDED, ()),
+        "lookalikes-after": ([*env_lines(RECORDED, "{} = {}"),
+                              *env_lines(STALE, "X{} = {}"), *env_lines(STALE, "{}_X = {}"),
+                              *env_lines(STALE, "{}X = {}"), *env_lines(STALE, "exportX {} = {}"),
+                              *env_lines(STALE, "export{} = {}")],
+                             RECORDED, ()),
+        "colon": (["MONITORING_IMAGE_NAME: rec-image", "MONITORING_CONTAINER : rec-container",
+                   "export COMPOSE_PROJECT_NAME: rec-project",
+                   "MONITORING_CONTROL_ADDR: 127.0.0.1:9100",
+                   "MONITORING_DATA_ADDR=127.0.0.1:9101"], RECORDED, ()),
+        "colon-then-equals-last-wins": (["MONITORING_CONTAINER: old-container",
+                                         "MONITORING_CONTAINER = rec-container",
+                                         *env_lines({**RECORDED, "Container": "x"})[:1],
+                                         *env_lines(RECORDED)[2:]],
+                                        {**RECORDED, "Container": "rec-container"}, ()),
+        "quotes-still-marked": (['MONITORING_IMAGE_NAME = "rec-image"',
+                                 *env_lines(RECORDED)[1:]],
+                                {**RECORDED, "Image": '"rec-image"'}, ("Image",)),
+        "comment-after-the-value-marked": (["MONITORING_CONTAINER = rec-container # renamed"],
+                                           {**DEFAULT_SETTINGS,
+                                            "Container": "rec-container # renamed"},
+                                           ("Container",)),
+        "em-space-kept-and-marked": ([f"MONITORING_CONTAINER = rec-container{EM_SPACE}"],
+                                     {**DEFAULT_SETTINGS, "Container": f"rec-container{EM_SPACE}"},
+                                     ("Container",)),
+    }
+
+    @pytest.mark.parametrize("case", list(CASES))
+    def test_the_screen_shows_what_compose_reads(self, host, case):
+        lines_, values, refused = self.CASES[case]
+        host.model(PI4B)
+        before = recorded_env(host, env_body(lines_))
+        self._check(host, before, values, refused)
+
+    @staticmethod
+    def _check(host: Host, before: dict, values: dict, refused: tuple) -> None:
+        run = run_setup(host, [*TO_NAMES, no(), *(ABORT_FROM_NAMES if refused else [yes()])])
+        first = screens_named(run, "names")[0]
+        assert first["text"] == names_text(host.docker_dir, values, refused), first["text"]
+        if refused:
+            assert run.returncode == 1, run.stderr
+            assert names(run) == [*START_NAMES, "names", "msgbox", *ABORT_NAMES]
+            assert screens_named(run, "msgbox")[0]["text"] == keep_refusal(host.docker_dir,
+                                                                           values, refused)
+        else:
+            assert run.returncode == 0, run.stderr
+            assert printed_command(run.stdout) == (
+                sorted(["DRIVERS=ppk2", *passed_settings(host.docker_dir, values)]),
+                ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("locale", _locales())
+    @pytest.mark.parametrize("value", [f"rec-container{EM_SPACE}", f"{EM_SPACE}rec-container"],
+                             ids=["end", "start"])
+    def test_an_em_space_is_no_blank_in_a_utf8_locale(self, host, locale, value):
+        # Blanks are exactly space and tab in every locale (a UTF-8 one's
+        # [[:blank:]] and [[:space:]] hold U+2003): the value keeps it, marked.
+        host.model(PI4B)
+        host.extra.update({"LC_ALL": locale, "LANG": locale})
+        before = recorded_env(host, env_body([f"MONITORING_CONTAINER = {value}"]))
+        self._check(host, before, {**DEFAULT_SETTINGS, "Container": value}, ("Container",))
+
+    @pytest.mark.parametrize("locale", _locales())
+    @pytest.mark.parametrize("separator", ["=", ":"])
+    def test_an_em_space_before_the_separator_names_no_setting(self, host, locale, separator):
+        # Only spaces and tabs stand between the name and its separator, in a
+        # UTF-8 locale too: after the real lines, U+2003 ones are look-alikes.
+        host.model(PI4B)
+        host.extra.update({"LC_ALL": locale, "LANG": locale})
+        lookalikes = env_lines(STALE, "{}" + EM_SPACE + separator + " {}")
+        before = recorded_env(host, env_body([*env_lines(RECORDED, "{} = {}"), *lookalikes]))
+        self._check(host, before, RECORDED, ())
+
+    def test_a_cr_still_marks_a_spaced_line(self, host):
+        host.model(PI4B)
+        before = recorded_env(host, env_body(env_lines(RECORDED, "{} = {}"), newline="\r\n"))
+        self._check(host, before, {label: value + "\r" for label, value in RECORDED.items()},
+                    SETTING_LABELS)
+
+    @pytest.mark.parametrize("bom", [True, False], ids=["bom", "no-bom"])
+    def test_a_bom_at_the_start_is_dropped(self, host, bom):
+        # The first line names the image: read with or without the BOM.
+        host.model(PI4B)
+        body = env_body(env_lines(RECORDED))
+        before = recorded_env(host, (b"\xef\xbb\xbf" if bom else b"") + body)
+        self._check(host, before, RECORDED, ())
+
+    def test_a_bom_elsewhere_is_no_blank(self, host):
+        # Only at the start of the file: a later line starting with one
+        # names no setting (a look-alike), the earlier value stays.
+        host.model(PI4B)
+        body = env_body(env_lines(RECORDED)) + b"\xef\xbb\xbfMONITORING_IMAGE_NAME=stale-image\n"
+        before = recorded_env(host, body)
+        self._check(host, before, RECORDED, ())
+
+    @pytest.mark.parametrize(("line", "stack"), [
+        ("MONITORING_PTP_STACK = none", "none"), ("MONITORING_PTP_STACK\t=\tnone", "none"),
+        ("export MONITORING_PTP_STACK = none", "none"), ("MONITORING_PTP_STACK: none", "none"),
+        ("MONITORING_PTP_STACK=none \t", "none"), ("MONITORING_PTP_STACKX = none", "container"),
+        ("# MONITORING_PTP_STACK = none", "container")])
+    def test_the_recorded_stack_is_read_with_the_same_grammar(self, host, line, stack):
+        # A CM4, nothing in place: a new install preselects container.
+        before = recorded_env(host, env_body([ENV_COMMENT, line]))
+        choices, default = probed_stacks(host, "docker", "ppk2")
+        assert "none" in choices and "container" in choices
+        assert default == stack
+        assert_nothing_changed(host, before)
