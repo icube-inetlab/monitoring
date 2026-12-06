@@ -52,6 +52,12 @@ if config.get("env_log"):
     with open(config["env_log"], "a") as log:
         log.write(" ".join(args) + "|" + os.environ.get("ADECWATTS_PORT", "unset") + "|"
                   + os.environ.get("MCP39F_PORT", "unset") + "\n")
+if config.get("env_record"):
+    record_path, record_names = config["env_record"]
+    with open(record_path, "a") as log:
+        log.write(json.dumps({"args": args,
+                              "env": {name: os.environ.get(name) for name in record_names}})
+                  + "\n")
 if config.get("snapshot") and " up " in " " + " ".join(args) + " ":
     deploy_dir, at_up = config["snapshot"]
     if not os.path.exists(at_up):
@@ -267,6 +273,12 @@ container_cmd = command == "container" and bool(rest)
 if container_cmd:
     command, rest = rest[0], rest[1:]
     command = {"ls": "ps", "list": "ps"}.get(command, command)
+for verb, source, copy in config.get("snapshot_at", []):
+    if command == verb and not os.path.exists(copy):
+        shutil.copytree(source, copy, symlinks=True)
+if command in config.get("fail_commands", []):
+    sys.stderr.write(f"Error response from daemon: {command} failed (stub)\n")
+    sys.exit(1)
 if command == "info":
     if not daemon_up():
         down()
@@ -296,8 +308,14 @@ def write_docker_stub(bin_dir: Path, root: Path, **config) -> Path:
     ``daemon_env`` (a variable: the daemon answers when it is not empty; up
     when not given); ``other`` (``print`` or ``fail``); ``env_log`` (a file:
     ``<args>|<ADECWATTS_PORT>|<MCP39F_PORT>`` per call, ``unset`` for a
-    variable not in its environment); ``snapshot`` ([deploy_dir, at_up]:
-    the deployment directory copied when ``up`` first runs). Returns the stub.
+    variable not in its environment); ``env_record`` ([path, [names]]: one
+    JSON line per call, ``{"args": [...], "env": {name: value or null}}``,
+    null for a name not in its environment); ``snapshot`` ([deploy_dir,
+    at_up]: the deployment directory copied when ``up`` first runs);
+    ``snapshot_at`` ([[verb, directory, copy], ...]: ``directory`` copied when
+    the first ``docker <verb>`` (``container <verb>`` included) runs, before it
+    acts); ``fail_commands`` (verbs, e.g. ``["ps"]``, ``["stop"]``: logged,
+    then exit 1 with a daemon error, changing nothing). Returns the stub.
     """
     program = root / "docker_stub.py"
     program.write_text(DOCKER_STUB_PY)

@@ -93,7 +93,8 @@ STOP_HOST_PTP="${STOP_HOST_PTP:-0}"
 DEPLOY_DIR="${MONITORING_DOCKER_DIR:-/opt/monitoring-docker}"
 IMAGE_NAME="${MONITORING_IMAGE_NAME:-monitoring-service}"
 PROJECT_NAME="${MONITORING_PROJECT:-monitoring}"
-CONTAINER_NAME="${MONITORING_CONTAINER:-monitoring-service}"
+DEFAULT_CONTAINER_NAME="monitoring-service"
+CONTAINER_NAME="${MONITORING_CONTAINER:-${DEFAULT_CONTAINER_NAME}}"
 # docker compose reads them when it builds and starts (the compose files'
 # build args, image and container names).
 export DRIVERS="${DRIVERS:-ppk2}"
@@ -289,18 +290,57 @@ resolve_records_drivers() {
             selected+=("${driver}")
         fi
     done
-    if [ -n "${suffix}" ] || [ "${#selected[@]}" -eq 0 ]; then
-        return 0
-    fi
-    if [ "${PTP_STACK}" = "container" ]; then
-        if [ "${#selected[@]}" -eq 1 ]; then
-            err "With the ${selected[0]} driver alone the container runs unprivileged and cannot run the PPS/PTP stack: choose host, ptp-container or none."
-        else
-            err "With the ${selected[0]} and ${selected[1]} drivers alone the container runs unprivileged and cannot run the PPS/PTP stack: choose host, ptp-container or none."
+    if [ -z "${suffix}" ] && [ "${#selected[@]}" -gt 0 ]; then
+        if [ "${PTP_STACK}" = "container" ]; then
+            if [ "${#selected[@]}" -eq 1 ]; then
+                err "With the ${selected[0]} driver alone the container runs unprivileged and cannot run the PPS/PTP stack: choose host, ptp-container or none."
+            else
+                err "With the ${selected[0]} and ${selected[1]} drivers alone the container runs unprivileged and cannot run the PPS/PTP stack: choose host, ptp-container or none."
+            fi
+            exit 1
         fi
-        exit 1
+        PTP_STACK="${PTP_STACK:-none}"
     fi
-    PTP_STACK="${PTP_STACK:-none}"
+    check_records_copies
+}
+
+# Refuse, before any change, a records TOML that is a file the deployment
+# writes in DEPLOY_DIR (cp would then copy a file onto itself, or the manifest
+# over the TOML before the TOML is copied), and a <driver>.toml there that is
+# not a regular file (cp would copy into it, or through it). Same file: by
+# inode, or by path once DEPLOY_DIR's '.', '..' and links are resolved, even
+# before it exists (ADR 0019, amendment 4).
+check_records_copies() {
+    local driver config_var name dir dir_real toml_real target
+    local -a selected=() names=(docker-compose.yml .env "${PTP_COMPOSE}")
+    for driver in "${RECORDS_DRIVERS[@]}"; do
+        [ -n "${RECORDS_OVERRIDE[${driver}]:-}" ] || continue
+        selected+=("${driver}")
+        names+=("${RECORDS_OVERRIDE[${driver}]}" "${driver}.toml")
+    done
+    [ "${#selected[@]}" -gt 0 ] || return 0
+    # The directory as the deployment will reach it ('..' over a parent not
+    # created yet included); macOS's realpath knows no -m: the given path.
+    dir_real="$(realpath -m -- "${DEPLOY_DIR}" 2>/dev/null)" || dir_real=""
+    dir="${dir_real:-${DEPLOY_DIR}}"
+    for driver in "${selected[@]}"; do
+        config_var="${RECORDS_PREFIX[${driver}]}_CONFIG"
+        toml_real="$(realpath -e -- "${!config_var}" 2>/dev/null)" || toml_real=""
+        for name in "${names[@]}"; do
+            if [ "${!config_var}" -ef "${dir}/${name}" ] \
+                    || { [ -n "${toml_real}" ] && [ "${toml_real}" = "${dir}/${name}" ]; }; then
+                err "${config_var}=${!config_var} is ${DEPLOY_DIR}/${name}, which the deployment writes: give the original TOML or a copy elsewhere."
+                exit 1
+            fi
+        done
+    done
+    for driver in "${selected[@]}"; do
+        target="${dir}/${driver}.toml"
+        if [ -L "${target}" ] || { [ -e "${target}" ] && [ ! -f "${target}" ]; }; then
+            err "${DEPLOY_DIR}/${driver}.toml exists and is not a regular file: remove it first."
+            exit 1
+        fi
+    done
 }
 
 board_model() {
@@ -575,6 +615,58 @@ build_image() {
     "${COMPOSE[@]}" -f "${SRC_DIR}/docker/docker-compose.yml" build
 }
 
+# The value of NAME ($1) in an environment file's text ($2), as Compose reads
+# it: the last assignment, even empty; the file may start with a UTF-8 BOM,
+# blanks and "export " may precede the name, '=' or ':' separates it from the
+# value, blanks (spaces, tabs) may stand around the separator and end the
+# value, which Compose drops; a line starting with # is a comment. Quotes stay
+# raw (compose_value).
+env_file_value() {
+    local name="$1" text="${2#$'\xef\xbb\xbf'}" line rest value="" blanks=$' \t'
+    while IFS= read -r line || [ -n "${line}" ]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "${line}" in
+            export[[:space:]]*)
+                line="${line#export}"
+                line="${line#"${line%%[![:space:]]*}"}" ;;
+        esac
+        case "${line}" in
+            "${name}"*) rest="${line#"${name}"}" ;;
+            *) continue ;;
+        esac
+        rest="${rest#"${rest%%[!${blanks}]*}"}"
+        case "${rest}" in
+            [=:]*) rest="${rest:1}" ;;
+            *) continue ;;
+        esac
+        rest="${rest#"${rest%%[!${blanks}]*}"}"
+        value="${rest%"${rest##*[!${blanks}]}"}"
+    done <<< "${text}"
+    printf '%s\n' "${value}"
+}
+
+# A raw .env value ($1) as Compose v5.8.1 applies it: a CR ending it and the
+# blanks before it dropped; a value opening with a quote ends at the closing
+# one, whatever follows (a comment, text) dropped, and stays raw without it;
+# another value loses a comment (blanks, then #).
+compose_value() {
+    local value="${1%$'\r'}" blanks=$' \t' quote
+    value="${value%"${value##*[!${blanks}]}"}"
+    case "${value}" in
+        \"*|\'*)
+            quote="${value:0:1}"
+            case "${value:1}" in
+                *"${quote}"*)
+                    value="${value:1}"
+                    value="${value%%"${quote}"*}" ;;
+            esac ;;
+        *)
+            value="${value%%[${blanks}]#*}"
+            value="${value%"${value##*[!${blanks}]}"}" ;;
+    esac
+    printf '%s\n' "${value}"
+}
+
 # The settings the deployment compose file interpolates, kept beside it: docker
 # compose reads .env from the compose file's directory, so a later `docker
 # compose -f ${DEPLOY_DIR}/docker-compose.yml ...` finds the same project, names
@@ -608,12 +700,36 @@ write_env_file() {
 
 deploy() {
     local -a names=() files=()
-    local name old_stack="" driver override config_var
+    local name old_stack="" old_container="" old_text running="" driver override config_var
     mkdir -p "${DEPLOY_DIR}"
-    # The stack the deployment in place runs, read before its .env is rewritten.
+    # The stack and container of the deployment in place, as Compose runs them
+    # from its .env (the manifest's defaults when unset or empty), read before
+    # it is rewritten.
     if [ -f "${DEPLOY_DIR}/.env" ]; then
-        old_stack="$(sed -n 's/^MONITORING_PTP_STACK=//p' "${DEPLOY_DIR}/.env" | tail -n 1)"
+        old_text="$(cat -- "${DEPLOY_DIR}/.env")"
+        old_stack="$(compose_value "$(env_file_value MONITORING_PTP_STACK "${old_text}")")"
+        old_container="$(compose_value "$(env_file_value MONITORING_CONTAINER "${old_text}")")"
+        old_stack="${old_stack:-container}"
     fi
+    old_container="${old_container:-${DEFAULT_CONTAINER_NAME}}"
+
+    # Never two stacks (ADR 0022): Compose may start the PTP container before it
+    # recreates the one that ran the stack, so that one stops first: the old
+    # .env's container, also when the deployment was renamed, running or
+    # restarting. It stops before this deployment's files are written, so that
+    # a failed stop leaves the old .env for a retry. docker's name filter is a
+    # regular expression: a name docker cannot hold names no container, and a
+    # '.' of a valid one is matched literally.
+    if [ "${PTP_STACK}" = "ptp-container" ] && [ "${old_stack}" = "container" ] \
+            && [[ "${old_container}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]+$ ]]; then
+        running="$(docker ps -q --filter "name=^${old_container//./\\.}\$" \
+            --filter status=running --filter status=restarting)"
+    fi
+    if [ -n "${running}" ]; then
+        log "Stopping ${old_container}, which runs the PPS/PTP stack, before the PTP container starts..."
+        docker stop -t "${STOP_TIMEOUT_S}" "${old_container}"
+    fi
+
     if [ "${PTP_ONLY}" != "1" ]; then
         log "Installing the deployment compose file into ${DEPLOY_DIR}..."
         cp "${SRC_DIR}/docker/docker-compose.deploy.yml" "${DEPLOY_DIR}/docker-compose.yml"
@@ -624,7 +740,7 @@ deploy() {
             config_var="${RECORDS_PREFIX[${driver}]}_CONFIG"
             log "Installing the ${RECORDS_NAME[${driver}]} override and TOML into ${DEPLOY_DIR}..."
             cp "${SRC_DIR}/docker/${override}" "${DEPLOY_DIR}/${override}"
-            cp "${!config_var}" "${DEPLOY_DIR}/${driver}.toml"
+            cp -- "${!config_var}" "${DEPLOY_DIR}/${driver}.toml"
             names+=("${override}")
         done
     fi
@@ -637,14 +753,6 @@ deploy() {
         files+=(-f "${DEPLOY_DIR}/${name}")
     done
     write_env_file "${names[@]}"
-
-    # Never two stacks (ADR 0022): Compose may start the PTP container before it
-    # recreates the one that ran the stack, so that one stops first.
-    if [ "${PTP_STACK}" = "ptp-container" ] && [ "${old_stack}" = "container" ] \
-            && [ -n "$(docker ps -q --filter "name=^${CONTAINER_NAME}\$" --filter status=running)" ]; then
-        log "Stopping ${CONTAINER_NAME}, which runs the PPS/PTP stack, before the PTP container starts..."
-        docker stop -t "${STOP_TIMEOUT_S}" "${CONTAINER_NAME}"
-    fi
 
     # --remove-orphans: a service no longer in the files (the PTP container's,
     # after a move away from it) is removed. -t: a container an older install
@@ -670,6 +778,9 @@ main() {
 
     choose_ptp_stack
     check_ptp_stack
+    # Compose reads the stack from the environment before the .env: the
+    # validated one, never an inherited MONITORING_PTP_STACK.
+    export MONITORING_PTP_STACK="${PTP_STACK}"
     ensure_docker
     ensure_compose
     fetch_source

@@ -1177,6 +1177,25 @@ class TestDockerStub:
         assert [line for line in result.stdout.splitlines() if not line.startswith("+ ")] == [
             "monitoring-service exited", "35 running"]
 
+    def test_the_environment_record_tells_set_empty_and_unset_apart(self, tmp_path):
+        # The control of the export checks (TestPtpStackExported): each call's
+        # environment, a variable set (a blank kept), set but empty, or absent.
+        bin_dir = tmp_path / "record-bin"
+        bin_dir.mkdir()
+        record = tmp_path / "environment.jsonl"
+        write_docker_stub(bin_dir, bin_dir, other="print",
+                          env_record=[record, ["A_SET", "B_EMPTY", "C_ABSENT"]])
+        for args in (["compose", "up", "-d"], ["ps", "-q"]):
+            result = subprocess.run([str(bin_dir / "docker"), *args],
+                                    env={"PATH": os.environ["PATH"], "A_SET": "x y ",
+                                         "B_EMPTY": ""},
+                                    capture_output=True, text=True, check=False, timeout=60)
+            assert result.returncode == 0, result.stderr
+        assert [json.loads(line) for line in record.read_text().splitlines()] == [
+            {"args": ["compose", "up", "-d"],
+             "env": {"A_SET": "x y ", "B_EMPTY": "", "C_ABSENT": None}},
+            {"args": ["ps", "-q"], "env": {"A_SET": "x y ", "B_EMPTY": "", "C_ABSENT": None}}]
+
     @pytest.mark.parametrize(("change", "after"), [
         # One word: the value is inside it, the next word a container.
         ("stop -t35 35", ["monitoring-service running", "35 exited"]),
@@ -1518,7 +1537,8 @@ class TestPtpContainer:
         ("none", [("monitoring-service", "running")]),
         ("ptp-container", [("monitoring-service", "running"),
                            ("monitoring-service-ptp", "running")]),
-        ("no-line", [("monitoring-service", "running")]),
+        # (A .env without the line records container, the manifest's
+        # default, since ADR 0019 amendment 4: TestOldStack.)
         ("no-env", [("monitoring-service", "running")]),
         ("no-deployment", [("monitoring-service", "running")]),
         # It records the container's stack, but that container does not run.
@@ -1528,7 +1548,7 @@ class TestPtpContainer:
         # ... while others whose names hold its own do.
         ("container", [("monitoring-service", "exited"), ("monitoring-service-ptp", "running")]),
         ("container", [("monitoring-service-old", "running"), ("old-monitoring-service", "running")]),
-    ], ids=["host", "none", "ptp-container", "no-stack-line", "no-env", "no-deployment",
+    ], ids=["host", "none", "ptp-container", "no-env", "no-deployment",
             "exited", "created", "absent", "only-the-ptp-one-runs", "lookalikes-run"])
     def test_nothing_is_stopped_otherwise(self, tmp_path, old, containers):
         deploy_dir = tmp_path / "deploy"
@@ -1536,7 +1556,7 @@ class TestPtpContainer:
             deploy_dir.mkdir()
             (deploy_dir / "docker-compose.yml").write_text("# the earlier manifest\n")
         elif old != "no-deployment":
-            _old_deployment(deploy_dir, None if old == "no-line" else old)
+            _old_deployment(deploy_dir, old)
         result, commands, src, _ = self._main(tmp_path, "--ptp", "ptp-container",
                                               containers=containers)
         assert result.returncode == 0, result.stderr
@@ -1571,7 +1591,8 @@ class TestPtpContainer:
           "# MONITORING_PTP_STACK=none"), True),
         (("MONITORING_PTP_STACK=host", "#MONITORING_PTP_STACK=container",
           "OLD_MONITORING_PTP_STACK=container", "MONITORING_PTP_STACK_OLD=container"), False),
-        (("#MONITORING_PTP_STACK=container", "", "X_MONITORING_PTP_STACK=container"), False),
+        # No line of its own: container, the manifest's default (amendment 4).
+        (("#MONITORING_PTP_STACK=host", "", "X_MONITORING_PTP_STACK=host"), True),
     ], ids=["host-then-container", "container-then-host", "container-then-comments",
             "host-then-lookalikes", "lookalikes-only"])
     def test_the_env_s_last_own_line_records_the_stack(self, tmp_path, lines, stopped):
@@ -3462,3 +3483,855 @@ class TestStopDeadline:
         verb = "up" if " up " in command else "stop"
         with pytest.raises(ValueError, match="not whole seconds"):
             _timeouts(command, verb)
+
+
+# ------------------------------- ADR 0019 amendment 4: the old stack, the export ----
+
+def _env_deployment(deploy_dir: Path, lines) -> dict[str, bytes]:
+    """A deployment directory an earlier run left (or a hand-edited one): its manifest,
+    and a .env of its header, the project, then ``lines`` as they are (UTF-8, a CR
+    kept); ``lines`` starting with a BOM come first, the file's start; its tree."""
+    deploy_dir.mkdir(parents=True)
+    (deploy_dir / "docker-compose.yml").write_text("# the earlier manifest\n")
+    own = [ENV_COMMENT, "COMPOSE_PROJECT_NAME=monitoring"]
+    ordered = ([*lines, *own] if lines and lines[0].startswith(BOM) else [*own, *lines])
+    (deploy_dir / ".env").write_bytes(("\n".join(ordered) + "\n").encode())
+    return _tree(deploy_dir)
+
+
+BOM = chr(0xFEFF)
+EM_SPACE = chr(0x2003)
+
+
+def _table(tmp_path) -> list[tuple[str, str]]:
+    """docker's stub's container table now: (name, state) pairs, in order."""
+    return [tuple(line.split()) for line in (tmp_path / CONTAINERS).read_text().splitlines()]
+
+
+class TestOldStack:
+    """The deployment in place's stack and container, read as Compose reads its .env (amendment 4).
+
+    Before its .env is rewritten, install-docker.sh reads MONITORING_PTP_STACK
+    (the old stack) and MONITORING_CONTAINER (the old container; missing or
+    empty: monitoring-service) as Compose does: a line ``NAME = value``
+    (blanks around ``=``), after optional leading blanks and ``export`` plus
+    blanks, its value's leading and trailing spaces and tabs dropped; the
+    last assignment wins, even empty; comments and look-alike names assign
+    nothing. Moving to ptp-container from an old container stack, the OLD
+    container, when running, is stopped (``docker stop -t 35 <old>``) before
+    ``compose up``, also when MONITORING_CONTAINER now names another one;
+    nothing is stopped for another old stack, another new stack, or an old
+    container not running. docker's name filters are regular expressions:
+    decoys (``<old>-ptp``, the default name, the new name) run beside it.
+    """
+
+    PTP = ("docker-compose.yml", PTP_FILE)
+
+    def _main(self, tmp_path, *args, env=None, **kwargs):
+        return TestPtpContainer()._main(tmp_path, *args, env=env, **kwargs)
+
+    @staticmethod
+    def _stop(name: str, drivers: str = "ppk2") -> str:
+        return f"docker stop -t {STOP_S} {name} [DRIVERS={drivers}]"
+
+    # ---- the old stack, MONITORING_CONTAINER absent (the default name)
+
+    STACK_LINES = [
+        (["MONITORING_PTP_STACK = container"], True),
+        (["MONITORING_PTP_STACK\t=\tcontainer"], True),
+        (["MONITORING_PTP_STACK =\t container"], True),
+        (["  MONITORING_PTP_STACK=container"], True),
+        (["\tMONITORING_PTP_STACK=container"], True),
+        (["export MONITORING_PTP_STACK=container"], True),
+        (["  export   MONITORING_PTP_STACK \t= container"], True),
+        (["MONITORING_PTP_STACK=container \t"], True),
+        (["MONITORING_PTP_STACK= \tcontainer"], True),
+        # Two assignments of its own: the last one, whatever its form.
+        (["MONITORING_PTP_STACK=container", "MONITORING_PTP_STACK = host"], False),
+        (["MONITORING_PTP_STACK = host", "export MONITORING_PTP_STACK=container"], True),
+        (["export MONITORING_PTP_STACK=container", "  MONITORING_PTP_STACK=none"], False),
+        # The last one empty, blanks only or empty quotes: container, the
+        # manifest's default (and so after another stack too).
+        (["MONITORING_PTP_STACK=container", "MONITORING_PTP_STACK="], True),
+        (["MONITORING_PTP_STACK=container", "MONITORING_PTP_STACK = \t"], True),
+        (["MONITORING_PTP_STACK=host", "MONITORING_PTP_STACK="], True),
+        (["MONITORING_PTP_STACK=none", 'MONITORING_PTP_STACK=""'], True),
+        # No line of its own: container.
+        (["XMONITORING_PTP_STACK=host", "#MONITORING_PTP_STACK=host"], True),
+        # ':' as the separator, as Compose reads it.
+        (["MONITORING_PTP_STACK: container"], True),
+        (["MONITORING_PTP_STACK : container"], True),
+        (["export MONITORING_PTP_STACK:\tcontainer"], True),
+        (["MONITORING_PTP_STACK=container", "MONITORING_PTP_STACK: host"], False),
+        # A BOM at the file's start is no part of the first name.
+        ([BOM + "MONITORING_PTP_STACK=host"], False),
+        ([BOM + "export MONITORING_PTP_STACK: none"], False),
+        # As Compose applies the value: a final CR dropped, then one pair of
+        # enclosing quotes removed, or else a blank-led comment dropped.
+        (["MONITORING_PTP_STACK=container\r"], True),
+        (["MONITORING_PTP_STACK=host\r"], False),
+        (['MONITORING_PTP_STACK="container"'], True),
+        (["MONITORING_PTP_STACK='container'"], True),
+        (['MONITORING_PTP_STACK="container"\r'], True),
+        (['MONITORING_PTP_STACK="host"'], False),
+        (['MONITORING_PTP_STACK="container'], False),
+        (["MONITORING_PTP_STACK=container # moved later"], True),
+        (["MONITORING_PTP_STACK=container\t#note"], True),
+        (["MONITORING_PTP_STACK=host # not container"], False),
+        (["MONITORING_PTP_STACK=container#note"], False),
+        # Blanks are space and tab only: an em space stays in the value.
+        (["MONITORING_PTP_STACK=container" + EM_SPACE], False),
+        # Comments after a real line assign nothing.
+        (["MONITORING_PTP_STACK=container", "#MONITORING_PTP_STACK=host",
+          "  # MONITORING_PTP_STACK=none", "# export MONITORING_PTP_STACK=host"], True),
+        (["MONITORING_PTP_STACK=host", "#MONITORING_PTP_STACK=container",
+          "  #MONITORING_PTP_STACK = container"], False),
+        # Look-alike names after a real line assign nothing.
+        (["MONITORING_PTP_STACK=host", "XMONITORING_PTP_STACK=container",
+          "MONITORING_PTP_STACK_X=container", "XMONITORING_PTP_STACK = container",
+          "MONITORING_PTP_STACKX = container", "exportMONITORING_PTP_STACK=container",
+          "export XMONITORING_PTP_STACK=container"], False),
+        (["MONITORING_PTP_STACK=container", "XMONITORING_PTP_STACK=host",
+          "MONITORING_PTP_STACK_X=none", "export MONITORING_PTP_STACK_X = host"], True),
+        # Another value.
+        (["MONITORING_PTP_STACK = containers"], False),
+        (["MONITORING_PTP_STACK=ptp-container"], False),
+        # (test-hardener) Quotes of two kinds are no pair: the value stays raw.
+        (["MONITORING_PTP_STACK=\"container'"], False),
+        (["MONITORING_PTP_STACK='container\""], False),
+        # The comment starts at the first blank-led '#'.
+        (["MONITORING_PTP_STACK=container # a # b"], True),
+        # A quoted value keeps a blank-led '#' (quotes removed, no comment).
+        (['MONITORING_PTP_STACK="container # pinned"'], False),
+        (["MONITORING_PTP_STACK='container #x'"], False),
+        # A backslash is a character (raw): no escape, no line continuation.
+        (["MONITORING_PTP_STACK=contai\\ner"], False),
+        (["MONITORING_PTP_STACK=container\\"], False),
+        # A BOM starts the file only: on a later line it is part of the name.
+        (["MONITORING_PTP_STACK=container", BOM + "MONITORING_PTP_STACK=host"], True),
+        # (test-hardener) A quoted value ends at its closing quote, whatever
+        # follows dropped (a comment or text); a lone quote stays raw.
+        (['MONITORING_PTP_STACK="container" # note'], True),
+        (["MONITORING_PTP_STACK='container' #x"], True),
+        (['MONITORING_PTP_STACK="container"tail'], True),
+        (['MONITORING_PTP_STACK="contai"ner'], False),
+        (['MONITORING_PTP_STACK="host" container'], False),
+        (['MONITORING_PTP_STACK="'], False),
+        (['MONITORING_PTP_STACK="container" # was "host"'], True),
+        # A final CR and the blanks before it dropped first.
+        (['MONITORING_PTP_STACK="container" \r'], True),
+        (["MONITORING_PTP_STACK=container \t\r"], True),
+        (["MONITORING_PTP_STACK='container'\t\r"], True),
+    ]
+    STACK_IDS = ["spaces", "tabs", "mixed-blanks", "indented", "tab-indented", "export",
+                 "indented-export-blanks", "trailing-blanks", "leading-value-blanks",
+                 "container-then-spaced-host", "spaced-host-then-export-container",
+                 "export-container-then-indented-none", "container-then-empty",
+                 "container-then-blanks", "host-then-empty", "none-then-empty-quotes",
+                 "no-own-line", "colon", "spaced-colon", "export-colon-tab",
+                 "container-then-colon-host", "bom-host", "bom-export-colon-none", "cr",
+                 "host-cr", "double-quoted", "single-quoted", "double-quoted-cr",
+                 "double-quoted-host", "unbalanced-quote", "comment", "tab-comment",
+                 "host-comment-naming-container", "hash-inside",
+                 "em-space-end",
+                 "container-then-comments", "host-then-comments",
+                 "host-then-lookalikes", "container-then-lookalikes", "containers",
+                 "ptp-container", "double-then-single-quote", "single-then-double-quote",
+                 "two-comments", "double-quoted-hash", "single-quoted-hash", "backslash-inside",
+                 "backslash-end", "bom-on-a-later-line", "double-quoted-then-comment",
+                 "single-quoted-then-comment", "double-quoted-then-text",
+                 "quoted-prefix-then-text", "quoted-host-then-container", "lone-quote",
+                 "double-quoted-then-quoted-comment",
+                 "double-quoted-blank-cr", "blanks-cr", "single-quoted-tab-cr"]
+
+    @pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+    @pytest.mark.parametrize(("lines", "stopped"), STACK_LINES, ids=STACK_IDS)
+    def test_the_old_stack_is_read_as_compose_reads_it(self, tmp_path, lines, stopped, locale):
+        _env_deployment(tmp_path / "deploy", lines)
+        table = [("monitoring-service", "running"), ("monitoring-service-ptp", "running")]
+        result, commands, src, deploy_dir = self._main(tmp_path, "--ptp", "ptp-container",
+                                                       env={"LC_ALL": locale}, containers=table)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
+                                   stop=self._stop("monitoring-service") if stopped else None)
+        assert _table(tmp_path) == [("monitoring-service", "exited" if stopped else "running"),
+                                    ("monitoring-service-ptp", "running")]
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "ptp-container"
+
+    # ---- the old container's name
+
+    CONTAINER_LINES = [
+        (["MONITORING_CONTAINER=mon-a", "MONITORING_CONTAINER=mon-b"], "mon-b"),
+        (["MONITORING_CONTAINER=mon-b", "MONITORING_CONTAINER = mon-a"], "mon-a"),
+        (["MONITORING_CONTAINER=mon-a", "#MONITORING_CONTAINER=mon-b",
+          "  # MONITORING_CONTAINER=mon-b"], "mon-a"),
+        (["MONITORING_CONTAINER = mon-a"], "mon-a"),
+        (["MONITORING_CONTAINER\t=\tmon-a"], "mon-a"),
+        (["  export   MONITORING_CONTAINER=mon-a \t"], "mon-a"),
+        (["MONITORING_CONTAINER=\t mon-a"], "mon-a"),
+        (["MONITORING_CONTAINER=mon-a", "XMONITORING_CONTAINER=mon-b",
+          "MONITORING_CONTAINER_X=mon-b", "MONITORING_CONTAINERX = mon-b",
+          "exportMONITORING_CONTAINER=mon-b", "export XMONITORING_CONTAINER=mon-b"], "mon-a"),
+        # Missing or empty: the default name.
+        ([], "monitoring-service"),
+        (["MONITORING_CONTAINER="], "monitoring-service"),
+        (["MONITORING_CONTAINER=mon-a", "MONITORING_CONTAINER = "], "monitoring-service"),
+        (["MONITORING_CONTAINER=mon-a", "MONITORING_CONTAINER=\t "], "monitoring-service"),
+        (["#MONITORING_CONTAINER=mon-a", "XMONITORING_CONTAINER=mon-b"], "monitoring-service"),
+        # As Compose applies it (amendment 4 additions).
+        (["MONITORING_CONTAINER='old.ctl'"], "old.ctl"),
+        (['MONITORING_CONTAINER="mon-a"\r'], "mon-a"),
+        (["MONITORING_CONTAINER=mon-a\r"], "mon-a"),
+        (["MONITORING_CONTAINER=mon-a # renamed later"], "mon-a"),
+        (["MONITORING_CONTAINER: mon-a"], "mon-a"),
+        (["MONITORING_CONTAINER=mon-b", "export MONITORING_CONTAINER : mon-a"], "mon-a"),
+        ([BOM + "MONITORING_CONTAINER=mon-a", "MONITORING_PTP_STACK=container"], "mon-a"),
+        (['MONITORING_CONTAINER=""'], "monitoring-service"),
+        (["MONITORING_CONTAINER=mon-a", "MONITORING_CONTAINER=''"], "monitoring-service"),
+        # (test-hardener) A quoted name ends at its closing quote; a final CR
+        # and the blanks before it dropped first.
+        (['MONITORING_CONTAINER="mon-a" # renamed later'], "mon-a"),
+        (["MONITORING_CONTAINER='old.ctl' #x"], "old.ctl"),
+        (['MONITORING_CONTAINER="mon-a"b'], "mon-a"),
+        (["MONITORING_CONTAINER='mon-a' # was 'mon-b'"], "mon-a"),
+        (["MONITORING_CONTAINER=mon-a \r"], "mon-a"),
+        (["MONITORING_CONTAINER='mon-a' \t\r"], "mon-a"),
+    ]
+    CONTAINER_IDS = ["two-last-wins", "spaced-last-wins", "comments-after", "spaces", "tabs",
+                     "indented-export-trailing-blanks", "leading-value-blanks", "lookalikes-after",
+                     "missing", "empty", "last-empty", "last-blanks", "comment-and-lookalike-only",
+                     "single-quoted-dotted", "double-quoted-cr", "cr", "comment", "colon",
+                     "export-spaced-colon-last", "bom", "empty-quotes", "last-empty-quotes",
+                     "double-quoted-then-comment", "single-quoted-dotted-then-comment",
+                     "double-quoted-then-text", "single-quoted-then-quoted-comment", "blank-cr",
+                     "single-quoted-blanks-cr"]
+
+    @pytest.mark.parametrize("new", [None, "mon-new"], ids=["new-default", "new-renamed"])
+    @pytest.mark.parametrize(("lines", "old"), CONTAINER_LINES, ids=CONTAINER_IDS)
+    def test_the_old_container_is_read_as_compose_reads_it(self, tmp_path, lines, old, new):
+        # Every candidate runs: only the old .env's own name is stopped.
+        # (A BOM case carries its own stack line: the BOM starts the file.)
+        _env_deployment(tmp_path / "deploy", lines if lines and lines[0].startswith(BOM)
+                        else ["MONITORING_PTP_STACK=container", *lines])
+        names = ["monitoring-service", "mon-a", "mon-b", "mon-a-ptp", "monitoring-service-ptp",
+                 "mon-new", "old.ctl", "oldXctl"]
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container",
+            env={} if new is None else {"MONITORING_CONTAINER": new},
+            containers=[(name, "running") for name in names])
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
+                                   stop=self._stop(old))
+        assert _table(tmp_path) == [(name, "exited" if name == old else "running")
+                                    for name in names]
+        assert _env_file(deploy_dir)["MONITORING_CONTAINER"] == (new or "monitoring-service")
+
+    # ---- a renamed deployment
+
+    HOW = {"option": (["--ptp", "ptp-container"], {}),
+           "variable": ([], {"PTP_STACK": "ptp-container"}),
+           "ptp-only": (["--ptp-only"], {})}
+
+    @pytest.mark.parametrize("old", ["mon-old", "mon.old"])
+    @pytest.mark.parametrize("new", [None, "mon-new"], ids=["new-default", "new-renamed"])
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_a_renamed_deployment_stops_its_old_container_before_up(self, tmp_path, old, new,
+                                                                    how):
+        # The old .env's container runs the stack: stopped before up, whatever
+        # the new name; the decoys (its -ptp twin, the default and the new
+        # names, a name its dot would match) keep running.
+        _env_deployment(tmp_path / "deploy", [f"MONITORING_CONTAINER={old}",
+                                              "MONITORING_PTP_STACK=container"])
+        names = [old, f"{old}-ptp", "monitoring-service", "mon-new", "monXold"]
+        args, env = self.HOW[how]
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, *args, env={**env, **({} if new is None else {"MONITORING_CONTAINER": new})},
+            containers=[(name, "running") for name in names])
+        assert result.returncode == 0, result.stderr
+        if how == "ptp-only":
+            assert commands == TestPtpContainer._ptp_only(src, deploy_dir, stop=self._stop(old))
+        else:
+            assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
+                                       stop=self._stop(old))
+        assert _table(tmp_path) == [(name, "exited" if name == old else "running")
+                                    for name in names]
+
+    @pytest.mark.parametrize(("old", "table"), [
+        ("mon-old", [("mon-old", "exited"), ("mon-old-ptp", "running"),
+                     ("monitoring-service", "running"), ("mon-new", "running")]),
+        ("mon-old", [("mon-old", "created"), ("x-mon-old", "running"),
+                     ("monitoring-service", "running"), ("mon-new", "running")]),
+        ("mon-old", [("mon-old-ptp", "running"), ("old-mon-old", "running"),
+                     ("monitoring-service", "running"), ("mon-new", "running")]),
+        # Its dot is no wildcard: monXold is another container.
+        ("mon.old", [("mon.old", "exited"), ("monXold", "running"),
+                     ("monitoring-service", "running"), ("mon-new", "running")]),
+    ], ids=["exited", "created", "absent", "dot-exited-lookalike-running"])
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_an_old_container_not_running_is_not_stopped(self, tmp_path, old, table, how):
+        _env_deployment(tmp_path / "deploy", [f"MONITORING_CONTAINER={old}",
+                                              "MONITORING_PTP_STACK=container"])
+        args, env = self.HOW[how]
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, *args, env={**env, "MONITORING_CONTAINER": "mon-new"}, containers=table)
+        assert result.returncode == 0, result.stderr
+        assert not [c for c in stub_calls(tmp_path) if c.startswith("docker stop")]
+        if how == "ptp-only":
+            assert commands == TestPtpContainer._ptp_only(src, deploy_dir)
+        else:
+            assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP)
+        assert _table(tmp_path) == table
+
+    @pytest.mark.parametrize("old_stack", ["MONITORING_PTP_STACK=host", "MONITORING_PTP_STACK=none",
+                                           "MONITORING_PTP_STACK=ptp-container",
+                                           "MONITORING_PTP_STACK=", None],
+                             ids=["host", "none", "ptp-container", "empty", "no-line"])
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_only_an_old_container_stack_stops_after_a_rename(self, tmp_path, old_stack, how):
+        # Missing or empty, the stack is the manifest's default, container
+        # (amendment 4 additions): the old container stops; another one, none.
+        _env_deployment(tmp_path / "deploy", ["MONITORING_CONTAINER=mon-old",
+                                              *([old_stack] if old_stack else [])])
+        names = ["mon-old", "monitoring-service", "mon-new"]
+        args, env = self.HOW[how]
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, *args, env={**env, "MONITORING_CONTAINER": "mon-new"},
+            containers=[(name, "running") for name in names])
+        assert result.returncode == 0, result.stderr
+        stopped = old_stack in ("MONITORING_PTP_STACK=", None)
+        stop = self._stop("mon-old") if stopped else None
+        if how == "ptp-only":
+            assert commands == TestPtpContainer._ptp_only(src, deploy_dir, stop=stop)
+        else:
+            assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP, stop=stop)
+        assert _table(tmp_path) == [(name, "exited" if stopped and name == "mon-old"
+                                     else "running") for name in names]
+
+    @pytest.mark.parametrize("stack", ["container", "host", "none"])
+    def test_another_new_stack_stops_nothing_after_a_rename(self, tmp_path, stack):
+        _env_deployment(tmp_path / "deploy", ["MONITORING_CONTAINER=mon-old",
+                                              "MONITORING_PTP_STACK=container"])
+        names = ["mon-old", "monitoring-service", "mon-new"]
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", stack, env={"MONITORING_CONTAINER": "mon-new"},
+            containers=[(name, "running") for name in names],
+            **({"active": HOST_UNITS} if stack == "host" else {}))
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir)
+        assert _table(tmp_path) == [(name, "running") for name in names]
+
+    @pytest.mark.parametrize("old", ["monitoring-service", "mon-old"])
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_a_restarting_old_container_is_stopped_too(self, tmp_path, old, how):
+        # Running or restarting (one probe, both status filters); its -ptp
+        # twin restarting and the new name running are left alone.
+        _env_deployment(tmp_path / "deploy", ["MONITORING_PTP_STACK=container",
+                                              f"MONITORING_CONTAINER={old}"])
+        table = [(old, "restarting"), (f"{old}-ptp", "restarting"), ("mon-new", "running")]
+        args, env = self.HOW[how]
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, *args, env={**env, "MONITORING_CONTAINER": "mon-new"}, containers=table)
+        assert result.returncode == 0, result.stderr
+        if how == "ptp-only":
+            assert commands == TestPtpContainer._ptp_only(src, deploy_dir, stop=self._stop(old))
+        else:
+            assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
+                                       stop=self._stop(old))
+        assert [c for c in stub_calls(tmp_path) if c.startswith("docker ps")] == [
+            f"docker ps -q --filter name=^{old}$ --filter status=running "
+            "--filter status=restarting"]
+        assert _table(tmp_path) == [(old, "exited"), *table[1:]]
+
+    @pytest.mark.parametrize("state", ["exited", "created", "paused", "dead"])
+    def test_an_old_container_in_another_state_is_not_stopped(self, tmp_path, state):
+        _env_deployment(tmp_path / "deploy", ["MONITORING_PTP_STACK=container",
+                                              "MONITORING_CONTAINER=mon-old"])
+        table = [("mon-old", state), ("mon-old-ptp", "restarting"), ("monitoring-service",
+                                                                     "running")]
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container", env={"MONITORING_CONTAINER": "mon-new"},
+            containers=table)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP)
+        assert _table(tmp_path) == table
+
+    @pytest.mark.parametrize(("old", "lookalike"), [
+        ("[m]on-old", "mon-old"), ("mon+old", "monnold"), ("x|mon-old", "mon-old"),
+    ], ids=["bracket-class", "plus", "alternation"])
+    def test_an_old_name_docker_cannot_hold_stops_nothing(self, tmp_path, old, lookalike):
+        # (test-hardener) No container can bear it, so none runs under it:
+        # nothing stopped and the run goes on, even when a running container
+        # matches it read as a regular expression (docker's name filter).
+        _env_deployment(tmp_path / "deploy", ["MONITORING_PTP_STACK=container",
+                                              f"MONITORING_CONTAINER={old}"])
+        table = [(lookalike, "running"), ("monitoring-service", "running")]
+        result, commands, src, deploy_dir = self._main(tmp_path, "--ptp", "ptp-container",
+                                                       containers=table)
+        assert result.returncode == 0, result.stderr
+        assert not [c for c in stub_calls(tmp_path) if c.startswith("docker stop")]
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP)
+        assert _table(tmp_path) == table
+
+    # ---- the probe and the stop before any file is written
+
+    def _order_main(self, tmp_path, *args, env=None, fail=(), containers=()):
+        """main with a docker stub copying the deployment directory when the
+        first ``docker ps`` (``at-ps``), ``docker stop`` (``at-stop``) and ``up``
+        (``at-up``) run, and failing the verbs ``fail``."""
+        deploy_dir = tmp_path / "deploy"
+        probe = tmp_path / "order-bin"
+        probe.mkdir()
+        write_docker_stub(probe, probe, calls=tmp_path / CALLS_LOG,
+                          containers=tmp_path / CONTAINERS, other="print",
+                          snapshot=[deploy_dir, tmp_path / "at-up"],
+                          snapshot_at=[["ps", deploy_dir, tmp_path / "at-ps"],
+                                       ["stop", deploy_dir, tmp_path / "at-stop"]],
+                          fail_commands=list(fail))
+        result, commands, src = call(
+            tmp_path, f"PATH={shlex.quote(str(probe))}:$PATH; main {shlex.join(args)}",
+            {"MONITORING_DOCKER_DIR": str(deploy_dir), **(env or {})}, containers=containers)
+        return result, commands, src, deploy_dir
+
+    ORDER_RUNS = {
+        "ppk2": ({}, "ppk2"),
+        "ppk2-renamed": ({"MONITORING_CONTAINER": "mon-new"}, "ppk2"),
+        "mv2-beside": (None, "ppk2,adecwatts"),
+    }
+
+    @pytest.mark.parametrize("run", list(ORDER_RUNS))
+    @pytest.mark.parametrize("state", ["running", "exited"])
+    def test_the_probe_and_the_stop_see_the_old_deployment_untouched(self, tmp_path, mv2, run,
+                                                                     state):
+        env, drivers = self.ORDER_RUNS[run]
+        env = mv2.env(drivers) if env is None else env
+        before = _old_deployment(tmp_path / "deploy", "container")
+        result, _, _, deploy_dir = self._order_main(
+            tmp_path, "--ptp", "ptp-container", env=env,
+            containers=[("monitoring-service", state)])
+        assert result.returncode == 0, result.stderr
+        assert _tree(tmp_path / "at-ps") == before
+        if state == "running":
+            assert _tree(tmp_path / "at-stop") == before
+        else:
+            assert not (tmp_path / "at-stop").exists()
+        # The control: the new files were written by up.
+        assert _tree(tmp_path / "at-up") == _tree(deploy_dir) != before
+
+    @pytest.mark.parametrize("fail", ["ps", "stop"])
+    @pytest.mark.parametrize("run", list(ORDER_RUNS))
+    def test_a_failing_probe_or_stop_ends_the_run_before_any_file(self, tmp_path, mv2, run,
+                                                                  fail):
+        env, drivers = self.ORDER_RUNS[run]
+        env = mv2.env(drivers) if env is None else env
+        before = _old_deployment(tmp_path / "deploy", "container")
+        result, commands, _, deploy_dir = self._order_main(
+            tmp_path, "--ptp", "ptp-container", env=env, fail=[fail],
+            containers=[("monitoring-service", "running")])
+        assert result.returncode != 0, result.stdout + result.stderr
+        # The failing call was made (the control), then nothing: no up, the
+        # deployment directory byte for byte, no new file, the container on.
+        verbs = [c.split()[1] for c in stub_calls(tmp_path) if c.startswith("docker ")]
+        assert fail in verbs
+        assert not [c for c in commands if " up " in f" {c} "], commands
+        assert _tree(deploy_dir) == before
+        assert not (tmp_path / "at-up").exists()
+        assert _table(tmp_path) == [("monitoring-service", "running")]
+
+    def test_the_stop_comes_after_the_retirement_and_before_up_after_a_rename(self, tmp_path):
+        _env_deployment(tmp_path / "deploy", ["MONITORING_CONTAINER=mon-old",
+                                              "MONITORING_PTP_STACK=container"])
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container",
+            env={"STOP_HOST_PTP": "1", "MONITORING_CONTAINER": "mon-new"},
+            enabled=["pps-enable.service"],
+            containers=[("mon-old", "running"), ("mon-new", "running")])
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
+                                   retire="systemctl disable --now pps-enable.service",
+                                   stop=self._stop("mon-old"))
+
+
+class TestPtpStackExported:
+    """MONITORING_PTP_STACK reaches Compose as the stack validated, never as inherited (amendment 4).
+
+    install-docker.sh exports it with the stack it validated before the build
+    and ``compose up``: an inherited MONITORING_PTP_STACK (set, or set but
+    empty) never reaches Compose, which interpolates it into the files.
+    """
+
+    def _main(self, tmp_path, *args, env=None, **kwargs):
+        """main with a docker stub recording MONITORING_PTP_STACK in each call's
+        environment; returns the process, the commands, the deployment directory,
+        and the compose calls that build, start or list, with what they saw."""
+        deploy_dir = tmp_path / "deploy"
+        record = tmp_path / "compose-environment.jsonl"
+        probe = tmp_path / "record-bin"
+        probe.mkdir()
+        write_docker_stub(probe, probe, calls=tmp_path / CALLS_LOG,
+                          containers=tmp_path / CONTAINERS, other="print",
+                          env_record=[record, ["MONITORING_PTP_STACK"]])
+        result, commands, _ = call(
+            tmp_path, f"PATH={shlex.quote(str(probe))}:$PATH; main {shlex.join(args)}",
+            {"MONITORING_DOCKER_DIR": str(deploy_dir), **(env or {})}, **kwargs)
+        seen = [json.loads(line) for line in record.read_text().splitlines()] \
+            if record.exists() else []
+        compose = [(entry["args"], entry["env"]["MONITORING_PTP_STACK"]) for entry in seen
+                   if entry["args"][:1] == ["compose"]
+                   and {"build", "up", "ps"} & set(entry["args"])]
+        return result, commands, deploy_dir, compose
+
+    CASES = [
+        (["--ptp", "none"], {}, "container", "none", {}),
+        (["--ptp", "host"], {}, "container", "host", {"active": HOST_UNITS}),
+        (["--ptp", "ptp-container"], {}, "container", "ptp-container", {}),
+        (["--ptp", "container"], {}, "ptp-container", "container", {}),
+        ([], {}, "none", "container", {}),
+        ([], {"PTP_STACK": "none"}, "container", "none", {}),
+        (["--ptp-only"], {}, "container", "ptp-container", {}),
+    ]
+    CASE_IDS = ["none", "host", "ptp-container", "container", "default", "variable-none",
+                "ptp-only"]
+
+    @pytest.mark.parametrize("inherited", ["set", "empty", "unset"])
+    @pytest.mark.parametrize(("args", "env", "value", "stack", "kwargs"), CASES, ids=CASE_IDS)
+    def test_compose_sees_the_stack_validated(self, tmp_path, args, env, value, stack, kwargs,
+                                              inherited):
+        env = dict(env)
+        if inherited != "unset":
+            env["MONITORING_PTP_STACK"] = value if inherited == "set" else ""
+        result, _, deploy_dir, compose = self._main(tmp_path, *args, env=env, **kwargs)
+        assert result.returncode == 0, result.stderr
+        # The build, up and ps all ran (the control), each seeing the stack.
+        verbs = [next(verb for verb in ("build", "up", "ps") if verb in words)
+                 for words, _ in compose]
+        assert verbs == ["build", "up", "ps"], compose
+        assert [seen for _, seen in compose] == [stack] * 3, compose
+        assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == stack
+
+    @pytest.mark.parametrize("inherited", ["container", ""], ids=["container", "empty"])
+    def test_with_the_mv2_alone_compose_sees_none(self, tmp_path, mv2, inherited):
+        result, _, _, compose = self._main(
+            tmp_path, env={**mv2.env("adecwatts"), "MONITORING_PTP_STACK": inherited})
+        assert result.returncode == 0, result.stderr
+        assert [seen for _, seen in compose] == ["none"] * 3, compose
+
+
+# ------------------------------ ADR 0019 amendment 4: a TOML the deployment writes ----
+
+RECORDS_CONFIG = {"adecwatts": "ADECWATTS_CONFIG", "mcp39f": "MCP39F_CONFIG"}
+# A records driver's TOML that is a file the deployment writes ({var}, {value}
+# as given, {dir} the deployment directory as given, {file} the file's name),
+# and a <driver>.toml in place that is not a regular file.
+SELF_COPY = ("[ERROR] {var}={value} is {dir}/{file}, which the deployment writes: give the "
+             "original TOML or a copy elsewhere.")
+NOT_REGULAR = "[ERROR] {dir}/{driver}.toml exists and is not a regular file: remove it first."
+# (the driver whose TOML is at fault, DRIVERS): each records driver alone,
+# beside the PPK2 (the privileged overrides), and both selected.
+SELECTIONS = [("adecwatts", "adecwatts"), ("mcp39f", "mcp39f"), ("adecwatts", "ppk2,adecwatts"),
+              ("mcp39f", "ppk2,mcp39f"), ("adecwatts", "adecwatts,mcp39f"),
+              ("mcp39f", "adecwatts,mcp39f")]
+SELECTION_IDS = ["mv2-alone", "mcp39f-alone", "mv2-beside", "mcp39f-beside", "both-mv2",
+                 "both-mcp39f"]
+
+
+def _written(drivers: str) -> list[str]:
+    """The files the deployment writes in its directory, ``drivers`` selected: the
+    manifest, the .env, the PTP container's file (whatever the stack), each selected
+    records driver's override in the form deployed and its TOML copy."""
+    names = drivers.split(",")
+    records = [driver for driver in ("adecwatts", "mcp39f") if driver in names]
+    suffix = "-privileged" if set(names) - set(records) else ""
+    return ["docker-compose.yml", ".env", PTP_FILE,
+            *[f"docker-compose.{driver}{suffix}.yml" for driver in records],
+            *[f"{driver}.toml" for driver in records]]
+
+
+# How the TOML given is a written file: the same path, a hard link of it, a
+# link to it, the written file a link to the TOML (not for a <driver>.toml: that
+# is the not-a-regular-file refusal), the same path through a deployment
+# directory given with '..' over a parent that does not exist yet, or given as
+# a link to the directory.
+SELF_COPY_FORMS = ["same-path", "hard-link", "link-to-it", "deployed-as-a-link",
+                   "dot-dot-over-a-missing-parent", "linked-deploy-dir",
+                   "linked-deploy-dir-dot-dot-over-a-missing-child", "hard-link-via-dot-dot",
+                   "deployed-as-a-link-via-dot-dot"]
+SELF_COPY_CASES = [(driver, drivers, name, form)
+                   for driver, drivers in SELECTIONS for name in _written(drivers)
+                   for form in SELF_COPY_FORMS
+                   if not (form.startswith("deployed-as-a-link") and name.endswith(".toml"))]
+SELF_COPY_IDS = [f"{selection}-{name}-{form}"
+                 for (driver, drivers), selection in zip(SELECTIONS, SELECTION_IDS)
+                 for name in _written(drivers) for form in SELF_COPY_FORMS
+                 if not (form.startswith("deployed-as-a-link") and name.endswith(".toml"))]
+
+
+def _not_written(driver: str, drivers: str) -> list[str]:
+    """(test-hardener) Names of the deployment directory this run does not write,
+    ``drivers`` selected: ``driver``'s override in the form not deployed, and each
+    records driver not selected's overrides (both forms) and TOML copy."""
+    names = drivers.split(",")
+    privileged = bool(set(names) - {"adecwatts", "mcp39f"})
+    other = [f"docker-compose.{driver}{'' if privileged else '-privileged'}.yml"]
+    for unselected in ("adecwatts", "mcp39f"):
+        if unselected not in names:
+            other += [f"{unselected}.toml", f"docker-compose.{unselected}.yml",
+                      f"docker-compose.{unselected}-privileged.yml"]
+    return other
+
+
+NOT_WRITTEN_CASES = [(driver, drivers, name) for driver, drivers in SELECTIONS
+                     for name in _not_written(driver, drivers)]
+NOT_WRITTEN_IDS = [f"{selection}-{name}" for (driver, drivers), selection
+                   in zip(SELECTIONS, SELECTION_IDS) for name in _not_written(driver, drivers)]
+
+
+@pytest.mark.usefixtures("installer_copy")
+class TestRecordsTomlSelfCopy:
+    """A records driver's TOML that is a file the deployment writes is refused (amendment 4).
+
+    ADECWATTS_CONFIG or MCP39F_CONFIG naming the same file as one the
+    deployment writes in its directory (docker-compose.yml, .env, each
+    selected records driver's override as deployed, its <driver>.toml, and
+    docker-compose.ptp.yml whatever the stack), by inode (a hard link) or by
+    path once ``.``/``..`` and symlinks are resolved (the directory may not
+    exist yet), would be overwritten before or while it is copied: refused.
+    So is a <driver>.toml in place that is not a regular file (a directory, a
+    symlink, a fifo). Both before the root check and any change, after every
+    selected driver's own checks (those keep their order and win).
+    """
+
+    def _run(self, tmp_path, env, docker_dir, *, root=True, args=()):
+        """main, MONITORING_DOCKER_DIR ``docker_dir`` (as given), docker's probe
+        watching tmp_path/deploy; ``root`` False: a root check exiting 17. The
+        deployment's container runs."""
+        result, commands, src = call(
+            tmp_path, _probe_docker(tmp_path, tmp_path / "deploy") + ("" if root else NOT_ROOT)
+            + f"main {shlex.join(args)}", {**env, "MONITORING_DOCKER_DIR": docker_dir},
+            containers=[("monitoring-service", "running")])
+        return result, commands, src
+
+    @staticmethod
+    def _holder(driver: str, mv2: Mv2, meter: Meter):
+        return {"adecwatts": mv2, "mcp39f": meter}[driver]
+
+    @staticmethod
+    def _snapshot(directory: Path) -> dict[str, bytes | str]:
+        """``directory``'s entries: a regular file's content, else its kind (a
+        link, a directory, a fifo), never opened."""
+        kinds = {}
+        for entry in sorted(directory.iterdir()):
+            mode = os.lstat(entry).st_mode
+            kinds[entry.name] = (entry.read_bytes() if stat.S_ISREG(mode) else
+                                 "link" if stat.S_ISLNK(mode) else
+                                 "directory" if stat.S_ISDIR(mode) else
+                                 "fifo" if stat.S_ISFIFO(mode) else "other")
+        return kinds
+
+    def _refused(self, tmp_path, result, commands, before, error, mv2, meter):
+        """Refused with ``error`` alone, before any change: no docker or unit call
+        (but the units' queries), the deployment in place as it was (its container
+        not stopped), the TOMLs unchanged, no directory made."""
+        assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
+        assert _changes(tmp_path) == []
+        assert self._snapshot(tmp_path / "deploy") == before
+        assert not (tmp_path / "at-up").exists()
+        assert _errors(result.stderr) == [error], result.stderr
+        assert _table(tmp_path) == [("monitoring-service", "running")]
+        assert mv2.toml.read_bytes() == mv2.content and meter.toml.read_bytes() == meter.content
+        assert not (tmp_path / "new").exists()
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize(("driver", "drivers", "name", "form"), SELF_COPY_CASES,
+                             ids=SELF_COPY_IDS)
+    def test_a_toml_the_deployment_writes_is_refused(self, tmp_path, mv2, meter, driver,
+                                                     drivers, name, form, root):
+        deploy = tmp_path / "deploy"
+        _old_deployment(deploy, "container")
+        holder = self._holder(driver, mv2, meter)
+        target = deploy / name
+        env = _records_env(drivers, mv2, meter)
+        docker_dir = str(deploy)
+        if form.endswith("-via-dot-dot"):
+            # The directory reached as it will be: <a>/missing/../deploy.
+            docker_dir = f"{tmp_path}/new/../deploy"
+        if form.startswith("hard-link"):
+            target.unlink(missing_ok=True)
+            os.link(holder.toml, target)
+            value = str(holder.toml)
+        elif form.startswith("deployed-as-a-link"):
+            target.unlink(missing_ok=True)
+            target.symlink_to(holder.toml)
+            value = str(holder.toml)
+        else:
+            # A readable file there (the manifest and the .env in place are).
+            if not target.exists():
+                target.write_bytes(holder.content)
+            value = str(target)
+            if form == "link-to-it":
+                links = tmp_path / "etc-monitoring"
+                links.mkdir()
+                (links / f"{driver}.toml").symlink_to(target)
+                value = str(links / f"{driver}.toml")
+            elif form == "dot-dot-over-a-missing-parent":
+                docker_dir = f"{tmp_path}/new/../deploy"
+            elif form == "linked-deploy-dir":
+                (tmp_path / "deploy-link").symlink_to(deploy)
+                docker_dir = str(tmp_path / "deploy-link")
+            elif form == "linked-deploy-dir-dot-dot-over-a-missing-child":
+                # A link to the directory, then '..' over a child not made
+                # yet: mkdir -p ends in the link's target, as resolving
+                # the link first does (never read lexically, which would
+                # give the link's own directory).
+                (tmp_path / "deploy-link").symlink_to(deploy)
+                docker_dir = f"{tmp_path}/deploy-link/new/.."
+        env[RECORDS_CONFIG[driver]] = value
+        before = self._snapshot(deploy)
+        result, commands, _ = self._run(tmp_path, env, docker_dir, root=root)
+        self._refused(tmp_path, result, commands, before,
+                      SELF_COPY.format(var=RECORDS_CONFIG[driver], value=value, dir=docker_dir,
+                                       file=name), mv2, meter)
+
+    @pytest.mark.parametrize("given", ["direct", "via-dot-dot"])
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
+    @pytest.mark.parametrize("kind", ["directory", "link-to-a-file", "dangling-link", "fifo"])
+    @pytest.mark.parametrize(("driver", "drivers"), SELECTIONS, ids=SELECTION_IDS)
+    def test_a_driver_toml_in_place_that_is_no_regular_file_is_refused(self, tmp_path, mv2, meter,
+                                                                       driver, drivers, kind,
+                                                                       root, given):
+        # via-dot-dot: the directory given as <a>/missing/../deploy, reached
+        # as it will be; the message names it as given.
+        deploy = tmp_path / "deploy"
+        _old_deployment(deploy, "container")
+        place = deploy / f"{driver}.toml"
+        if kind == "directory":
+            place.mkdir()
+        elif kind == "link-to-a-file":
+            other = tmp_path / "another.toml"
+            other.write_text("# another TOML\n")
+            place.symlink_to(other)
+        elif kind == "dangling-link":
+            place.symlink_to(tmp_path / "gone.toml")
+        else:
+            os.mkfifo(place)
+        before = self._snapshot(deploy)
+        assert before[place.name] == {"directory": "directory", "fifo": "fifo"}.get(kind, "link")
+        docker_dir = str(deploy) if given == "direct" else f"{tmp_path}/new/../deploy"
+        result, commands, _ = self._run(tmp_path, _records_env(drivers, mv2, meter), docker_dir,
+                                        root=root)
+        self._refused(tmp_path, result, commands, before,
+                      NOT_REGULAR.format(dir=docker_dir, driver=driver), mv2, meter)
+
+    @pytest.mark.parametrize(("drivers", "fault", "broken", "expected"), [
+        # The faulty TOML's own driver's port missing: its refusal.
+        ("adecwatts", "adecwatts", ("ADECWATTS_PORT", None), MV2_NEEDS_PORT),
+        ("mcp39f", "mcp39f", ("MCP39F_PORT", None), MCP39F_NEEDS_PORT),
+        # The other selected driver's settings missing: its refusal, the
+        # self-copy check coming after every selected driver's own.
+        ("adecwatts,mcp39f", "adecwatts", ("MCP39F_CONFIG", None), MCP39F_NEEDS_CONFIG),
+        ("adecwatts,mcp39f", "adecwatts", ("MCP39F_PORT", None), MCP39F_NEEDS_PORT),
+        ("adecwatts,mcp39f", "mcp39f", ("ADECWATTS_PORT", None), MV2_NEEDS_PORT),
+        ("ppk2,adecwatts,mcp39f", "adecwatts", ("MCP39F_CONFIG", None), MCP39F_NEEDS_CONFIG),
+        # A stray setting of a driver not selected.
+        ("adecwatts", "adecwatts", ("MCP39F_CONFIG", "meter"), MCP39F_WITHOUT_IT),
+        ("ppk2,mcp39f", "mcp39f", ("ADECWATTS_PORT", "mv2"), MV2_WITHOUT_IT),
+    ], ids=["own-port", "mcp39f-own-port", "mcp39f-config-after-mv2", "mcp39f-port-after-mv2",
+            "mv2-port-before-mcp39f", "beside-mcp39f-config", "stray-mcp39f", "stray-mv2"])
+    @pytest.mark.parametrize("how", ["self-copy", "not-a-regular-file"])
+    def test_the_drivers_own_checks_come_first(self, tmp_path, mv2, meter, drivers, fault, broken,
+                                               expected, how):
+        deploy = tmp_path / "deploy"
+        _old_deployment(deploy, "container")
+        env = _records_env(drivers, mv2, meter)
+        if how == "self-copy":
+            env[RECORDS_CONFIG[fault]] = str(deploy / ".env")
+        else:
+            (deploy / f"{fault}.toml").mkdir()
+        name, value = broken
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = {"meter": str(meter.toml), "mv2": str(mv2.port)}[value]
+        before = self._snapshot(deploy)
+        result, commands, _ = self._run(tmp_path, env, str(deploy), root=False)
+        self._refused(tmp_path, result, commands, before, expected.format(drivers), mv2, meter)
+
+    @pytest.mark.parametrize("where", ["elsewhere", "other-name-in-the-deploy-dir",
+                                       "same-name-elsewhere", "hard-linked-elsewhere",
+                                       "linked-from-the-deploy-dir"])
+    @pytest.mark.parametrize(("driver", "drivers"), SELECTIONS, ids=SELECTION_IDS)
+    def test_a_toml_elsewhere_is_deployed(self, tmp_path, mv2, meter, driver, drivers, where):
+        # The controls: a redeployment over earlier TOML copies (regular files),
+        # the TOML anywhere the deployment does not write.
+        deploy = tmp_path / "deploy"
+        _old_deployment(deploy, "container")
+        records = [d for d in ("adecwatts", "mcp39f") if d in drivers.split(",")]
+        for record in records:
+            (deploy / f"{record}.toml").write_text("# the earlier copy\n")
+        holder = self._holder(driver, mv2, meter)
+        env = _records_env(drivers, mv2, meter)
+        if where == "other-name-in-the-deploy-dir":
+            (deploy / "bench.toml").write_bytes(holder.content)
+            env[RECORDS_CONFIG[driver]] = str(deploy / "bench.toml")
+        elif where == "same-name-elsewhere":
+            other = tmp_path / "other"
+            other.mkdir()
+            (other / f"{driver}.toml").write_bytes(holder.content)
+            env[RECORDS_CONFIG[driver]] = str(other / f"{driver}.toml")
+        elif where == "hard-linked-elsewhere":
+            os.link(holder.toml, tmp_path / "hard-linked.toml")
+        elif where == "linked-from-the-deploy-dir":
+            # A link in the deployment directory under a name it does not write.
+            (deploy / "current.toml").symlink_to(holder.toml)
+            env[RECORDS_CONFIG[driver]] = str(deploy / "current.toml")
+        result, commands, _ = self._run(tmp_path, env, str(deploy))
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _errors(result.stderr) == [], result.stderr
+        assert [c for c in commands if " up -d " in c], commands
+        for record in records:
+            copy = deploy / f"{record}.toml"
+            assert not copy.is_symlink()
+            assert copy.read_bytes() == self._holder(record, mv2, meter).content
+        assert holder.toml.read_bytes() == holder.content
+
+    @pytest.mark.parametrize(("driver", "drivers", "name"), NOT_WRITTEN_CASES,
+                             ids=NOT_WRITTEN_IDS)
+    def test_a_toml_under_a_name_this_run_does_not_write_is_deployed(self, tmp_path, mv2, meter,
+                                                                     driver, drivers, name):
+        # (test-hardener) Only the selected drivers' overrides, in the form
+        # deployed, and their TOML copies are written: a TOML in the
+        # deployment directory under the other form's name, or under a name of
+        # a records driver not selected, is no self-copy. Deployed, left as is.
+        deploy = tmp_path / "deploy"
+        _old_deployment(deploy, "container")
+        holder = self._holder(driver, mv2, meter)
+        (deploy / name).write_bytes(holder.content)
+        env = {**_records_env(drivers, mv2, meter), RECORDS_CONFIG[driver]: str(deploy / name)}
+        result, commands, _ = self._run(tmp_path, env, str(deploy))
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _errors(result.stderr) == [], result.stderr
+        assert [c for c in commands if " up -d " in c], commands
+        assert (deploy / f"{driver}.toml").read_bytes() == holder.content
+        assert (deploy / name).read_bytes() == holder.content
+        assert not (deploy / name).is_symlink()
+
+    @pytest.mark.parametrize(("driver", "drivers"), SELECTIONS, ids=SELECTION_IDS)
+    def test_a_relative_toml_named_like_an_option_is_deployed(self, tmp_path, mv2, meter, driver,
+                                                             drivers):
+        # A readable TOML named -lab.toml, given relative from its directory:
+        # copied as a file (cp --), not read as an option.
+        conf = tmp_path / "conf"
+        conf.mkdir()
+        holder = self._holder(driver, mv2, meter)
+        (conf / "-lab.toml").write_bytes(holder.content)
+        deploy = tmp_path / "deploy"
+        env = {**_records_env(drivers, mv2, meter), RECORDS_CONFIG[driver]: "-lab.toml",
+               "MONITORING_DOCKER_DIR": str(deploy)}
+        result, commands, _ = call(
+            tmp_path, _probe_docker(tmp_path, deploy) + f"cd {shlex.quote(str(conf))}; main", env)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _errors(result.stderr) == [], result.stderr
+        assert [c for c in commands if " up -d " in c], commands
+        for record in [d for d in ("adecwatts", "mcp39f") if d in drivers.split(",")]:
+            assert (deploy / f"{record}.toml").read_bytes() == self._holder(record, mv2,
+                                                                          meter).content
+        assert _tree(tmp_path / "at-up")[f"{driver}.toml"] == holder.content
