@@ -23,7 +23,8 @@ PYTHON_BIN="${INSTALL_DIR}/.venv/bin/python"
 #   FORCE_EXTRA=cm4|cm5 force the uv extra instead of detecting the board model
 #                       (a Docker build has no /proc/device-tree/model). Set but
 #                       empty: no GPIO extra, the model is not read (an image
-#                       built with GPIO_EXTRA=, ADR 0019).
+#                       built with GPIO_EXTRA=, ADR 0019). Any other value is
+#                       refused before any change.
 #   DRIVERS=ppk2        comma-separated measurement drivers to install, among
 #                       ppk2, picoscope, adecwatts and mcp39f (default: ppk2, the
 #                       install of earlier versions). Only their submodules are
@@ -296,6 +297,18 @@ resolve_records_config() {
         echo "[ERROR] ${var}=${!var}: not a readable file (${RECORDS_TOML[${driver}]}, see ${driver}/examples)." >&2
         exit 1
     fi
+}
+
+# FORCE_EXTRA, refused before any change unless cm4, cm5 or empty, as
+# install-docker.sh refuses GPIO_EXTRA (ADR 0019, amendment 4): uv would refuse
+# an unknown extra only after the clone and the build tools.
+check_force_extra() {
+    case "${FORCE_EXTRA}" in
+        cm4|cm5|"") ;;
+        *)
+            echo "[ERROR] Unknown GPIO extra '${FORCE_EXTRA}' in FORCE_EXTRA (known: cm4 cm5, or empty for none)." >&2
+            exit 1 ;;
+    esac
 }
 
 # Every records driver's TOML for the TCP service (ADR 0021 A1, ADR 0023).
@@ -758,6 +771,7 @@ main() {
     parse_args "$@"
     resolve_drivers
     resolve_records_configs
+    check_force_extra
     require_root
 
     echo "[INFO] Starting installation of monitoring project."

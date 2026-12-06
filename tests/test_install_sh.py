@@ -520,6 +520,146 @@ class TestEmptyForceExtra:
             assert "no gpio extra" in result.stdout.lower()
 
 
+# install.sh's refusal of a FORCE_EXTRA it does not know (ADR 0019 amendment 4),
+# {} the value as given.
+FORCE_EXTRA_REFUSAL = ("[ERROR] Unknown GPIO extra '{}' in FORCE_EXTRA "
+                       "(known: cm4 cm5, or empty for none).")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestForceExtraValues:
+    """FORCE_EXTRA set and not empty is cm4 or cm5, else refused before any change (amendment 4).
+
+    Any other value (a typo, another case, blanks, a list, ``none``) used to
+    reach ``uv sync --extra <value>`` after the clone, or to fail there. It is
+    now refused with the other setting refusals, before the root check
+    (``require_root`` exiting 17 still gives exit 1) and before any apt, uv,
+    clone, swig or unit call, stderr its one line. Unset (the model decides),
+    set but empty (no extra, the model unread), cm4 and cm5 are unchanged.
+    """
+
+    REFUSED = ["cm3", "CM4", "Cm5", " cm4", "cm4 ", "\tcm5", "cm4\n", "cm4,cm5", "cm4 cm5",
+               "none", "cm", "cm45", "cm5-", "-cm4", "--extra", "cm[45]", "cm?", "*", "0", "pi4"]
+    REFUSED_IDS = ["cm3", "upper-case", "mixed-case", "leading-space", "trailing-space",
+                   "leading-tab", "trailing-newline", "comma-list", "space-list", "none", "cm",
+                   "cm45", "trailing-dash", "leading-dash", "an-option", "bracket-pattern",
+                   "question-pattern", "star", "zero", "pi4"]
+
+    def _main(self, tmp_path, env, args=(), *, model=CM4, root="exit-17"):
+        """install.sh's main ``args``, ``env`` its only variables (INSTALL_SERVICES=0
+        unless given), every call that would change the host logged
+        (TestAdecwattsConfig._stubs, its control there), ``board_model`` reporting
+        ``model`` and recording each read. ``root``: ``exit-17`` a root check that
+        exits 17, ``root`` one that passes. An install directory and the TCP unit's
+        environment file are in place. Returns the process, the calls, whether the
+        model was read, and the install directory's and the file's content before."""
+        q = shlex.quote
+        log, seen, reads = tmp_path / "calls.log", tmp_path / "seen", tmp_path / "model-reads"
+        install_dir = tmp_path / "opt"
+        (install_dir / ".venv").mkdir(parents=True)
+        (install_dir / "monitor.py").write_text("# an earlier install's\n")
+        unit = tmp_path / "monitoring-service.service"
+        unit.write_text("[Unit]\n")
+        env_file = tmp_path / "default" / "monitoring-service"
+        env_file.parent.mkdir()
+        env_file.write_text(EARLIER)
+        result, _ = call("\n".join([
+            TestAdecwattsConfig._stubs(tmp_path, log, seen, env_file),
+            {"exit-17": "require_root() { exit 17; }", "root": "require_root() { :; }"}[root],
+            f"board_model() {{ echo read >> {q(str(reads))}; printf %s {q(model)}; }}",
+            f"INSTALL_DIR={q(str(install_dir))}",
+            f"TCP_SERVICE_SRC={q(str(unit))}",
+            f"TCP_SERVICE_ENV={q(str(env_file))}",
+            f"main {shlex.join(args)}"]), {"INSTALL_SERVICES": "0", **env})
+        calls = ([shlex.split(line) for line in log.read_text().splitlines()]
+                 if log.exists() else [])
+        return result, calls, reads.exists(), install_dir, env_file
+
+    @staticmethod
+    def _contents(directory: Path) -> dict[str, bytes | None]:
+        return {str(path.relative_to(directory)): path.read_bytes() if path.is_file() else None
+                for path in sorted(directory.rglob("*"))}
+
+    @pytest.mark.parametrize("root", ["exit-17", "root"])
+    @pytest.mark.parametrize(("args", "env"), [
+        ([], {}),
+        (["--tcp-service"], {}),
+        (["--ptp", "host"], {"INSTALL_SERVICES": "1"}),
+        ([], {"DRIVERS": "ppk2,picoscope", "INSTALL_DEV": "1"}),
+        ([], {"BUILD_TESTPTP": "1", "SKIP_CLONE": "1"}),
+    ], ids=["plain", "tcp-service", "host-stack-services", "both-dev", "testptp-skip-clone"])
+    @pytest.mark.parametrize("value", REFUSED, ids=REFUSED_IDS)
+    def test_another_value_is_refused_before_any_change(self, tmp_path, value, args, env, root):
+        result, calls, _, install_dir, env_file = self._main(
+            tmp_path, {**env, "FORCE_EXTRA": value}, args, root=root)
+        # Exit 1, not the root check's 17: refused before it, and as root too.
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert result.stderr == FORCE_EXTRA_REFUSAL.format(value) + "\n"
+        assert calls == []
+        assert self._contents(install_dir) == {".venv": None,
+                                               "monitor.py": b"# an earlier install's\n"}
+        assert env_file.read_text() == EARLIER
+
+    @pytest.mark.parametrize("root", ["exit-17", "root"])
+    @pytest.mark.parametrize("value", ["cm3", "CM4", "cm4,cm5"])
+    def test_refused_with_an_archive_before_it_is_unpacked(self, tmp_path, value, root):
+        source = tmp_path / "source"
+        _tree(source / "monitoring")
+        archive = _pack(source, tmp_path / "m.tar.gz")
+        result, calls, _, install_dir, _ = self._main(
+            tmp_path, {"FORCE_EXTRA": value}, ["--archive", str(archive)], root=root)
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert result.stderr == FORCE_EXTRA_REFUSAL.format(value) + "\n"
+        assert calls == []
+        assert sorted(self._contents(install_dir)) == [".venv", "monitor.py"]
+
+    @pytest.mark.parametrize(("model", "env", "sync", "read"), [
+        (CM4, {}, ["uv", "sync", "--extra", "cm4", "--extra", "ppk2"], True),
+        (CM5, {}, ["uv", "sync", "--extra", "cm5", "--extra", "ppk2"], True),
+        (PI4B, {}, ["uv", "sync", "--extra", "ppk2"], True),
+        (CM4, {"FORCE_EXTRA": ""}, ["uv", "sync", "--extra", "ppk2"], False),
+        (CM5, {"FORCE_EXTRA": ""}, ["uv", "sync", "--extra", "ppk2"], False),
+        (PI4B, {"FORCE_EXTRA": "cm4"}, ["uv", "sync", "--extra", "cm4", "--extra", "ppk2"], None),
+        (CM4, {"FORCE_EXTRA": "cm5"}, ["uv", "sync", "--extra", "cm5", "--extra", "ppk2"], None),
+        (CM5, {"FORCE_EXTRA": "cm5", "DRIVERS": "ppk2,picoscope"},
+         ["uv", "sync", "--extra", "cm5", "--extra", "ppk2", "--extra", "picoscope"], None),
+    ], ids=["unset-cm4", "unset-cm5", "unset-rpi4", "empty-cm4", "empty-cm5", "cm4-on-rpi4",
+            "cm5-on-cm4", "cm5-both"])
+    def test_unset_empty_cm4_and_cm5_install_as_before(self, tmp_path, model, env, sync, read):
+        # The controls: no refusal, the install runs (the call log sees it),
+        # the model read when unset, not when set but empty.
+        result, calls, was_read, _, _ = self._main(tmp_path, env, model=model, root="root")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not [line for line in result.stderr.splitlines() if line.startswith("[ERROR]")]
+        assert "Unknown GPIO extra" not in result.stdout + result.stderr
+        assert sync in calls, calls
+        gpio = any("--extra" in call and set(call) & {"cm4", "cm5"} for call in calls)
+        assert (["ensure_swig"] in calls) == gpio, calls
+        assert ["install_cli"] in calls, calls
+        if read is not None:
+            assert was_read == read
+
+    @pytest.mark.parametrize("value", [None, "", "cm4", "cm5"], ids=["unset", "empty", "cm4", "cm5"])
+    def test_a_known_value_reaches_the_root_check(self, tmp_path, value):
+        # The control of the refusals' exit 1: a value taken goes on to the
+        # root check, whose stand-in exits 17, before any call.
+        env = {} if value is None else {"FORCE_EXTRA": value}
+        result, calls, _, _, _ = self._main(tmp_path, env)
+        assert (result.returncode, calls) == (17, []), result.stdout + result.stderr
+        assert "Unknown GPIO extra" not in result.stdout + result.stderr
+
+    @pytest.mark.parametrize("gpio_extra", ["cm3", "CM5", "none"])
+    def test_the_docker_build_refuses_another_gpio_extra(self, tmp_path, gpio_extra):
+        # docker/Dockerfile passes GPIO_EXTRA as FORCE_EXTRA: a mistyped one
+        # fails the build at install.sh's checks, nothing synced.
+        result, commands, _ = TestEmptyForceExtra()._docker_build(tmp_path, CM4,
+                                                                  {"GPIO_EXTRA": gpio_extra})
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert commands == []
+        assert [line for line in result.stderr.splitlines() if line.startswith("[ERROR]")] == [
+            FORCE_EXTRA_REFUSAL.format(gpio_extra)]
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 class TestInterpreter:
     """The environment's interpreter runs for every user, not root alone.
