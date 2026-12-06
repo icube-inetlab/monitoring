@@ -1310,7 +1310,17 @@ if [ -n "${STUB_NET_DOWN:-}" ]; then
 fi
 """,
     "apt-get": 'echo "apt-get $*" >> "$STUB_CALLS"\n',
-    "usermod": 'echo "usermod $*" >> "$STUB_CALLS"\n',
+    # Its argv one word per line in STUB_CALLS.usermod.argv; STUB_USERMOD_EXIT
+    # set: it prints to stdout and stderr, then exits with it.
+    "usermod": """\
+echo "usermod $*" >> "$STUB_CALLS"
+printf '%s\\n' "$@" > "$STUB_CALLS.usermod.argv"
+if [ -n "${STUB_USERMOD_EXIT:-}" ]; then
+    echo "usermod output"
+    echo "usermod error output" >&2
+    exit "$STUB_USERMOD_EXIT"
+fi
+""",
     "ss": """\
 [ -n "${STUB_LISTEN:-}" ] || exit 0
 port=""
@@ -10163,4 +10173,92 @@ class TestMessageBoxesNeverMoveTheWizard:
         assert [cmd for _, cmd in printed_commands(run.stdout)] == [
             ["bash", str(host.install_sh), "--ptp", "host"],
             ["bash", str(host.install_docker_sh), "--ptp", "host"]]
+        assert_nothing_changed(host)
+
+
+class TestGroupsFailure:
+    """ADR 0019 amendment 4, 2.1: after a successful install with the groups answered
+    Yes, a failing ``usermod -aG <groups joined by commas> <user>`` shows its box,
+    then the completion box; the wizard exits 0; usermod's output goes to the log.
+    A Pi 4B on bare metal, alice lacking dialout and gpio."""
+
+    ANSWERS = [yes(), yes(), menu("bare-metal"), checklist("ppk2"),
+               no(),                # service: No
+               yes(),               # groups: Yes
+               yes()]               # summary: Install
+
+    @pytest.fixture
+    def alice(self, host) -> Host:
+        host.model(PI4B)
+        host.extra.update({"SUDO_USER": "alice", "STUB_GROUPS": "dialout gpio",
+                           "STUB_USER_GROUPS": "alice"})
+        return host
+
+    def usermod_argv(self, host: Host) -> list[str]:
+        return Path(f"{host.calls_log}.usermod.argv").read_text().splitlines()
+
+    @pytest.mark.parametrize("msgbox", ["0", "255"], ids=["ok", "esc"])
+    def test_a_failed_usermod_is_shown_then_the_completion(self, alice, msgbox):
+        host = alice
+        host.extra.update({"STUB_USERMOD_EXIT": "6", "STUB_MSGBOX_STATUS": msgbox})
+        run = run_setup(host, self.ANSWERS, as_root=True)
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "service", "groups", "summary", "msgbox", "msgbox"]
+        failure, done = run.screens[-2:]
+        assert failure["text"] == (
+            f"Installed, but adding alice to dialout,gpio failed ({host.log_file}).")
+        assert done["text"].startswith("Installation complete.\n\n")
+        assert [call.split()[0] for call in host.calls()
+                if call.split()[0] in ("installer", "usermod")] == ["installer", "usermod"]
+        assert self.usermod_argv(host) == ["-aG", "dialout,gpio", "alice"]
+        log = host.log_file.read_text()
+        assert "usermod output\n" in log
+        assert "usermod error output\n" in log
+        # After the installer's output.
+        assert log.index("installer output\n") < log.index("usermod output\n")
+
+    def test_a_usermod_that_succeeds_shows_no_failure(self, alice):
+        host = alice
+        run = run_setup(host, self.ANSWERS, as_root=True)
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "service", "groups", "summary", "msgbox"]
+        assert run.screens[-1]["text"].startswith("Installation complete.\n\n")
+        assert "Installed, but adding" not in run.screens[-1]["text"]
+        assert self.usermod_argv(host) == ["-aG", "dialout,gpio", "alice"]
+
+    def test_a_single_missing_group_is_passed_alone(self, alice):
+        host = alice
+        host.extra.update({"STUB_USER_GROUPS": "alice dialout", "STUB_USERMOD_EXIT": "1"})
+        run = run_setup(host, self.ANSWERS, as_root=True)
+        assert run.returncode == 0, run.stderr
+        assert run.screens[-2]["text"] == (
+            f"Installed, but adding alice to gpio failed ({host.log_file}).")
+        assert self.usermod_argv(host) == ["-aG", "gpio", "alice"]
+
+
+class TestServiceQuestionFocus:
+    """ADR 0019 amendment 4, 2.2: the bare-metal TCP service question focuses No
+    (--defaultno) on its first visit; after a Yes in this run, coming back focuses
+    Yes; after a No, No. Esc goes back and changes no answer (amendment 1)."""
+
+    @pytest.mark.parametrize("answer", ["yes", "no"])
+    def test_coming_back_focuses_the_earlier_answer(self, host, answer):
+        host.model(PI4B)
+        given = ([yes(), text("127.0.0.1:9100"), text("127.0.0.1:9101")] if answer == "yes"
+                 else [no()])
+        run = run_setup(host, [yes(), yes(), menu("bare-metal"), checklist("ppk2"), *given,
+                               no(),                # summary: Back
+                               esc("yesno"),        # service: Esc, to the drivers
+                               checklist("ppk2"),
+                               no(),                # service: No
+                               yes()])              # summary: Print
+        assert run.returncode == 0, run.stderr
+        inputs = ["input", "input"] if answer == "yes" else []
+        assert names(run) == [*START_NAMES, "service", *inputs, "summary", "service", "drivers",
+                              "service", "summary"]
+        first, back, again = screens_named(run, "service")
+        assert first["defaultno"] is True
+        assert (back["defaultno"], again["defaultno"]) == ((answer == "no"), (answer == "no"))
+        assert printed_command(run.stdout) == (["DRIVERS=ppk2", "INSTALL_SERVICES=0"],
+                                               ["bash", str(host.install_sh)])
         assert_nothing_changed(host)
