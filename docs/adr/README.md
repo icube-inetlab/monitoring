@@ -28,7 +28,7 @@ repository; the public history starts at the publication commit.
 | [0016](0016-archive-install-and-one-ptp-stack.md) | Install from an archive; the PPS/PTP stack on the host or in the container, never split | Accepted, implemented (amended by 0022) |
 | [0017](0017-end-a-pps-ptp-acquisition-without-pps.md) | End a PPS/PTP acquisition that sees no PPS edge | Accepted, implemented |
 | [0018](0018-end-a-run-with-its-stream-and-count-its-rows.md) | A run ends with its stream; its row count tells a consumer it has every row | Accepted, implemented |
-| [0019](0019-install-wizard-in-a-self-extracting-file.md) | An install wizard in one self-extracting file, offering only what the host can use | Accepted, implemented; amendments 1 (2026-10-20), 2 (2026-11-06, not bench-validated) and 3 (2026-12-03) |
+| [0019](0019-install-wizard-in-a-self-extracting-file.md) | An install wizard in one self-extracting file, offering only what the host can use | Accepted, implemented; amendments 1 (2026-10-20), 2 (2026-11-06, not bench-validated), 3 (2026-12-03) and 4 (2026-12-06) |
 | [0020](0020-stop-ends-acquisitions-power-off-ends-dut-power.md) | `stop` ends an acquisition only; `power_off` ends the DUT power | Accepted, implemented (amends 0011, 0014) |
 | [0021](0021-record-drivers.md) | Record drivers: a driver that timestamps and formats its own lines | Accepted, implemented (amends 0013; addenda A1: the installers, A2: the first `-s` bucket; amended by 0023) |
 | [0022](0022-pps-ptp-stack-in-its-own-container.md) | The PPS/PTP stack in a container of its own | Accepted, implemented, not bench-validated (amends 0016) |

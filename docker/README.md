@@ -240,6 +240,12 @@ from that directory uses both files), and starts both:
   root bypasses the port's exclusive mode (TIOCEXCL), so a reader on the host
   could open the port while the container reads it: keep one reader.
 
+A TOML that is one of the files the deployment writes beside the manifest
+(the manifest, the `.env`, an override, the PTP container's compose file, a
+`<driver>.toml`), or a `<driver>.toml` there that is not a regular file (a
+link included), is refused before any change, for the MCP39F511N's TOML as
+well.
+
 One acquisition runs at a time on a node, whatever its driver.
 
 ## An MCP39F511N host
@@ -337,7 +343,8 @@ The PPS/PTP stack -- the PPS output (`pps-enable`), `ptp4l` and `phc2sys` -- run
 in **one** place, all of it (ADR 0016). Never run part of it on the host and part
 in the container: two `ptp4l` instances fight over the NIC's PTP ports, two
 `phc2sys` over `CLOCK_REALTIME`, and two PPS setups over the PHC's pin.
-`MONITORING_PTP_STACK`, which `install-docker.sh --ptp` writes into the `.env`,
+`MONITORING_PTP_STACK`, which `install-docker.sh --ptp` writes into the `.env`
+(and exports to Compose, so that one inherited from the shell does not win),
 chooses:
 
 - `container` (the default): the entrypoint runs the three. The host's units
@@ -365,7 +372,8 @@ chooses:
   Recreating the monitoring container alone (an update, the MV2's port after a
   re-enumeration) leaves PTP and the PPS running; its logs:
   `docker logs -f <container>-ptp`. Moving to it from `container` stops the old
-  container before the PTP container starts (never two stacks), and every
+  container, the one the `.env` in place names (also when the deployment is
+  renamed), before the PTP container starts (never two stacks), and every
   deployment runs `up -d --remove-orphans`, so moving away from it removes the
   PTP container. `--ptp-only` (`PTP_ONLY=1`) deploys the PTP container alone,
   for a bare-metal install whose stack it runs (`install.sh --ptp

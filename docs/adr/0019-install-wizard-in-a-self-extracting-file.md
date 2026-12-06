@@ -2,8 +2,8 @@
 
 Status: Accepted (maintainer, 2026-10-20); implemented and bench-validated
 2026-10-20, with amendment 1 below; amendment 2 (2026-11-06) implemented,
-not bench-validated; amendment 3 (2026-12-03) implemented; wizard follow-ups
-F01-F06 below
+not bench-validated; amendments 3 (2026-12-03) and 4 (2026-12-06)
+implemented; wizard follow-ups F01-F06 below
 
 ## Context
 
@@ -252,6 +252,104 @@ on 0.0.0.0.
 
 Tests (default tier, by the test agents; each failed before the change):
 `tests/test_setup_sh.py`.
+
+## Amendment 4 (maintainer, 2026-12-06): answers kept, the command as the installers' settings, Docker's rules
+
+The maintainer settled the four questions the test agents raised on
+2026-10-21, and approved the changes below to the code of amendment 3.
+
+1. **Cancel or Esc on the target or PPS/PTP menu changes no answer.** They
+   emptied the answer: coming back, the menu focused its
+   default, and Enter could turn Docker into bare metal, or none into
+   container. Both menus now keep the answers they had when the step was
+   entered (the PPS/PTP step also the consent to stop the host's units), and
+   focus the earlier answer while it is offered. (In a step of several
+   inputs, such as Docker's Change, a value already accepted stays after a
+   later Esc, as before.)
+2. **A message box never moves the wizard.** It has only OK: Esc dismisses it
+   as OK does, and the step goes on. Esc on the PicoScope warning went back
+   to the target menu.
+3. **The TCP service question focuses No** until it is answered Yes in the
+   run, then the earlier answer: a root network service stays opt-in. This
+   was the behavior; it is now the rule.
+4. **`install.sh` refuses a `FORCE_EXTRA` other than `cm4`, `cm5` or empty**
+   before any change, as `install-docker.sh` refuses `GPIO_EXTRA`. Before,
+   any non-empty value reached `uv sync --extra` after the clone and the
+   build tools, where an unknown one failed.
+5. **The installers' settings come from the wizard's command only, and the
+   command shown is the one run.** Each is `env [-u NAME]...
+   DEBIAN_FRONTEND=noninteractive NAME=value... bash <installer> <flags>`,
+   shown word by word with `printf %q` in the summary, the dry run's output
+   and the log. `env -u` removes each installer setting, and each variable
+   their compose files interpolate, that the wizard's environment would pass
+   on and the command does not set (the list is `INSTALLER_SETTINGS` in
+   `setup.sh`; other variables, a proxy or `DOCKER_HOST` say, pass through).
+   Before, `PTP_ONLY=1`,
+   `INSTALL_SERVICES=0`, `TCP_SERVICE=1`, `STOP_HOST_PTP=1` or a `MONITORING_*`
+   name reached an installer unseen, and the printed line lacked the cleanup
+   the run used; a quoted assignment (a TOML path with a newline) now pastes
+   as an argument of `env`, not as a command name. `MONITORING_DOCKER_DIR`
+   stays the wizard's input, the deployment it reads: when it is not
+   `install-docker.sh`'s default, the command passes the six Docker settings,
+   also on a fresh install. Shell options inherited through the environment
+   (`allexport`, `xpg_echo`, `nocasematch`) are switched off first: they
+   would change what the wizard exports, prints or accepts.
+   `install-docker.sh` exports the stack it validated as
+   `MONITORING_PTP_STACK`, which Compose reads before the `.env`.
+6. **Docker's and Compose's rules.** A Compose project name has no dots
+   (Compose refuses them), an image name may carry a `:tag`, a container name
+   has two characters at least; an endpoint's host does not start with `-`;
+   a deployment directory typed under Change has no `.` or `..` component
+   (a launch `MONITORING_DOCKER_DIR` is taken as given). The checks are ASCII
+   in every locale (a range such as `a-z` would follow its collation). A
+   recorded container name the wizard refuses never reaches `docker ps
+   --filter`, a regular expression. The `.env` is read as Compose reads it
+   also when it starts with a byte-order mark, when `:` separates a name from
+   its value, or when blanks stand around the separator or end the value, by
+   the wizard and by `install-docker.sh`, line by line; for the wizard,
+   quotes, a CR or a comment still mark a name or an endpoint (amendment 3). The note on a stack already
+   running shows only when `container` is offered.
+7. **The old stack, as its `.env` runs it.** Moving to `ptp-container` from
+   `container`, `install-docker.sh` stops the container the old `.env` names,
+   also when the deployment was renamed, running or restarting, before it
+   writes any file of the new deployment: a failed stop leaves the old `.env`
+   for a retry. It takes the old values as Compose applies them (a quoted
+   value ends at its closing quote, a comment or a final CR is dropped; no
+   stack recorded is the manifest's `container`). A records TOML that is a file the deployment
+   writes (by inode, or by path once `.`, `..` and links are resolved, the
+   directory possibly not created yet), and a `<driver>.toml` there that is
+   not a regular file (a link included), are refused before any change.
+8. **Pasteable last screen, TOML paths the unit keeps.** The next steps name
+   the Compose project (`docker compose -p <project> ps`, the project's
+   running containers, the PTP container's included) and quote the TOML
+   paths of the bare-metal `--driver-config` hints. The data endpoint's
+   prefill keeps the current data port when that endpoint is valid, else
+   takes 9001.
+   On bare metal, `install.sh` and the wizard refuse a TCP unit's TOML
+   ending with a space or a tab (systemd strips them) and, with an archive,
+   one inside `/opt/monitoring`, which the archive install replaces, a link
+   there included, wherever it points.
+
+Kept open (edge cases, not fixed):
+- `install-docker.sh` does not detect a stack run by another deployment's
+  container, which neither the old nor the new `.env` names; the wizard's
+  hardware screen, which lists the `ptp4l`/`phc2sys` running outside the
+  host's units, stays the only warning. Renaming the Compose
+  project in place leaves the old project's containers, and an unrelated
+  container that took the old container's name after a `compose down` would
+  be stopped (no label check).
+- An archive reinstall with the TCP unit keeps the earlier TOML line of
+  `/etc/default/monitoring-service` when no TOML is given, even when it
+  points inside `/opt/monitoring`; a TOML given through a directory link
+  inside `/opt/monitoring` that leads outside it is accepted, though the
+  archive install removes that link.
+- The wizard reads the `.env` line by line: a quoted value spanning lines is
+  not modeled.
+
+Tests (default tier, by the test agents; each failed before the change,
+except those of 3 and of the "Installed, but adding USER to GROUPS failed"
+screen, which pin earlier behavior): `tests/test_setup_sh.py`,
+`tests/test_install_sh.py`, `tests/test_install_docker_sh.py`.
 
 ## Wizard follow-ups F01-F06 (2026-11-02 validation)
 

@@ -495,9 +495,11 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
   probes the board (`/proc/device-tree/model`: the stack only on a CM4/CM5
   whose `/dev/ptp0` has a periodic output), the stack in place, Docker, the
   USB devices; offers only what the host can use; then runs the installer with
-  every answer as a flag (for Docker with the host's units not yet installed,
-  `install.sh --ptp host` first, then `install-docker.sh --ptp host`: ADR 0019,
-  amendment 2). `make-archive.sh -o X.run` wraps the archive and the
+  every answer as a flag or a variable, and none of their other settings
+  from its own environment (the command shown is the one run: ADR 0019,
+  amendment 4; for
+  Docker with the host's units not yet installed, `install.sh --ptp host`
+  first, then `install-docker.sh --ptp host`: amendment 2). `make-archive.sh -o X.run` wraps the archive and the
   wizard in one self-extracting file. A third stack value, `none`, runs no
   stack (`INSTALL_SERVICES=0` on bare metal, `--ptp none` for Docker); the
   image's `GPIO_EXTRA` build argument (`cm4`, `cm5` or none) lets it run where

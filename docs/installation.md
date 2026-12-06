@@ -49,9 +49,17 @@ TOML (a readable file on this host) and its port, among the CP2102 links of
 asks for the TOML only with the TCP unit, which reads it. The MCP39F511N's
 two screens follow and work the same way, its port among the MCP2221 links.
 It then shows the installer's command (two, `install.sh` first, for Docker with the host's units still to
-install; below), runs it, and logs to `/var/log/monitoring-install.log`. Cancel or Esc
-goes back one step; `--dry-run` probes and asks, prints the command, and
-changes nothing.
+install; below), runs it as shown, and logs to `/var/log/monitoring-install.log`.
+The command starts with `env`, which sets the answers and unsets each
+installer setting the wizard's own environment would otherwise pass on
+(`PTP_ONLY`, `TCP_SERVICE`, `MONITORING_*`, ...; ADR 0019, amendment 4):
+the installers' settings come from the answers only, other variables pass
+through. The printed lines use Bash quoting and this run's paths (a `.run`
+removes its temporary files when it ends); of two commands, run the second
+only once the first succeeded. Cancel or Esc goes back one step; on the
+target and PPS/PTP menus it changes no answer, and on a message box it is
+the same as OK.
+`--dry-run` probes and asks, prints the command, and changes nothing.
 
 On Docker, `host` is offered when the host's three PPS/PTP units are active,
 or when `install.sh` can install them: no container runs the stack (stop it
@@ -64,7 +72,8 @@ command and the three units. If it fails, the wizard stops there and does not
 run `install-docker.sh`.
 
 The data endpoint initially inherits the control endpoint's IP and keeps its
-own port. Both endpoints remain editable. Once a separate data IP is chosen,
+own port (9001 when its current value is not a valid endpoint). Both
+endpoints remain editable. Once a separate data IP is chosen,
 later control edits preserve it. Docker's Change/Keep screen lists all six
 current settings separately; Keep retains the values shown, including edits
 made earlier in the wizard. On a re-run, the values shown are those the
@@ -72,8 +81,17 @@ deployment in place records in its `.env` (names, endpoints; its MV2 and
 MCP39F ports are preselected), and Keep passes them all: a deployment bound to 127.0.0.1 stays
 there. A recorded value the wizard cannot pass as is (quoted, for instance)
 is marked, and Keep waits until Change replaces it (ADR 0019, amendment 3).
+The names follow Docker's and Compose's rules (a Compose project: lowercase
+letters, digits, `_` and `-`; an image name may carry a `:tag`; a container
+name has two characters at least), an endpoint's host does not start with
+`-`, and a deployment directory typed under Change has no `.` or `..`
+component.
+`MONITORING_DOCKER_DIR` given to the wizard names the deployment directory it
+reads; when it is not `/opt/monitoring-docker`, Keep passes the six settings.
 On Docker, a TOML screen refuses the deployment's copy of any selected
-driver's TOML, which the install replaces.
+driver's TOML, which the install replaces. On bare metal, the TCP unit's TOML
+cannot end with a space or a tab, nor, with an archive, lie inside
+`/opt/monitoring`, which the install replaces; `install.sh` refuses both too.
 
 For the MV2, choose **Use existing TOML** or **Save example TOML**. The latter
 copies `adecwatts/examples/adecwatts.example.toml` from the bundled source to
@@ -139,7 +157,7 @@ after it, `sudo DRIVERS=ppk2,picoscope ./install.sh`):
 | `STOP_HOST_PTP=1` | with a container's stack, stop and disable the host's units without asking |
 | `--tcp-service` (`TCP_SERVICE=1`) | the TCP service as the unit `monitoring-service` ([below](#the-tcp-service-unit)), with `MONITORING_CONTROL_ADDR`, `MONITORING_DATA_ADDR` and, with `adecwatts`, `MONITORING_ADECWATTS_CONFIG` |
 | `--archive FILE` or URL (`ARCHIVE`) | install from an archive instead of a clone ([below](#installing-from-an-archive)) |
-| `FORCE_EXTRA=cm4` or `cm5` | the board's extra instead of the detected one; set but empty: no GPIO extra |
+| `FORCE_EXTRA=cm4` or `cm5` | the board's extra instead of the detected one; set but empty: no GPIO extra; any other value is refused before any change |
 | `TESTPTP_REF` | the Linux ref `testptp.c` is fetched from (default `master`; [below](#testptp-source-acquisition)) |
 | `BUILD_TESTPTP=1` | build `testptp` even with `INSTALL_SERVICES=0` (the Docker image does) |
 | `SKIP_CLONE=1` | use the code already in `/opt/monitoring` (an image build) |
@@ -288,7 +306,9 @@ systemd unit `monitoring-service` (ADR 0019), its endpoints
 (`MONITORING_CONTROL_ADDR`, `MONITORING_DATA_ADDR`, default `0.0.0.0:9000` and
 `0.0.0.0:9001`) in `/etc/default/monitoring-service`, rewritten at each such
 install, with the records drivers' TOML lines ([Drivers](#drivers),
-[MCP39F511N](#mcp39f511n)). Managing and
+[MCP39F511N](#mcp39f511n)). A TOML path ending with a space or a tab is
+refused (systemd would strip it from that file), and so is, with an archive,
+a TOML inside `/opt/monitoring`, which the archive install replaces. Managing and
 removing it:
 [services/README.md](../services/README.md#the-tcp-service-on-the-host-monitoring-serviceservice).
 
