@@ -7144,29 +7144,34 @@ class TestRecordedDockerRuns:
         assert_nothing_changed(host, before)
 
     def test_the_recorded_stack_is_the_launch_directory_s(self, host):
-        # A CM4: the launch .env records none, a directory typed under Change
+        # A CM4: the launch .env records host, a directory typed under Change
         # ptp-container. container chosen first; Cancel on the control
         # endpoint: the PPS/PTP menu, container (the answer) focused; Esc
-        # there clears it, to the drivers; forward again: the menu focuses the
-        # launch .env's none, never the typed directory's stack.
+        # there keeps it (amendment 4, 1.1), to the drivers; the MV2 alone
+        # then withdraws container, so the menu falls back to its
+        # preselection: the launch .env's host, never the typed directory's
+        # ptp-container (offered there), nor the MV2 alone's new-install none.
         other = host.root / "srv" / "other"
-        before = recorded_deployment(host, stack="none")
+        before = recorded_deployment(host, stack="host")
         other_before = recorded_deployment(host, STALE, stack="ptp-container", directory=other)
+        mv2, given = mv2_on(host)
         run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), menu("container"),
                                yes(), text("new-image"), text("new-container"), text("new-project"),
                                text(str(other)), cancel("inputbox"),
-                               esc("menu"), checklist("ppk2"), enter_menu(),
-                               no(), yes()])
+                               esc("menu"), checklist("adecwatts"), menu("none"),
+                               no(), *mv2, yes()])
         assert run.returncode == 0, run.stderr
         assert names(run) == [*START_NAMES, "ptp", "names", *["input"] * 5, "ptp", "drivers", "ptp",
-                              "names", "summary"]
-        assert [highlighted(screen) for screen in screens_named(run, "ptp")] == [
-            "none", "container", "none"]
+                              "names", "mv2_action", "mv2_config", "mv2_port", "summary"]
+        ptps = screens_named(run, "ptp")
+        assert [highlighted(screen) for screen in ptps] == ["host", "container", "host"]
+        assert "ptp-container" in ptps[2]["items"] and "container" not in ptps[2]["items"]
+        assert MV2_ALONE_NEW_DEFAULT != "host"
         mixed = {**RECORDED, "Image": "new-image", "Container": "new-container",
                  "Compose project": "new-project"}
         assert screens_named(run, "names")[1]["text"] == names_text(other, mixed)
         assert printed_command(run.stdout) == (
-            sorted(["DRIVERS=ppk2", *passed_settings(other, mixed)]),
+            sorted(["DRIVERS=adecwatts", *given, *passed_settings(other, mixed)]),
             ["bash", str(host.install_docker_sh), "--ptp", "none"])
         assert_nothing_changed(host, before)
         assert {path.name: path.read_bytes() for path in other.iterdir()} == other_before
@@ -9885,3 +9890,277 @@ class TestMcp39fNextSteps:
                            **MV2_ANSWERS, **self.ANSWERS)
         assert record_lines("\n".join(steps)) == [
             *([TestNextSteps.BARE_LINE] if "adecwatts" in drivers else []), self.BARE_LINE]
+
+
+# ------------------------------------------- ADR 0019 amendment 4 ----
+
+
+def menu_defaults(run: Run, name: str) -> list[str]:
+    """What each visit of the menu ``name`` highlighted, in order."""
+    return [highlighted(screen) for screen in screens_named(run, name)]
+
+
+def in_ptp_step(host: Host, answers: list, entry_stack: str, entry_stop: str,
+                target: str = "docker") -> tuple[str, list[dict]]:
+    """step_ptp alone, sourced after the probes, entered with ``entry_stack`` and
+    ``entry_stop`` (PTP_STACK, STOP_HOST_PTP), the stub whiptail answering
+    ``answers``: "<status>|<PTP_STACK>|<STOP_HOST_PTP>" after it, and its screens."""
+    host.queue.write_text(json.dumps(answers))
+    host.index.write_text("0")
+    host.screens_log.unlink(missing_ok=True)
+    script = "\n".join([
+        f"source {shlex.quote(str(host.setup_sh))}", "probe_all >/dev/null", "ui_init",
+        f"TARGET={target}; DRIVERS=ppk2; PTP_STACK={shlex.quote(entry_stack)}; "
+        f"STOP_HOST_PTP={shlex.quote(entry_stop)}",
+        "step_ptp && rc=0 || rc=$?",
+        'printf "%s|%s|%s\\n" "${rc}" "${PTP_STACK}" "${STOP_HOST_PTP}"'])
+    result = subprocess.run(["bash", "-c", script], env=host.env(), cwd=host.root,
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=TIMEOUT, start_new_session=True)
+    screens = ([json.loads(line) for line in host.screens_log.read_text().splitlines()]
+               if host.screens_log.exists() else [])
+    assert [screen for screen in screens if screen["kind"] == "UNEXPECTED"] == [], screens
+    assert int(host.index.read_text() or 0) == len(answers), screens
+    return result.stdout.strip().splitlines()[-1] if result.stdout.strip() else "", screens
+
+
+class TestMenusKeepTheirAnswer:
+    """ADR 0019 amendment 4, 1.1: Cancel or Esc on the target menu or the PPS/PTP
+    menu goes back one step and changes no answer (TARGET, PTP_STACK and
+    STOP_HOST_PTP as on the step's entry); back on that menu, the earlier answer
+    is focused while offered. Proved with NON-first earlier answers (docker,
+    bare-metal being first; none, the default being container or host), through
+    the next visit's focus, Enter on it, and the final command."""
+
+    @pytest.mark.parametrize("back", [cancel("menu"), esc("menu")], ids=["cancel", "esc"])
+    def test_back_on_the_target_menu_keeps_docker(self, host, back):
+        host.model(PI4B)   # no PPS/PTP step
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"),
+                               esc("yesno"),        # names: Esc, back to the drivers
+                               cancel("checklist"),  # drivers: back to the target
+                               back,                # target: Cancel or Esc, to the hardware
+                               yes(),               # hardware: Continue
+                               enter_menu(),        # target: Enter on what it focuses
+                               checklist("ppk2"),
+                               no(),                # names: Keep
+                               yes()])              # summary: Print
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "names", "drivers", "target", "hardware", "target",
+                              "drivers", "names", "summary"]
+        first = screens_named(run, "target")[0]
+        assert first["items"] == ["bare-metal", "docker"]
+        assert menu_defaults(run, "target") == ["bare-metal", "docker", "docker"]
+        assert printed_command(run.stdout)[1] == [
+            "bash", str(host.install_docker_sh), "--ptp", "none"]
+        assert_nothing_changed(host)
+
+    @pytest.mark.parametrize("back", [cancel("menu"), esc("menu")], ids=["cancel", "esc"])
+    def test_back_on_the_target_menu_keeps_the_drivers(self, host, back):
+        # The other steps' answers too: the drivers ticked before come back.
+        host.model(PI4B)
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("picoscope"),
+                               esc("yesno"), cancel("checklist"), back, yes(), enter_menu(),
+                               checklist("picoscope"), no(), yes()])
+        assert run.returncode == 0, run.stderr
+        last = screens_named(run, "drivers")[-1]
+        assert last["items"] == [["ppk2", "OFF"], ["picoscope", "ON"], ["adecwatts", "OFF"],
+                                 ["mcp39f", "OFF"]]
+        env, cmd = printed_command(run.stdout)
+        assert "DRIVERS=picoscope" in env
+        assert cmd == ["bash", str(host.install_docker_sh), "--ptp", "none"]
+
+    @pytest.mark.parametrize("back", [cancel("menu"), esc("menu")], ids=["cancel", "esc"])
+    @pytest.mark.parametrize("target", ["docker", "bare-metal"])
+    def test_back_on_the_ptp_menu_keeps_none(self, host, target, back):
+        # none chosen (the default is container on Docker, host on bare
+        # metal), back to the step, then Cancel or Esc on its menu: the
+        # drivers, then the menu again focuses none and Enter keeps it.
+        run = run_setup(host, [yes(), yes(), menu(target), checklist("ppk2"), menu("none"),
+                               esc("yesno"),        # names / service: Esc, back to the menu
+                               back,                # PPS/PTP: Cancel or Esc, to the drivers
+                               checklist("ppk2"),
+                               enter_menu(),        # PPS/PTP: Enter on what it focuses
+                               no(),                # names: Keep / service: No
+                               yes()])              # summary: Print
+        assert run.returncode == 0, run.stderr
+        after = "names" if target == "docker" else "service"
+        assert names(run) == [*START_NAMES, "ptp", after, "ptp", "drivers", "ptp", after,
+                              "summary"]
+        default = "container" if target == "docker" else "host"
+        assert menu_defaults(run, "ptp") == [default, "none", "none"]
+        if target == "docker":
+            assert printed_command(run.stdout)[1] == [
+                "bash", str(host.install_docker_sh), "--ptp", "none"]
+        else:
+            assert printed_command(run.stdout) == (["DRIVERS=ppk2", "INSTALL_SERVICES=0"],
+                                                   ["bash", str(host.install_sh)])
+        assert_nothing_changed(host)
+
+    @pytest.mark.parametrize("back", [cancel("menu"), esc("menu")], ids=["cancel", "esc"])
+    def test_back_after_a_declined_consent_restores_the_entry_stack(self, host, back):
+        # The host's units in use: container asks the consent; its Back shows
+        # the menu again focused on container (unchanged); Cancel or Esc there
+        # restores the step's entry value, none, focused on the next visit.
+        host.extra["STUB_ENABLED"] = "pps-enable.service"
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), menu("none"),
+                               esc("yesno"),        # names: Esc, back to the menu
+                               menu("container"),
+                               cancel("yesno"),     # consent: Back
+                               back,                # PPS/PTP: Cancel or Esc
+                               checklist("ppk2"),
+                               enter_menu(),        # PPS/PTP: Enter
+                               no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "names", "ptp", "consent", "ptp", "drivers",
+                              "ptp", "names", "summary"]
+        assert menu_defaults(run, "ptp")[1:] == ["none", "container", "none"]
+        assert printed_command(run.stdout)[1] == [
+            "bash", str(host.install_docker_sh), "--ptp", "none"]
+        assert "STOP_HOST_PTP=1" not in printed_command(run.stdout)[0]
+        assert_nothing_changed(host)
+
+    @pytest.mark.parametrize("back", [cancel("menu"), esc("menu")], ids=["cancel", "esc"])
+    @pytest.mark.parametrize(("entry_stack", "entry_stop", "chosen"), [
+        ("container", "1", "ptp-container"), ("container", "1", "container"),
+        ("ptp-container", "1", "container"), ("none", "0", "container"),
+        ("ptp-container", "0", "container"),
+    ], ids=["container-consented-then-ptp-container", "container-consented-again",
+            "ptp-container-consented-then-container", "none", "ptp-container-unconsented"])
+    def test_the_step_s_entry_values_come_back(self, host, entry_stack, entry_stop, chosen,
+                                               back):
+        # step_ptp alone: a stack chosen, its consent declined (Back), then
+        # Cancel or Esc on the menu: status 1, PTP_STACK and STOP_HOST_PTP as on
+        # entry, STOP_HOST_PTP included (no later screen of a run can show it,
+        # every choice resetting it).
+        host.extra["STUB_ENABLED"] = "pps-enable.service"
+        outcome, screens = in_ptp_step(host, [menu(chosen), cancel("yesno"), back],
+                                       entry_stack, entry_stop)
+        assert outcome == f"1|{entry_stack}|{entry_stop}"
+        assert [screen["kind"] for screen in screens] == ["menu", "yesno", "menu"]
+        assert highlighted(screens[2]) == chosen
+
+    @pytest.mark.parametrize(("answers", "expected"), [
+        ([menu("ptp-container"), yes()], "0|ptp-container|1"),
+        ([menu("none")], "0|none|0"),
+        ([menu("container"), cancel("yesno"), menu("none")], "0|none|0"),
+    ], ids=["consented", "none", "declined-then-none"])
+    def test_an_answer_in_the_step_replaces_the_entry_values(self, host, answers, expected):
+        # The controls: an answer given, the step's values are the new ones.
+        host.extra["STUB_ENABLED"] = "pps-enable.service"
+        outcome, _ = in_ptp_step(host, answers, "container", "1")
+        assert outcome == expected
+
+
+class TestMessageBoxesNeverMoveTheWizard:
+    """ADR 0019 amendment 4, 1.2: a message box (OK only) never moves the wizard: OK
+    or Esc (whiptail's 255) dismisses it and the step goes on as after OK. Each run
+    is made twice, every message box closed by OK, then by Esc: the same screens,
+    the same exit status and command."""
+
+    @staticmethod
+    def _scenario(host: Host, case: str) -> tuple[list, list[str], tuple[str, ...], dict]:
+        """The answers, the screens expected, run_setup's args, its keywords."""
+        host.model(PI4B)
+        if case == "no-driver":
+            return ([yes(), yes(), menu("docker"), checklist(), checklist("ppk2"), no(), yes()],
+                    [*START_NAMES, "msgbox", "drivers", "names", "summary"], (), {})
+        if case == "picoscope-warning":
+            host.model(CM4)
+            return ([yes(), yes(), menu("bare-metal"), checklist("picoscope"), menu("host"),
+                     no(), yes()],
+                    [*START_NAMES, "msgbox", "ptp", "service", "summary"], (), {})
+        if case == "endpoint-refused":
+            return ([yes(), yes(), menu("bare-metal"), checklist("ppk2"), yes(), text("9100"),
+                     text("127.0.0.1:9100"), text("127.0.0.1:65536"), text("127.0.0.1:9101"),
+                     yes()],
+                    [*START_NAMES, "service", "input", "msgbox", "input", "input", "msgbox",
+                     "input", "summary"], (), {})
+        if case == "docker-values-refused":
+            entries = [("Mon-Image", "mon-image"), ("_c", "mon-test"), ("-p", "mon-project"),
+                       ("srv/x", "/srv/mon-test"), ("9100", "127.0.0.1:9100"),
+                       ("127.0.0.1:0", "127.0.0.1:9101")]
+            return ([yes(), yes(), menu("docker"), checklist("ppk2"), yes(),
+                     *[text(value) for pair in entries for value in pair], yes()],
+                    [*START_NAMES, "names", *["input", "msgbox", "input"] * 6, "summary"], (), {})
+        if case == "keep-refused":
+            recorded_deployment(host, {**RECORDED, "Image": '"rec-image"'})
+            values = ["mon-image", "mon-test", "mon-project", "/srv/mon-test", "127.0.0.1:9100",
+                      "127.0.0.1:9101"]
+            return ([*TO_NAMES, no(), yes(), *[text(value) for value in values], yes()],
+                    [*START_NAMES, "names", "msgbox", "names", *["input"] * 6, "summary"], (), {})
+        if case == "mv2-not-readable":
+            toml = host.toml()
+            return ([*to_mv2("bare-metal", "adecwatts"), menu("existing"),
+                     text(str(host.root / "missing.toml")), text(str(toml)), yes()],
+                    [*TO_MV2_NAMES["bare-metal"], "mv2_action", "mv2_config", "not_readable",
+                     "mv2_config", "summary"], (), {})
+        if case == "mcp39f-not-readable":
+            toml = mcp_toml(host)
+            return ([*to_mv2("bare-metal", "mcp39f"), menu("existing"),
+                     text(str(host.root / "missing.toml")), text(str(toml)), yes()],
+                    [*TO_MV2_NAMES["bare-metal"], "mcp39f_action", "mcp39f_config",
+                     "not_readable", "mcp39f_config", "summary"], (), {})
+        if case == "save-refused":
+            toml = host.toml()
+            (host.root / "taken.toml").write_bytes(b"operator content\n")
+            return ([*to_mv2("bare-metal", "adecwatts"), menu("save"),
+                     text(str(host.root / "taken.toml")), menu("existing"), text(str(toml)), yes()],
+                    [*TO_MV2_NAMES["bare-metal"], "mv2_action", "input", "msgbox", "mv2_action",
+                     "mv2_config", "summary"], (), {})
+        if case == "save-dry-run":
+            toml = host.toml()
+            return ([*to_mv2("bare-metal", "adecwatts"), menu("save"),
+                     text(str(host.root / "adecwatts.toml")), menu("existing"), text(str(toml)),
+                     yes()],
+                    [*TO_MV2_NAMES["bare-metal"], "mv2_action", "input", "msgbox", "mv2_action",
+                     "mv2_config", "summary"], ("--dry-run",), {"as_root": True})
+        assert case == "saved"
+        return ([*to_mv2("bare-metal", "mcp39f"), menu("save"), text(str(host.root / "m.toml")),
+                 menu("existing"), text(str(mcp_toml(host))), yes()],
+                [*TO_MV2_NAMES["bare-metal"], "mcp39f_action", "input", "msgbox", "mcp39f_action",
+                 "mcp39f_config", "summary", "msgbox"], (), {"as_root": True})
+
+    CASES = ["no-driver", "picoscope-warning", "endpoint-refused", "docker-values-refused",
+             "keep-refused", "mv2-not-readable", "mcp39f-not-readable", "save-refused",
+             "save-dry-run", "saved"]
+
+    @pytest.mark.parametrize("case", CASES)
+    def test_ok_or_esc_on_a_message_box_goes_on(self, tmp_path, case):
+        outcomes = {}
+        for status in ("0", "255"):
+            root = tmp_path / f"status-{status}"
+            root.mkdir()
+            host = Host(root)
+            answers, expected, args, keywords = self._scenario(host, case)
+            host.extra["STUB_MSGBOX_STATUS"] = status
+            run = run_setup(host, answers, *args, **keywords)
+            assert run.returncode == 0, (status, run.stderr)
+            assert names(run) == expected, status
+            texts = [screen["text"].replace(str(root), "<root>") for screen in run.screens
+                     if screen["kind"] == "msgbox"]
+            commands = [line.replace(str(root), "<root>") for line in command_lines(run.stdout)]
+            outcomes[status] = (texts, commands)
+        assert outcomes["255"] == outcomes["0"]
+
+    @pytest.mark.parametrize("ldconfig", ["", LIBPS2000A], ids=["without-lib", "with-lib"])
+    def test_docker_on_host_units_to_install_never_warns_of_the_picoscope(self, host, ldconfig):
+        # 1.3: the PicoScope warning is for bare metal only, Docker installing
+        # the host's units with install.sh first (amendment 2) included: back
+        # from the names to the PPS/PTP menu, Esc to the drivers, the PicoScope
+        # again, host kept (focused) and taken by Enter.
+        host.extra["STUB_LDCONFIG"] = ldconfig
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("picoscope"), menu("host"),
+                               esc("yesno"),        # names: Esc
+                               esc("menu"),         # PPS/PTP: Esc, to the drivers
+                               checklist("picoscope"),
+                               enter_menu(),        # PPS/PTP: Enter on host
+                               no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "names", "ptp", "drivers", "ptp", "names",
+                              "summary"]
+        assert menu_defaults(run, "ptp")[1:] == ["host", "host"]
+        assert screens_named(run, "ptp")[-1]["descriptions"][2] == HOST_INSTALLED_FIRST
+        assert [cmd for _, cmd in printed_commands(run.stdout)] == [
+            ["bash", str(host.install_sh), "--ptp", "host"],
+            ["bash", str(host.install_docker_sh), "--ptp", "host"]]
+        assert_nothing_changed(host)

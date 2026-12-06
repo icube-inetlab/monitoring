@@ -894,7 +894,10 @@ step_target() {
         aarch64|x86_64) ;;
         *) text+=$'\n\n'"Not offered: Docker (aarch64 and x86_64 only)." ;;
     esac
-    TARGET="$(ui_menu "${text}" "${TARGET:-${choices[0]}}" "${items[@]}")"
+    # Cancel or Esc changes no answer: the earlier one is focused next time.
+    local answer
+    answer="$(ui_menu "${text}" "${TARGET:-${choices[0]}}" "${items[@]}")" || return 1
+    TARGET="${answer}"
 }
 
 step_drivers() {
@@ -923,10 +926,11 @@ step_drivers() {
         if [ -n "${DRIVERS}" ]; then
             break
         fi
-        ui_msg "Select at least one driver."
+        ui_msg "Select at least one driver." || true
     done
+    # A message box has only OK: Esc dismisses it too, and the step goes on.
     if [[ ",${DRIVERS}," == *,picoscope,* ]] && [ "${TARGET}" = "bare-metal" ] && [ "${PICO_LIB}" = "0" ]; then
-        ui_msg "The PicoScope needs Pico's libps2000a, which the bare-metal install does not add: install it afterwards (README, 'PicoScope SDK'). Until then 'monitoring --list-drivers' reports the picoscope driver unusable."
+        ui_msg "The PicoScope needs Pico's libps2000a, which the bare-metal install does not add: install it afterwards (README, 'PicoScope SDK'). Until then 'monitoring --list-drivers' reports the picoscope driver unusable." || true
     fi
 }
 
@@ -976,13 +980,19 @@ step_ptp() {
         text+=$'\n\n'"A stack already runs (${FOREIGN_PTP[*]}): with container, it must be this deployment's container, which is replaced."
     fi
     # An earlier answer is focused while it is offered: Back to other drivers
-    # can withdraw it (container, with records drivers only).
-    local focus=""
+    # can withdraw it (container, with records drivers only). Cancel or Esc
+    # changes no answer: the step's entry values come back.
+    local focus="" answer entry_stack="${PTP_STACK}" entry_stop="${STOP_HOST_PTP}"
     for choice in "${choices[@]}"; do
         [ "${choice}" != "${PTP_STACK}" ] || focus="${PTP_STACK}"
     done
     while true; do
-        PTP_STACK="$(ui_menu "${text}" "${focus:-$(ptp_default)}" "${items[@]}")" || return 1
+        if ! answer="$(ui_menu "${text}" "${focus:-$(ptp_default)}" "${items[@]}")"; then
+            PTP_STACK="${entry_stack}"
+            STOP_HOST_PTP="${entry_stop}"
+            return 1
+        fi
+        PTP_STACK="${answer}"
         focus="${PTP_STACK}"
         STOP_HOST_PTP=0
         case "${PTP_STACK}" in
@@ -1008,7 +1018,7 @@ ask_addr() {
             printf -v "$2" '%s' "${value}"
             return 0
         fi
-        ui_msg "${value}: expected HOST:PORT, the port within 1..65535."
+        ui_msg "${value}: expected HOST:PORT, the port within 1..65535." || true
     done
 }
 
@@ -1035,7 +1045,7 @@ ask_name() {
             printf -v "$2" '%s' "${value}"
             return 0
         fi
-        ui_msg "${value}: lowercase letters, digits, '_', '.', '-', starting with a letter or digit."
+        ui_msg "${value}: lowercase letters, digits, '_', '.', '-', starting with a letter or digit." || true
     done
 }
 
@@ -1049,7 +1059,7 @@ ask_dir() {
             printf -v "$2" '%s' "${value}"
             return 0
         fi
-        ui_msg "${value}: expected an absolute path (letters, digits, '.', '_', '-', '/')."
+        ui_msg "${value}: expected an absolute path (letters, digits, '.', '_', '-', '/')." || true
     done
 }
 
