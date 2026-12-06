@@ -1113,12 +1113,16 @@ ask_addr() {
     done
 }
 
-# The data IP follows the control IP until an independent IP is accepted.
+# The data IP follows the control IP until an independent IP is accepted; its
+# port is the data endpoint's while that endpoint is valid, else the default,
+# whether the IP follows or not.
 ask_endpoints() {
-    local data_default="${DATA_ADDR}"
+    local data_default data_port="${DATA_ADDR##*:}"
+    valid_addr "${DATA_ADDR}" || data_port="${DEFAULT_DATA_ADDR##*:}"
+    data_default="${DATA_ADDR%:*}:${data_port}"
     ask_addr "Control endpoint" CONTROL_ADDR "${CONTROL_ADDR}" || return 1
     if [ "${DATA_IP_INDEPENDENT}" = "0" ]; then
-        data_default="${CONTROL_ADDR%:*}:${DATA_ADDR##*:}"
+        data_default="${CONTROL_ADDR%:*}:${data_port}"
     fi
     ask_addr "Data endpoint" DATA_ADDR "${data_default}" || return 1
     if [ "${DATA_ADDR%:*}" != "${CONTROL_ADDR%:*}" ]; then
@@ -1557,10 +1561,11 @@ next_steps() {
             echo "Groups:    ${ADD_USER} gets ${ADD_GROUPS[*]} at its next login."
         fi
     else
-        echo "Check it:  docker compose -f ${DOCKER_DIR}/docker-compose.yml ps"
-        echo "Logs:      docker logs -f ${CONTAINER_NAME}"
+        # The project's running containers, the PTP container's included.
+        echo "Check it:  docker compose -p $(printf '%q' "${PROJECT_NAME}") ps"
+        echo "Logs:      docker logs -f $(printf '%q' "${CONTAINER_NAME}")"
         if [ "${PTP_STACK}" = "ptp-container" ]; then
-            echo "PTP:       docker logs -f ${CONTAINER_NAME}${PTP_CONTAINER_SUFFIX}"
+            echo "PTP:       docker logs -f $(printf '%q' "${CONTAINER_NAME}${PTP_CONTAINER_SUFFIX}")"
         fi
         if host_units_install; then
             echo "Host PTP:  systemctl status ptp4l-client phc2sys-client pps-enable"
@@ -1570,7 +1575,7 @@ next_steps() {
         if [ "${TARGET}" != "bare-metal" ]; then
             echo "Adecwatts: TOML ${MV2_CONFIG}, deployed as ${DOCKER_DIR}/adecwatts.toml; port ${MV2_PORT} (docker/README.md, 'An Adecwatts MV2 host')."
         elif [ "${TCP_SERVICE}" = "1" ]; then
-            echo "Adecwatts: the service reads ${MV2_CONFIG} (MONITORING_ADECWATTS_CONFIG in ${TCP_SERVICE_ENV}); CLI runs take --driver adecwatts --driver-config ${MV2_CONFIG}."
+            echo "Adecwatts: the service reads ${MV2_CONFIG} (MONITORING_ADECWATTS_CONFIG in ${TCP_SERVICE_ENV}); CLI runs take: --driver adecwatts --driver-config $(printf '%q' "${MV2_CONFIG}")"
         else
             echo "Adecwatts: write its TOML (adecwatts/examples/adecwatts.example.toml); run with --driver adecwatts --driver-config <toml>, and for the TCP service set MONITORING_ADECWATTS_CONFIG=<toml> in ${TCP_SERVICE_ENV}."
         fi
@@ -1579,7 +1584,7 @@ next_steps() {
         if [ "${TARGET}" != "bare-metal" ]; then
             echo "MCP39F:    TOML ${MCP39F_CONFIG}, deployed as ${DOCKER_DIR}/mcp39f.toml; port ${MCP39F_PORT} (docker/README.md, 'An MCP39F511N host')."
         elif [ "${TCP_SERVICE}" = "1" ]; then
-            echo "MCP39F:    the service reads ${MCP39F_CONFIG} (MONITORING_MCP39F_CONFIG in ${TCP_SERVICE_ENV}); CLI runs take --driver mcp39f --driver-config ${MCP39F_CONFIG}."
+            echo "MCP39F:    the service reads ${MCP39F_CONFIG} (MONITORING_MCP39F_CONFIG in ${TCP_SERVICE_ENV}); CLI runs take: --driver mcp39f --driver-config $(printf '%q' "${MCP39F_CONFIG}")"
         else
             echo "MCP39F:    write its TOML (mcp39f/examples/mcp39f.example.toml); run with --driver mcp39f --driver-config <toml>, and for the TCP service set MONITORING_MCP39F_CONFIG=<toml> in ${TCP_SERVICE_ENV}."
         fi

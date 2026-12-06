@@ -4417,12 +4417,12 @@ class TestHostUnitsNextSteps:
     @pytest.mark.parametrize("active", ["0", "1", "2"])
     def test_a_host_install_gives_the_host_units_status(self, active):
         assert next_steps(**self.DOCKER, BOARD="cm4", HOST_UNITS_ACTIVE=active) == [
-            "Check it:  docker compose -f /opt/monitoring-docker/docker-compose.yml ps",
+            "Check it:  docker compose -p monitoring ps",
             "Logs:      docker logs -f monitoring-service", HOST_PTP_STEP, SLAVE_LINE]
 
     def test_on_a_cm5_before_its_note(self):
         assert next_steps(**self.DOCKER, BOARD="cm5", HOST_UNITS_ACTIVE="0") == [
-            "Check it:  docker compose -f /opt/monitoring-docker/docker-compose.yml ps",
+            "Check it:  docker compose -p monitoring ps",
             "Logs:      docker logs -f monitoring-service", HOST_PTP_STEP, SLAVE_LINE,
             *CM5_NOTE_STEPS]
 
@@ -4430,7 +4430,7 @@ class TestHostUnitsNextSteps:
         steps = next_steps(**{**self.DOCKER, "DRIVERS": "ppk2,adecwatts", "DOCKER_DIR": "/srv/mon-test",
                               "CONTAINER_NAME": "mon-test"}, BOARD="cm4", HOST_UNITS_ACTIVE="0",
                            **MV2_ANSWERS)
-        assert steps[:3] == ["Check it:  docker compose -f /srv/mon-test/docker-compose.yml ps",
+        assert steps[:3] == ["Check it:  docker compose -p monitoring ps",
                              "Logs:      docker logs -f mon-test", HOST_PTP_STEP]
         assert steps.count(HOST_PTP_STEP) == 1
         assert steps[3].startswith("Adecwatts: TOML "), steps
@@ -4451,7 +4451,7 @@ class TestHostUnitsNextSteps:
                     if line.startswith("Host PTP:") or "systemctl status ptp4l" in line], steps
         if answers["TARGET"] == "docker" and answers["PTP_STACK"] == "host":
             assert steps == [
-                "Check it:  docker compose -f /opt/monitoring-docker/docker-compose.yml ps",
+                "Check it:  docker compose -p monitoring ps",
                 "Logs:      docker logs -f monitoring-service", SLAVE_LINE]
 
 
@@ -4985,7 +4985,7 @@ class TestHostUnitsInstall:
         assert (output.count("output of install.sh"), output.count("output of install-docker.sh")) == (
             1, 1)
         assert output.index("output of install.sh") < output.index("output of install-docker.sh")
-        steps = [f"Check it:  docker compose -f {host.docker_dir}/docker-compose.yml ps",
+        steps = ["Check it:  docker compose -p monitoring ps",
                  "Logs:      docker logs -f monitoring-service", HOST_PTP_STEP, SLAVE_LINE,
                  *(CM5_NOTE_STEPS if model == CM5 else [])]
         assert run.screens[-1]["text"] == (
@@ -5085,7 +5085,7 @@ class TestHostUnitsInstall:
         # The last screen: the host units' line right after the Docker lines,
         # before the MV2's.
         last = run.screens[-1]["text"].splitlines()
-        assert last[2:5] == [f"Check it:  docker compose -f {host.docker_dir}/docker-compose.yml ps",
+        assert last[2:5] == ["Check it:  docker compose -p monitoring ps",
                              "Logs:      docker logs -f monitoring-service", HOST_PTP_STEP]
         assert last[5].startswith("Adecwatts: TOML "), last
         assert last.count(HOST_PTP_STEP) == 1
@@ -5111,7 +5111,7 @@ class TestHostUnitsInstall:
         _, second = host.installer_run_of("install-docker.sh")
         assert {name: second.get(name) for name in settings} == settings
         steps = run.screens[-1]["text"].splitlines()
-        assert steps[2:5] == ["Check it:  docker compose -f /srv/mon-test/docker-compose.yml ps",
+        assert steps[2:5] == ["Check it:  docker compose -p mon-project ps",
                               "Logs:      docker logs -f mon-test", HOST_PTP_STEP]
 
     @pytest.mark.parametrize(("state", "target", "stack", "installer"), [
@@ -5138,7 +5138,7 @@ class TestHostUnitsInstall:
         assert log_commands(host) == commands
         if state == "all-active":
             assert last.splitlines()[2:] == [
-                f"Check it:  docker compose -f {host.docker_dir}/docker-compose.yml ps",
+                "Check it:  docker compose -p monitoring ps",
                 "Logs:      docker logs -f monitoring-service", SLAVE_LINE, "",
                 f"Log: {host.log_file}"]
 
@@ -6978,7 +6978,8 @@ class TestRecordedDockerRuns:
             assert environment["MONITORING_DOCKER_DIR"] == str(host.docker_dir)
             assert "ADECWATTS_PORT" not in environment
             last = run.screens[-1]["text"].split("\n")
-            assert f"Check it:  docker compose -f {host.docker_dir}/docker-compose.yml ps" in last
+            # The project's containers, pasteable (amendment 4, commit 7).
+            assert f"Check it:  docker compose -p {values['Compose project']} ps" in last
             assert [line for line in last if line.startswith("Logs:")] == [
                 f"Logs:      docker logs -f {values['Container']}"]
             if before is not None:
@@ -9849,12 +9850,14 @@ class TestMcp39fRuns:
         elif tcp:
             summary = [*([f"Adecwatts:    TOML {mv2_toml}, read by the TCP service"] if mv2 else []),
                        f"MCP39F:       TOML {toml}, read by the TCP service"]
+            # A pasteable end: printf %q, no period (amendment 4, commit 7).
+            q_mv2, q_toml = printf_q([str(mv2_toml), str(toml)])
             last = [*([f"Adecwatts: the service reads {mv2_toml} (MONITORING_ADECWATTS_CONFIG in "
-                       "/etc/default/monitoring-service); CLI runs take --driver adecwatts "
-                       f"--driver-config {mv2_toml}."] if mv2 else []),
+                       "/etc/default/monitoring-service); CLI runs take: --driver adecwatts "
+                       f"--driver-config {q_mv2}"] if mv2 else []),
                     f"MCP39F:    the service reads {toml} (MONITORING_MCP39F_CONFIG in "
-                    "/etc/default/monitoring-service); CLI runs take --driver mcp39f "
-                    f"--driver-config {toml}."]
+                    "/etc/default/monitoring-service); CLI runs take: --driver mcp39f "
+                    f"--driver-config {q_toml}"]
         else:
             summary = []
             last = [*([TestNextSteps.BARE_LINE] if mv2 else []),
@@ -11165,4 +11168,122 @@ class TestEnvReadAsCompose:
         choices, default = probed_stacks(host, "docker", "ppk2")
         assert "none" in choices and "container" in choices
         assert default == stack
+        assert_nothing_changed(host, before)
+
+
+def pasted_words(text: str) -> list[str]:
+    """``text`` pasted into bash as a command's arguments: the words it gets."""
+    result = subprocess.run(["bash", "-c", f'printf "%s\\0" {text}'], capture_output=True,
+                            text=True, timeout=TIMEOUT, check=True)
+    return result.stdout.split("\0")[:-1]
+
+
+class TestPasteableLastScreen:
+    """ADR 0019 amendment 4, commit 7: the last screen's command-like hints paste as
+    they read: ``docker compose -p <project> ps`` (no compose file), ``docker logs -f``
+    and the bare-metal ``--driver-config <toml>`` with each value printf %q, the
+    bare-metal lines ending with the path (no period); the descriptive lines kept."""
+
+    DOCKER = {"TARGET": "docker", "DRIVERS": "ppk2", "BOARD": "pi4", "PTP_STACK": "none",
+              "DOCKER_DIR": "/srv/mon-test"}
+
+    @pytest.mark.parametrize(("project", "container"), [
+        ("monitoring", "monitoring-service"), ("mon-project", "mon-test"),
+        ("my project", "my container"), ("p$x", "c'x")])
+    def test_docker_check_and_log_lines(self, project, container):
+        steps = next_steps(**self.DOCKER, PROJECT_NAME=project, CONTAINER_NAME=container)
+        q_project, q_container = printf_q([project, container])
+        assert steps[:2] == [f"Check it:  docker compose -p {q_project} ps",
+                             f"Logs:      docker logs -f {q_container}"]
+        assert pasted_words(steps[0].removeprefix("Check it:  ")) == [
+            "docker", "compose", "-p", project, "ps"]
+        assert pasted_words(steps[1].removeprefix("Logs:      ")) == [
+            "docker", "logs", "-f", container]
+        assert not [line for line in steps if "docker-compose.yml" in line], steps
+
+    @pytest.mark.parametrize("container", ["monitoring-service", "my container"])
+    def test_the_ptp_container_s_log_line(self, container):
+        steps = next_steps(**{**self.DOCKER, "PTP_STACK": "ptp-container"},
+                           PROJECT_NAME="monitoring", CONTAINER_NAME=container)
+        (line,) = [line for line in steps if line.startswith("PTP:")]
+        assert line == f"PTP:       docker logs -f {printf_q([container + '-ptp'])[0]}"
+        assert pasted_words(line.removeprefix("PTP:       ")) == [
+            "docker", "logs", "-f", f"{container}-ptp"]
+
+    @pytest.mark.parametrize("toml", ["/srv/my mv2/bench.toml", "/srv/plain/bench.toml",
+                                      "/srv/a'b/c$d.toml"])
+    def test_bare_metal_lines_with_the_tcp_unit(self, toml):
+        answers = {"TARGET": "bare-metal", "PTP_STACK": "host", "BOARD": "cm4",
+                   "TCP_SERVICE": "1", "DRIVERS": "adecwatts,mcp39f", "MV2_CONFIG": toml,
+                   "MCP39F_CONFIG": toml.replace("bench", "meter")}
+        steps = next_steps(**answers)
+        quoted = printf_q([toml, answers["MCP39F_CONFIG"]])
+        assert record_lines("\n".join(steps)) == [
+            f"Adecwatts: the service reads {toml} (MONITORING_ADECWATTS_CONFIG in "
+            "/etc/default/monitoring-service); CLI runs take: --driver adecwatts "
+            f"--driver-config {quoted[0]}",
+            f"MCP39F:    the service reads {answers['MCP39F_CONFIG']} (MONITORING_MCP39F_CONFIG in "
+            "/etc/default/monitoring-service); CLI runs take: --driver mcp39f "
+            f"--driver-config {quoted[1]}"]
+        for line, driver, path in zip(record_lines("\n".join(steps)), ("adecwatts", "mcp39f"),
+                                      (toml, answers["MCP39F_CONFIG"]), strict=True):
+            assert pasted_words(line.split("CLI runs take: ", 1)[1]) == [
+                "--driver", driver, "--driver-config", path]
+
+    def test_a_real_docker_run_s_last_screen(self, host):
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"),
+                               menu("ptp-container"), yes(), text("mon-image"), text("mon-test"),
+                               text("mon-project"), text("/srv/mon-test"), text("127.0.0.1:9100"),
+                               text("127.0.0.1:9101"), yes()], as_root=True)
+        assert run.returncode == 0, run.stderr
+        last = run.screens[-1]["text"].split("\n")
+        assert [line for line in last if line.startswith(("Check it:", "Logs:", "PTP:"))] == [
+            "Check it:  docker compose -p mon-project ps", "Logs:      docker logs -f mon-test",
+            "PTP:       docker logs -f mon-test-ptp"]
+
+
+class TestDataEndpointPrefill:
+    """ADR 0019 amendment 4, commit 7: the data endpoint's initial value follows the
+    control IP with the current data port while the data endpoint is valid; when it
+    is refused, the port is 9001: after the control IP when the data IP follows it,
+    after its own host when that host is independent. A Pi 4B, a .env in place."""
+
+    @pytest.mark.parametrize(("control", "data", "expected", "refused"), [
+        # Following the control IP (same recorded host).
+        ("127.0.0.1:9100", "127.0.0.1:9101", "192.0.2.5:9101", False),
+        ("127.0.0.1:9100", "127.0.0.1:node", "192.0.2.5:9001", True),
+        ("127.0.0.1:9100", "127.0.0.1:0", "192.0.2.5:9001", True),
+        # Independent (the hosts differ): its own host kept.
+        ("0.0.0.0:9000", "node:node", "node:9001", True),
+        ("0.0.0.0:9000", "node:99999999999999999999", "node:9001", True),
+        ("0.0.0.0:9000", "10.0.0.7:9555", "10.0.0.7:9555", False),
+    ], ids=["valid-follows", "refused-follows", "zero-follows", "refused-independent",
+            "oversized-independent", "valid-independent"])
+    def test_under_change(self, host, control, data, expected, refused):
+        host.model(PI4B)
+        values = {**RECORDED, "Control endpoint": control, "Data endpoint": data}
+        before = recorded_deployment(host, values)
+        run = run_setup(host, [*TO_NAMES, yes(), text("rec-image"), text("rec-container"),
+                               text("rec-project"), text(str(host.docker_dir)),
+                               text("192.0.2.5:9200"), text("192.0.2.5:9201"), yes()])
+        assert run.returncode == 0, run.stderr
+        assert screens_named(run, "names")[0]["text"] == names_text(
+            host.docker_dir, values, ("Data endpoint",) if refused else ())
+        inits = [screen["init"] for screen in screens_named(run, "input")]
+        assert inits[4:] == [control, expected]
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize(("data", "expected"), [
+        ("127.0.0.1:node", "127.0.0.1:9001"), ("node:node", "node:9001"),
+        ("127.0.0.1:9101", "127.0.0.1:9101")])
+    def test_the_bare_metal_tcp_unit(self, host, data, expected):
+        # The recorded endpoints prefill the TCP unit's; the control taken as
+        # shown, then the data prefill.
+        host.model(PI4B)
+        before = recorded_deployment(host, {**RECORDED, "Data endpoint": data})
+        run = run_setup(host, [yes(), yes(), menu("bare-metal"), checklist("ppk2"), yes(),
+                               text("127.0.0.1:9100"), text("127.0.0.1:9101"), yes()])
+        assert run.returncode == 0, run.stderr
+        assert [screen["init"] for screen in screens_named(run, "input")] == [
+            "127.0.0.1:9100", expected]
         assert_nothing_changed(host, before)
