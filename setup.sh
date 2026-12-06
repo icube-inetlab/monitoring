@@ -1314,6 +1314,22 @@ save_mv2_template() {
     save_template adecwatts "$1"
 }
 
+# Whether the file $1 lies in INSTALL_DIR, which an archive install replaces:
+# the file itself, its links resolved, or the name given, its directory's
+# links resolved (a link in the tree is deleted with it, wherever it points).
+inside_install_dir() {
+    local real named tree path
+    real="$(realpath -e -- "$1" 2>/dev/null)" || return 1
+    named="$(realpath -m -- "$(dirname -- "$1")")/$(basename -- "$1")"
+    tree="$(realpath -m -- "${INSTALL_DIR}")"
+    for path in "${real}" "${named}"; do
+        case "${path}" in
+            "${tree}"|"${tree}"/*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
 # A records driver's TOML (ADR 0021 A1, ADR 0023): install-docker.sh deploys it
 # beside its manifest as <driver>.toml, the bare-metal TCP unit reads it. $1 the
 # driver, $2 the variable that takes it, $3 the action menu's text, $4 the
@@ -1365,6 +1381,12 @@ ask_records_toml() {
         elif [ "${TARGET}" = "bare-metal" ] && [[ "${path}" == *\\* || "${path}" == *$'\n'* ]]; then
             # install.sh refuses it: /etc/default/monitoring-service would alter it.
             ui_msg "${value}: a newline or a backslash cannot go into ${TCP_SERVICE_ENV}, which the TCP unit reads." || true
+        elif [ "${TARGET}" = "bare-metal" ] && [[ "${path}" == *" " || "${path}" == *$'\t' ]]; then
+            # install.sh refuses it too: systemd strips the blanks ending a value.
+            ui_msg "${value}: a path ending with a space or a tab cannot go into ${TCP_SERVICE_ENV}, which the TCP unit reads." || true
+        elif [ "${TARGET}" = "bare-metal" ] && [ -n "${ARCHIVE}" ] && inside_install_dir "${path}"; then
+            # install.sh refuses it too: the archive install deletes it.
+            ui_msg "${value}: inside ${INSTALL_DIR}, which the archive install replaces: keep the TOML outside it." || true
         elif [ -n "${copy}" ]; then
             ui_msg "${value}: this is the deployment's copy (${copy}), which the install replaces: give the original or a copy elsewhere." || true
         else

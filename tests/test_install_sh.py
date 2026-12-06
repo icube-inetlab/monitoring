@@ -2466,3 +2466,372 @@ def test_failed_testptp_build_stops_before_dependent_units(tmp_path, guarded):
     assert commands[-1] == "install_testptp failed"
     assert not any(command.startswith(("install_ptp_client_services", "install_service"))
                    for command in commands)
+
+
+# The records drivers' TOMLs the TCP unit would lose or systemd would alter
+# (ADR 0019 amendment 4): {} the variable, then the unit's environment file;
+# the variable, its value (made absolute), then the install directory.
+BLANK_END = "[ERROR] {} cannot end with a space or a tab ({} would alter it)."
+INSIDE = ("[ERROR] {}={} is inside {}, which the archive install replaces: keep the TOML "
+          "outside it.")
+RECORDS_VARS = {"adecwatts": (ADECWATTS_VAR, TOML), "mcp39f": (MCP39F_VAR, MCP39F_TOML)}
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestRecordsTomlEdges:
+    """A records driver's TOML ending with a blank, or inside the tree an archive replaces (amendment 4).
+
+    MONITORING_ADECWATTS_CONFIG / MONITORING_MCP39F_CONFIG, made absolute as
+    before: ending with a space or a tab, refused (systemd strips the blanks
+    ending an EnvironmentFile value), right after the newline/backslash check;
+    with an archive (--archive, ARCHIVE), a TOML whose real path is inside the
+    install directory (resolved; .venv, .python and bin included) refused
+    after the readable check, the archive install deleting it. Without an
+    archive it is accepted, as before. Both before require_root and any
+    change; the MV2's variable still checked first. Each test runs a copy of
+    install.sh, every call that would change the host stubbed.
+    """
+
+    @pytest.fixture(autouse=True)
+    def copied_installer(self, tmp_path, monkeypatch):
+        copied = tmp_path / "install.sh"
+        shutil.copyfile(INSTALL_SH, copied)
+        monkeypatch.setitem(globals(), "INSTALL_SH", copied)
+
+    @staticmethod
+    def _archive(tmp_path: Path) -> Path:
+        """An archive of a project tree holding the ppk2 and both records drivers."""
+        source = tmp_path / "source"
+        _tree(source / "monitoring")
+        for driver in ("adecwatts", "mcp39f"):
+            (source / "monitoring" / driver).mkdir()
+            (source / "monitoring" / driver / "__init__.py").write_text("# driver\n")
+        return _pack(source, tmp_path / "m.tar.gz")
+
+    @staticmethod
+    def _expected(driver: str, value: str) -> list[str]:
+        """The unit's settings once installed: the endpoints, then the TOML's line."""
+        return [*NEW_ENDPOINTS, f"{RECORDS_VARS[driver][0]}={value}"]
+
+    # ---- a value ending with a blank
+
+    ENDINGS = [" ", "\t", "  ", " \t", "\t "]
+    ENDING_IDS = ["space", "tab", "spaces", "space-tab", "tab-space"]
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize("form", ["absolute", "relative"])
+    @pytest.mark.parametrize("ending", ENDINGS, ids=ENDING_IDS)
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_a_value_ending_with_a_blank_is_refused(self, tmp_path, driver, ending, form, root):
+        # A readable file of that very name, and its twin without the blanks.
+        var, toml = RECORDS_VARS[driver]
+        start = _start(tmp_path)
+        where = tmp_path / "files" if form == "absolute" else start
+        where.mkdir(exist_ok=True)
+        (where / f"bench.toml{ending}").write_text(toml)
+        (where / "bench.toml").write_text(toml)
+        value = str(where / f"bench.toml{ending}") if form == "absolute" else f"bench.toml{ending}"
+        run = _tcp_main(tmp_path, ["--tcp-service"],
+                        {"DRIVERS": f"ppk2,{driver}", **ENDPOINTS, var: value},
+                        earlier=EARLIER_BOTH, cwd=start, root=root)
+        TestMcp39fConfig._refused(run, EARLIER_BOTH, BLANK_END.format(var, run.env_file))
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize(("kind", "expected"), [
+        ("backslash-then-blank", "character"), ("newline-then-blank", "character"),
+        ("missing-with-a-blank", "blank"), ("directory-with-a-blank", "blank"),
+        ("without-the-unit", "no-unit"), ("without-the-driver", "no-driver"),
+    ])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_its_place_among_the_refusals(self, tmp_path, driver, kind, expected, root):
+        # Right after the newline/backslash check, before the readable one;
+        # the unit and the driver checked first, as before.
+        var, toml = RECORDS_VARS[driver]
+        files = tmp_path / "files"
+        files.mkdir()
+        name = {"backslash-then-blank": "mcp\\bench.toml ", "newline-then-blank": "mcp\nbench.toml\t",
+                "missing-with-a-blank": None, "directory-with-a-blank": "bench.d "}.get(
+                    kind, "bench.toml ")
+        if name is None:
+            value = str(files / "missing.toml ")
+        elif kind == "directory-with-a-blank":
+            (files / name).mkdir()
+            value = str(files / name)
+        else:
+            (files / name).write_text(toml)
+            value = str(files / name)
+        args = [] if kind == "without-the-unit" else ["--tcp-service"]
+        drivers = "ppk2" if kind == "without-the-driver" else f"ppk2,{driver}"
+        run = _tcp_main(tmp_path, args, {"DRIVERS": drivers, **ENDPOINTS, var: value},
+                        earlier=EARLIER_BOTH, root=root)
+        mv2 = driver == "adecwatts"
+        error = {"character": (MV2_CHARACTER if mv2 else MCP39F_CHARACTER).format(run.env_file),
+                 "blank": BLANK_END.format(var, run.env_file),
+                 "no-unit": MV2_NO_UNIT if mv2 else MCP39F_NO_UNIT,
+                 "no-driver": (MV2_NO_DRIVER if mv2 else MCP39F_NO_DRIVER).format(drivers)}[expected]
+        TestMcp39fConfig._refused(run, EARLIER_BOTH, error)
+
+    @pytest.mark.parametrize(("mv2", "mcp39f", "expected"), [
+        ("blank", "blank", "mv2-blank"), ("blank", "missing", "mv2-blank"),
+        ("file", "blank", "mcp39f-blank"), ("missing", "blank", "mv2-unreadable"),
+        ("empty", "blank", "mcp39f-blank"), ("blank", "empty", "mv2-blank"),
+    ], ids=["both-blank", "mv2-blank-mcp39f-missing", "mcp39f-blank", "mv2-missing-mcp39f-blank",
+            "mv2-empty-mcp39f-blank", "mv2-blank-mcp39f-empty"])
+    def test_the_mv2_s_variable_is_still_checked_first(self, tmp_path, mv2, mcp39f, expected):
+        files = tmp_path / "files"
+        files.mkdir()
+        values = {}
+        for driver, state in (("adecwatts", mv2), ("mcp39f", mcp39f)):
+            name = f"{driver}.toml"
+            if state == "empty":
+                values[driver] = ""
+                continue
+            if state == "blank":
+                name += " "
+            if state != "missing":
+                (files / name).write_text(RECORDS_VARS[driver][1])
+            values[driver] = str(files / name)
+        run = _tcp_main(tmp_path, ["--tcp-service"],
+                        {"DRIVERS": "adecwatts,mcp39f", **ENDPOINTS,
+                         ADECWATTS_VAR: values["adecwatts"], MCP39F_VAR: values["mcp39f"]},
+                        earlier=EARLIER_BOTH, root=False)
+        error = {"mv2-blank": BLANK_END.format(ADECWATTS_VAR, run.env_file),
+                 "mcp39f-blank": BLANK_END.format(MCP39F_VAR, run.env_file),
+                 "mv2-unreadable": MV2_UNREADABLE.format(values["adecwatts"])}[expected]
+        TestMcp39fConfig._refused(run, EARLIER_BOTH, error)
+
+    @pytest.mark.parametrize("place", ["space-before-the-suffix", "tab-before-the-suffix",
+                                       "directory-ending-with-a-space", "leading-space",
+                                       "start-directory-ending-with-a-space",
+                                       "ending-with-an-em-space"])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    @pytest.mark.parametrize("locale", ["C", "C.UTF-8", "fr_FR.UTF-8"])
+    def test_blanks_elsewhere_in_the_path_are_written(self, tmp_path, driver, place, locale):
+        # Only the value's end counts (once made absolute: a start directory
+        # ending with a space ends no value), and only a space or a tab there
+        # (U+2003, an em space, is no blank systemd strips).
+        var, toml = RECORDS_VARS[driver]
+        start = _start(tmp_path, "start " if place == "start-directory-ending-with-a-space"
+                       else "start")
+        relative = {"space-before-the-suffix": "bench .toml", "tab-before-the-suffix": "bench\t.toml",
+                    "directory-ending-with-a-space": "conf /bench.toml",
+                    "leading-space": " bench.toml",
+                    "start-directory-ending-with-a-space": "bench.toml",
+                    "ending-with-an-em-space": "bench.toml" + chr(0x2003)}[place]
+        (start / relative).parent.mkdir(exist_ok=True)
+        (start / relative).write_text(toml)
+        value = relative if place == "start-directory-ending-with-a-space" else str(start / relative)
+        run = _tcp_main(tmp_path, ["--tcp-service"],
+                        {"DRIVERS": f"ppk2,{driver}", **ENDPOINTS, var: value, "LC_ALL": locale},
+                        earlier=None, cwd=start)
+        assert TestMcp39fConfig._installed(run) == self._expected(driver, str(start / relative))
+
+    # ---- inside the install directory, with an archive
+
+    def _inside(self, tmp_path: Path, place: str, driver: str) -> tuple[str, str, Path]:
+        """A TOML at ``place`` in or through the install directory tmp_path/opt
+        (made ahead of _tcp_main, which keeps it); the value, the value as the
+        refusal shows it (absolute), and the directory to start in."""
+        opt = tmp_path / "opt"
+        toml = RECORDS_VARS[driver][1]
+        start = _start(tmp_path)
+        if place == "install-dir-a-link":
+            real = tmp_path / "opt-real"
+            real.mkdir()
+            opt.symlink_to(real)
+            (real / "bench.toml").write_text(toml)
+            return str(real / "bench.toml"), str(real / "bench.toml"), start
+        if place.startswith("link-in-it-to-outside-"):
+            # (test-hardener) The given path names a link in the tree pointing
+            # outside, reached through a link to the tree's directory: given
+            # through the install directory itself, a link, or through another
+            # link to it. Only the name's directory, resolved, says "inside".
+            outside = tmp_path / "files"
+            outside.mkdir()
+            (outside / "bench.toml").write_text(toml)
+            if place == "link-in-it-to-outside-install-dir-a-link":
+                real = tmp_path / "opt-real"
+                real.mkdir()
+                opt.symlink_to(real)
+                (real / "current.toml").symlink_to(outside / "bench.toml")
+                return str(opt / "current.toml"), str(opt / "current.toml"), start
+            opt.mkdir()
+            (opt / "current.toml").symlink_to(outside / "bench.toml")
+            (tmp_path / "tree").symlink_to(opt)
+            value = str(tmp_path / "tree" / "current.toml")
+            return value, value, start
+        opt.mkdir()
+        relative = {"top": "bench.toml", "venv": ".venv/bench.toml", "python": ".python/x.toml",
+                    "bin": "bin/bench.toml", "deep": "conf/sub/bench.toml",
+                    "link-into-it": "bench.toml", "through-a-linked-directory": "conf/bench.toml",
+                    "dot-dot": "bench.toml", "relative-from-inside": ".venv/bench.toml",
+                    "link-in-it-to-outside": "current.toml"}[place]
+        (opt / relative).parent.mkdir(parents=True, exist_ok=True)
+        (opt / relative).write_text(toml)
+        value = str(opt / relative)
+        if place == "link-in-it-to-outside":
+            # The given path is in the tree (the archive deletes the link),
+            # its target outside.
+            outside = tmp_path / "files"
+            outside.mkdir()
+            (outside / "bench.toml").write_text(toml)
+            (opt / relative).unlink()
+            (opt / relative).symlink_to(outside / "bench.toml")
+        elif place == "link-into-it":
+            links = tmp_path / "etc-monitoring"
+            links.mkdir()
+            (links / "bench.toml").symlink_to(opt / relative)
+            value = str(links / "bench.toml")
+        elif place == "through-a-linked-directory":
+            (tmp_path / "tree").symlink_to(opt)
+            value = str(tmp_path / "tree" / relative)
+        elif place == "dot-dot":
+            value = f"{start}/../opt/{relative}"
+        elif place == "relative-from-inside":
+            return "bench.toml", value, opt / ".venv"
+        return value, value, start
+
+    INSIDE_PLACES = ["top", "venv", "python", "bin", "deep", "link-into-it",
+                     "through-a-linked-directory", "dot-dot", "relative-from-inside",
+                     "install-dir-a-link", "link-in-it-to-outside",
+                     "link-in-it-to-outside-install-dir-a-link",
+                     "link-in-it-to-outside-through-a-linked-directory"]
+    ARCHIVE_HOW = ["option", "variable"]
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize("how", ARCHIVE_HOW)
+    @pytest.mark.parametrize("place", INSIDE_PLACES)
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_inside_the_install_directory_with_an_archive_is_refused(self, tmp_path, driver,
+                                                                    place, how, root):
+        var, _ = RECORDS_VARS[driver]
+        value, shown, start = self._inside(tmp_path, place, driver)
+        archive = self._archive(tmp_path)
+        args = ["--tcp-service", *(["--archive", str(archive)] if how == "option" else [])]
+        env = {"DRIVERS": f"ppk2,{driver}", **ENDPOINTS, var: value,
+               **({"ARCHIVE": str(archive)} if how == "variable" else {})}
+        run = _tcp_main(tmp_path, args, env, earlier=EARLIER_BOTH, cwd=start, root=root)
+        TestMcp39fConfig._refused(run, EARLIER_BOTH, INSIDE.format(var, shown, tmp_path / "opt"))
+        # The TOML and the tree as they were: no archive unpacked over them.
+        assert Path(shown).read_text() == RECORDS_VARS[driver][1]
+        assert not (tmp_path / "opt" / "monitor.py").exists()
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize("how", ARCHIVE_HOW)
+    @pytest.mark.parametrize("url", ["https://127.0.0.1:9/monitoring.tar.gz",
+                                     "http://127.0.0.1:9/monitoring.zip"], ids=["https", "http"])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_inside_with_an_archive_url_is_refused_before_the_download(self, tmp_path, driver,
+                                                                      url, how, root):
+        # (test-hardener) An http(s) archive replaces the tree as a file does:
+        # refused before any change, curl never called (the stubbed curl
+        # would log it), whatever the archive's form.
+        var, _ = RECORDS_VARS[driver]
+        value, shown, start = self._inside(tmp_path, "venv", driver)
+        args = ["--tcp-service", *(["--archive", url] if how == "option" else [])]
+        env = {"DRIVERS": f"ppk2,{driver}", **ENDPOINTS, var: value,
+               **({"ARCHIVE": url} if how == "variable" else {})}
+        run = _tcp_main(tmp_path, args, env, earlier=EARLIER_BOTH, cwd=start, root=root)
+        TestMcp39fConfig._refused(run, EARLIER_BOTH, INSIDE.format(var, shown, tmp_path / "opt"))
+
+    @pytest.mark.parametrize("archive", ["none", "set-but-empty"])
+    @pytest.mark.parametrize("place", ["top", "venv", "link-into-it", "relative-from-inside",
+                                       "link-in-it-to-outside",
+                                       "link-in-it-to-outside-install-dir-a-link",
+                                       "link-in-it-to-outside-through-a-linked-directory"])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_inside_the_install_directory_without_an_archive_is_written(self, tmp_path, driver,
+                                                                       place, archive):
+        # A clone or a git update leaves the file in place: accepted as before.
+        var, _ = RECORDS_VARS[driver]
+        value, shown, start = self._inside(tmp_path, place, driver)
+        env = {"DRIVERS": f"ppk2,{driver}", **ENDPOINTS, var: value,
+               **({"ARCHIVE": ""} if archive == "set-but-empty" else {})}
+        run = _tcp_main(tmp_path, ["--tcp-service"], env, earlier=None, cwd=start)
+        # The value as given, made absolute when relative (a link not resolved).
+        assert TestMcp39fConfig._installed(run) == self._expected(driver, shown)
+        assert ["git", "clone", REPO_URL, str(tmp_path / "opt")] in run.calls, run.calls
+
+    @pytest.mark.parametrize("place", ["files", "sibling-with-its-name-as-prefix",
+                                       "sibling-with-a-suffix", "its-parent"])
+    @pytest.mark.parametrize("how", ARCHIVE_HOW)
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_outside_the_install_directory_with_an_archive_is_written(self, tmp_path, driver,
+                                                                      how, place):
+        # The archive installed (the control that it ran), the TOML's line
+        # written: a directory whose name starts with the install
+        # directory's is not inside it.
+        var, toml = RECORDS_VARS[driver]
+        where = {"files": tmp_path / "files", "sibling-with-its-name-as-prefix": tmp_path / "opt2",
+                 "sibling-with-a-suffix": tmp_path / "opt.d", "its-parent": tmp_path}[place]
+        where.mkdir(exist_ok=True)
+        (where / "bench.toml").write_text(toml)
+        archive = self._archive(tmp_path)
+        args = ["--tcp-service", *(["--archive", str(archive)] if how == "option" else [])]
+        env = {"DRIVERS": f"ppk2,{driver}", **ENDPOINTS, var: str(where / "bench.toml"),
+               **({"ARCHIVE": str(archive)} if how == "variable" else {})}
+        run = _tcp_main(tmp_path, args, env, earlier=None)
+        assert TestMcp39fConfig._installed(run) == self._expected(driver, str(where / "bench.toml"))
+        assert (tmp_path / "opt" / "monitor.py").read_text() == "# monitor\n"
+        assert not [call for call in run.calls if call[0] == "git"], run.calls
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize(("kind", "expected"), [
+        ("missing", "unreadable"), ("directory", "unreadable"), ("blank", "blank"),
+        ("without-the-unit", "no-unit"),
+    ])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_inside_comes_after_the_other_checks(self, tmp_path, driver, kind, expected, root):
+        var, toml = RECORDS_VARS[driver]
+        opt = tmp_path / "opt"
+        opt.mkdir()
+        if kind == "missing":
+            value = str(opt / "missing.toml")
+        elif kind == "directory":
+            (opt / "bench.d").mkdir()
+            value = str(opt / "bench.d")
+        else:
+            name = "bench.toml " if kind == "blank" else "bench.toml"
+            (opt / name).write_text(toml)
+            value = str(opt / name)
+        archive = self._archive(tmp_path)
+        args = [*([] if kind == "without-the-unit" else ["--tcp-service"]), "--archive",
+                str(archive)]
+        run = _tcp_main(tmp_path, args, {"DRIVERS": f"ppk2,{driver}", **ENDPOINTS, var: value},
+                        earlier=EARLIER_BOTH, root=root)
+        mv2 = driver == "adecwatts"
+        error = {"unreadable": (MV2_UNREADABLE if mv2 else MCP39F_UNREADABLE).format(value),
+                 "blank": BLANK_END.format(var, run.env_file),
+                 "no-unit": MV2_NO_UNIT if mv2 else MCP39F_NO_UNIT}[expected]
+        TestMcp39fConfig._refused(run, EARLIER_BOTH, error)
+
+    @pytest.mark.parametrize(("mv2", "mcp39f", "expected"), [
+        ("inside", "missing", "mv2-inside"), ("inside", "inside", "mv2-inside"),
+        ("outside", "inside", "mcp39f-inside"), ("missing", "inside", "mv2-unreadable"),
+        ("empty", "inside", "mcp39f-inside"),
+    ], ids=["mv2-inside-mcp39f-missing", "both-inside", "mcp39f-inside", "mv2-missing-mcp39f-inside",
+            "mv2-empty-mcp39f-inside"])
+    def test_inside_the_mv2_s_variable_is_still_checked_first(self, tmp_path, mv2, mcp39f,
+                                                              expected):
+        opt = tmp_path / "opt"
+        opt.mkdir()
+        (tmp_path / "files").mkdir()
+        values = {}
+        for driver, state in (("adecwatts", mv2), ("mcp39f", mcp39f)):
+            where = {"inside": opt, "outside": tmp_path / "files", "missing": tmp_path / "files",
+                     "empty": None}[state]
+            if where is None:
+                values[driver] = ""
+                continue
+            if state != "missing":
+                (where / f"{driver}.toml").write_text(RECORDS_VARS[driver][1])
+            values[driver] = str(where / f"{driver}.toml")
+        archive = self._archive(tmp_path)
+        run = _tcp_main(tmp_path, ["--tcp-service", "--archive", str(archive)],
+                        {"DRIVERS": "adecwatts,mcp39f", **ENDPOINTS,
+                         ADECWATTS_VAR: values["adecwatts"], MCP39F_VAR: values["mcp39f"]},
+                        earlier=EARLIER_BOTH, root=False)
+        error = {"mv2-inside": INSIDE.format(ADECWATTS_VAR, values["adecwatts"], opt),
+                 "mcp39f-inside": INSIDE.format(MCP39F_VAR, values["mcp39f"], opt),
+                 "mv2-unreadable": MV2_UNREADABLE.format(values["adecwatts"])}[expected]
+        TestMcp39fConfig._refused(run, EARLIER_BOTH, error)

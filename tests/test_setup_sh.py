@@ -11287,3 +11287,180 @@ class TestDataEndpointPrefill:
         assert [screen["init"] for screen in screens_named(run, "input")] == [
             "127.0.0.1:9100", expected]
         assert_nothing_changed(host, before)
+
+
+# ADR 0019 amendment 4, commit 8 (setup.sh mirror of install.sh's refusals).
+BLANK_END_REFUSAL = ("{}: a path ending with a space or a tab cannot go into "
+                     "/etc/default/monitoring-service, which the TCP unit reads.")
+INSIDE_REFUSAL = "{}: inside {}, which the archive install replaces: keep the TOML outside it."
+# Per records driver: its TOML writer, its screens' names, its service variable.
+TOML_DRIVERS = {
+    "adecwatts": (lambda host, name: host.toml(name), "mv2_action", "mv2_config",
+                  "MONITORING_ADECWATTS_CONFIG"),
+    "mcp39f": (lambda host, name: mcp_toml(host, name), "mcp39f_action", "mcp39f_config",
+               "MONITORING_MCP39F_CONFIG"),
+}
+
+
+class TestTomlTheUnitWouldLose:
+    """ADR 0019 amendment 4, commit 8: on bare metal with the TCP unit, each records
+    driver's TOML screen refuses a path ending with a space or a tab (systemd strips
+    it from the unit's EnvironmentFile) and, with --archive, a TOML inside the
+    wizard's INSTALL_DIR (its real path, or a link there: the archive install
+    replaces the tree); each by its exact box, OK or Esc going back to the input.
+    Without --archive inside is accepted; on Docker neither applies. A Pi 4B."""
+
+    @staticmethod
+    def _run(host: Host, driver: str, bad: str, good: Path, *args: str, target="bare-metal",
+             refused: str | None = None):
+        write, action, config, _ = TOML_DRIVERS[driver]
+        docker = target == "docker"
+        port = []
+        if docker:
+            port = [menu(LINK_1)] if driver == "adecwatts" else [menu(MCP_1)]
+            if driver == "adecwatts":
+                host.serial(LINK_1, target="/dev/null")
+            else:
+                mcp_port(host, MCP_1, target="/dev/zero")
+        answers = [*to_mv2(target, driver), menu("existing"), text(bad),
+                   *([text(str(good))] if refused else []), *port, yes()]
+        run = run_setup(host, answers, "--dry-run", *args)
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*TO_MV2_NAMES[target], action, config,
+                              *(["msgbox", config] if refused else []),
+                              *([f"{driver.replace('adecwatts', 'mv2')}_port"] if docker else []),
+                              "summary"]
+        if refused:
+            (box,) = screens_named(run, "msgbox")
+            assert box["text"] == refused
+            assert screens_named(run, config)[1]["init"] == bad
+        return run
+
+    @pytest.mark.parametrize("msgbox", ["0", "255"], ids=["ok", "esc"])
+    @pytest.mark.parametrize("end", [" ", "\t", " \t"], ids=["space", "tab", "both"])
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_a_path_ending_with_a_blank_is_refused(self, host, driver, end, msgbox):
+        host.model(PI4B)
+        host.extra["STUB_MSGBOX_STATUS"] = msgbox
+        write = TOML_DRIVERS[driver][0]
+        bad, good = write(host, f"meter.toml{end}"), write(host, "good.toml")
+        run = self._run(host, driver, str(bad), good, refused=BLANK_END_REFUSAL.format(bad))
+        env, _ = printed_command(run.stdout)
+        assert f"{TOML_DRIVERS[driver][3]}={good}" in env
+        assert_nothing_changed(host)
+
+    @pytest.mark.parametrize("locale", [pytest.param(None, id="C"), *_locales()])
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_an_em_space_at_the_end_is_no_blank(self, host, driver, locale):
+        # Exactly space or tab: a name ending with U+2003 is taken, in every
+        # locale (a UTF-8 one's [[:blank:]] and [[:space:]] hold U+2003).
+        if locale:
+            host.extra.update({"LC_ALL": locale, "LANG": locale})
+        host.model(PI4B)
+        write = TOML_DRIVERS[driver][0]
+        toml = write(host, f"meter.toml{EM_SPACE}")
+        run = self._run(host, driver, str(toml), toml)
+        env, _ = printed_command(run.stdout)
+        assert f"{TOML_DRIVERS[driver][3]}={toml}" in env
+        assert_nothing_changed(host)
+
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_docker_takes_a_path_ending_with_a_blank(self, host, driver):
+        host.model(PI4B)
+        toml = TOML_DRIVERS[driver][0](host, "meter.toml ")
+        run = self._run(host, driver, str(toml), toml, target="docker")
+        env, _ = printed_command(run.stdout)
+        key = "ADECWATTS_CONFIG" if driver == "adecwatts" else "MCP39F_CONFIG"
+        assert f"{key}={toml}" in env
+        assert_nothing_changed(host)
+
+    @staticmethod
+    def _inside(host: Host, driver: str, kind: str) -> tuple[str, bool]:
+        """A TOML value of ``kind``, and whether it is inside INSTALL_DIR for the rule."""
+        write = TOML_DRIVERS[driver][0]
+        install = host.install_dir
+        install.mkdir(parents=True, exist_ok=True)
+        if kind == "inside":
+            return str(write(host, "opt/monitoring/meter.toml")), True
+        if kind == "venv":
+            return str(write(host, "opt/monitoring/.venv/etc/meter.toml")), True
+        if kind == "bin":
+            return str(write(host, "opt/monitoring/bin/meter.toml")), True
+        if kind == "link-to-inside":
+            target = write(host, "opt/monitoring/meter.toml")
+            (host.root / "elsewhere.toml").symlink_to(target)
+            return str(host.root / "elsewhere.toml"), True
+        if kind == "link-inside-to-outside":
+            target = write(host, "keep/meter.toml")
+            (install / "meter.toml").symlink_to(target)
+            return str(install / "meter.toml"), True
+        if kind == "dots-into-it":
+            write(host, "opt/monitoring/meter.toml")
+            return str(host.root / "keep" / ".." / "opt" / "monitoring" / "meter.toml"), True
+        # A link in the tree pointing outside, named through '..' or through a
+        # linked directory: the name's directory resolved is the tree, the
+        # link goes with it.
+        if kind == "dots-to-a-link-inside":
+            (install / "meter.toml").symlink_to(write(host, "keep/meter.toml"))
+            return str(host.root / "keep" / ".." / "opt" / "monitoring" / "meter.toml"), True
+        if kind == "linked-dir-to-a-link-inside":
+            (install / "meter.toml").symlink_to(write(host, "keep/meter.toml"))
+            (host.root / "alias").symlink_to(install, target_is_directory=True)
+            return str(host.root / "alias" / "meter.toml"), True
+        if kind == "outside":
+            return str(write(host, "keep/meter.toml")), False
+        assert kind == "sibling-prefix"
+        # /opt/monitoring-other is not inside /opt/monitoring.
+        return str(write(host, "opt/monitoring-other/meter.toml")), False
+
+    KINDS = ["inside", "venv", "bin", "link-to-inside", "link-inside-to-outside", "dots-into-it",
+             "dots-to-a-link-inside", "linked-dir-to-a-link-inside", "outside", "sibling-prefix"]
+
+    @pytest.mark.parametrize("kind", KINDS)
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_with_an_archive_a_toml_inside_the_install_dir_is_refused(self, host, driver, kind):
+        host.model(PI4B)
+        (host.root / "keep").mkdir(exist_ok=True)
+        value, inside = self._inside(host, driver, kind)
+        good = TOML_DRIVERS[driver][0](host, "keep/good.toml")
+        refusal = INSIDE_REFUSAL.format(value, host.install_dir) if inside else None
+        run = self._run(host, driver, value, good, "--archive", "/srv/m.tar.gz", refused=refusal)
+        env, _ = printed_command(run.stdout)
+        taken = good if inside else value
+        assert f"{TOML_DRIVERS[driver][3]}={taken}" in env
+
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_an_install_dir_reached_through_a_link_is_resolved(self, host, driver):
+        # INSTALL_DIR a link to the real tree: a TOML given by its real path
+        # is inside it all the same.
+        host.model(PI4B)
+        real = host.root / "real-monitoring"
+        real.mkdir()
+        host.install_dir = host.root / "opt" / "monitoring-link"
+        host.install_dir.parent.mkdir(parents=True, exist_ok=True)
+        host.install_dir.symlink_to(real, target_is_directory=True)
+        write = TOML_DRIVERS[driver][0]
+        value = str(write(host, "real-monitoring/meter.toml"))
+        good = write(host, "good.toml")
+        self._run(host, driver, value, good, "--archive", "/srv/m.tar.gz",
+                  refused=INSIDE_REFUSAL.format(value, host.install_dir))
+
+    @pytest.mark.parametrize("kind", ["inside", "link-inside-to-outside"])
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_without_an_archive_inside_is_taken(self, host, driver, kind):
+        host.model(PI4B)
+        (host.root / "keep").mkdir(exist_ok=True)
+        value, _ = self._inside(host, driver, kind)
+        run = self._run(host, driver, value, Path(value))
+        env, _ = printed_command(run.stdout)
+        assert f"{TOML_DRIVERS[driver][3]}={value}" in env
+
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_docker_with_an_archive_takes_a_toml_inside(self, host, driver):
+        host.model(PI4B)
+        value, _ = self._inside(host, driver, "inside")
+        run = self._run(host, driver, value, Path(value), "--archive", "/srv/m.tar.gz",
+                        target="docker")
+        env, _ = printed_command(run.stdout)
+        key = "ADECWATTS_CONFIG" if driver == "adecwatts" else "MCP39F_CONFIG"
+        assert f"{key}={value}" in env
