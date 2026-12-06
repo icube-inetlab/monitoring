@@ -393,8 +393,12 @@ Pi 5 / CM5.
   - Code C pour PPS logiciel inutilisable sans développement lourd
 
 2. **Transport USB**
-  - Branché directement sur un port USB de la CM5, le PPK2 perd une partie
-    de ses échantillons.
+  - Branché directement sur un port USB de la CM5 (géré par la puce RP1), le
+    PPK2 perdait systématiquement environ 30 % de ses échantillons avec notre
+    code ; plusieurs noyaux et distributions testés n'y changeaient rien.
+  - Plus tard, sur une CM5 Lite / IO Board 5, il en perdait encore environ
+    17 % ; une mise à jour de l'EEPROM n'y a rien changé (16,54 à 16,68 %
+    après la mise à jour).
   - Sur CM5, le logiciel a été testé et validé avec le PPK2 branché via un
     hub USB externe, ainsi qu'avec le Waveshare USB HAT.
   - Le Raspberry Pi 5 n'a pas été testé.
