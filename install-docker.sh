@@ -83,6 +83,11 @@ set -euo pipefail
 #   GPIO_EXTRA            cm4, cm5, or empty for none: the GPIO extra built into
 #                         the image (default: from the board's model).
 
+# Shell options inherited through SHELLOPTS or BASHOPTS would change what the
+# installer exports (allexport), prints (xpg_echo) or matches (nocasematch).
+set +o allexport
+shopt -u nocasematch xpg_echo
+
 REPO_URL_GIVEN="${REPO_URL+set}"
 REPO_URL="${REPO_URL:-https://github.com/icube-inetlab/monitoring.git}"
 REPO_REF="${REPO_REF:-}"
@@ -93,6 +98,10 @@ STOP_HOST_PTP="${STOP_HOST_PTP:-0}"
 DEPLOY_DIR="${MONITORING_DOCKER_DIR:-/opt/monitoring-docker}"
 IMAGE_NAME="${MONITORING_IMAGE_NAME:-monitoring-service}"
 PROJECT_NAME="${MONITORING_PROJECT:-monitoring}"
+# The .env of the deployment in place, read once (check_deployed_env).
+OLD_ENV=0
+OLD_STACK=""
+OLD_CONTAINER=""
 DEFAULT_CONTAINER_NAME="monitoring-service"
 CONTAINER_NAME="${MONITORING_CONTAINER:-${DEFAULT_CONTAINER_NAME}}"
 # docker compose reads them when it builds and starts (the compose files'
@@ -615,56 +624,243 @@ build_image() {
     "${COMPOSE[@]}" -f "${SRC_DIR}/docker/docker-compose.yml" build
 }
 
-# The value of NAME ($1) in an environment file's text ($2), as Compose reads
-# it: the last assignment, even empty; the file may start with a UTF-8 BOM,
-# blanks and "export " may precede the name, '=' or ':' separates it from the
-# value, blanks (spaces, tabs) may stand around the separator and end the
-# value, which Compose drops; a line starting with # is a comment. Quotes stay
-# raw (compose_value).
-env_file_value() {
-    local name="$1" text="${2#$'\xef\xbb\xbf'}" line rest value="" blanks=$' \t'
-    while IFS= read -r line || [ -n "${line}" ]; do
-        line="${line#"${line%%[![:space:]]*}"}"
-        case "${line}" in
-            export[[:space:]]*)
-                line="${line#export}"
-                line="${line#"${line%%[![:space:]]*}"}" ;;
-        esac
-        case "${line}" in
-            "${name}"*) rest="${line#"${name}"}" ;;
-            *) continue ;;
-        esac
-        rest="${rest#"${rest%%[!${blanks}]*}"}"
-        case "${rest}" in
-            [=:]*) rest="${rest:1}" ;;
-            *) continue ;;
-        esac
-        rest="${rest#"${rest%%[!${blanks}]*}"}"
-        value="${rest%"${rest##*[!${blanks}]}"}"
-    done <<< "${text}"
-    printf '%s\n' "${value}"
+# Compose's blanks (the isSpace of its dotenv parser), one character as an
+# extended regular expression over UTF-8 bytes: inside and around a name,
+# after its separator.
+ENV_BLANK=$'( |\t|\v|\f|\r|\xc2\x85|\xc2\xa0)'
+# The rest of Unicode's white space (Go's unicode.IsSpace), likewise: with the
+# blanks, it opens a statement and ends an unquoted value.
+ENV_SPACE=$'(\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80)'
+# The blanks but the CR, which a raw unquoted value keeps at its end.
+ENV_TRAIL=$'( |\t|\v|\f|\xc2\x85|\xc2\xa0)'
+# The rest of a quoted value up to its closing quote, a backslash keeping
+# the character after it.
+ENV_DQ_END=$'^([^\\\\"]|\\\\.)*"'
+ENV_SQ_END=$'^([^\\\\\']|\\\\.)*\''
+# The values install-docker.sh reads from the .env of the deployment in place.
+ENV_READ_KEYS=(MONITORING_PTP_STACK MONITORING_CONTAINER COMPOSE_PROJECT_NAME)
+
+# Strip from ENV_STR the run of the expression $2 (one character) that starts
+# it ($1 = start) or ends it ($1 = end).
+env_strip() {
+    local re
+    if [ "$1" = "start" ]; then
+        re="^($2)+"
+        if [[ "${ENV_STR}" =~ ${re} ]]; then
+            ENV_STR="${ENV_STR:${#BASH_REMATCH[0]}}"
+        fi
+    else
+        re="($2)+\$"
+        if [[ "${ENV_STR}" =~ ${re} ]]; then
+            ENV_STR="${ENV_STR:0:$(( ${#ENV_STR} - ${#BASH_REMATCH[0]} ))}"
+        fi
+    fi
 }
 
-# A raw .env value ($1) as Compose v5.8.1 applies it: a CR ending it and the
-# blanks before it dropped; a value opening with a quote ends at the closing
-# one, whatever follows (a comment, text) dropped, and stays raw without it;
-# another value loses a comment (blanks, then #).
+# Whether Compose v5.8.1 accepts a name part ($1: a statement's text up to its
+# separator, export and the blanks after it dropped): letters, digits, '_',
+# '.', '-', '[', ']' and blanks, neither empty nor holding a space once the
+# blanks ending it are dropped. A non-ASCII character other than white space
+# and the BOM is taken as a letter. Byte-wise (env_scan's locale).
+env_name_ok() {
+    local part="$1" re="${ENV_SPACE}|"$'\xef\xbb\xbf'
+    if [[ "${part}" =~ ${re} ]]; then
+        return 1
+    fi
+    ENV_STR="${part}"
+    env_strip end "${ENV_BLANK}"
+    if [ -z "${ENV_STR}" ] || [[ "${ENV_STR}" =~ " " ]]; then
+        return 1
+    fi
+    part="${part//[$' \t\v\f\r']/}"
+    part="${part//$'\xc2\x85'/}"
+    part="${part//$'\xc2\xa0'/}"
+    part="${part//[$'\x80'-$'\xff']/}"
+    re='[^]A-Za-z0-9_.[-]'
+    ! [[ "${part}" =~ ${re} ]]
+}
+
+# An environment file's text ($1, env_file_text's) as Compose v5.8.1 reads it,
+# into ENV_KEYS, ENV_VALUES and ENV_LINES (each assignment in order, the last
+# one of a name winning: its name, raw value and line) and ENV_REFUSAL
+# ("<line>: <reason>" for the first statement Compose refuses, else for the
+# first '$' Compose would replace in a value install-docker.sh reads; else
+# empty). Byte-wise, in every locale.
+# A statement opens after white space (blank lines included), at a line's
+# start or after a closing quote; # there opens a comment to the end of the
+# line. "export" and blanks may precede the name, which ends at the first
+# '=' or ':' (none: a bare name, which assigns nothing from the file). A value
+# opening with a quote, after the separator's blanks, runs to its closing
+# quote, across lines, a backslash keeping the character after it; any other
+# is the rest of its line without the white space ending it (a CR kept). The
+# values stay raw: a quoted one keeps its quotes, an unquoted one a CR or a
+# comment after it.
+env_scan() {
+    local LC_ALL=C
+    local text="$1" line name key rest raw re value
+    local -a lines
+    local i=0 n k at first=""
+    [ "${text:0:3}" != $'\xef\xbb\xbf' ] || text="${text:3}"
+    ENV_KEYS=()
+    ENV_VALUES=()
+    ENV_LINES=()
+    ENV_REFUSAL=""
+    mapfile -t lines < <(printf '%s\n' "${text}")
+    n="${#lines[@]}"
+    while [ "${i}" -lt "${n}" ] && [ -z "${ENV_REFUSAL}" ]; do
+        line="${lines[i]}"
+        i=$((i + 1))
+        while true; do
+            ENV_STR="${line}"
+            env_strip start "${ENV_BLANK}|${ENV_SPACE}"
+            line="${ENV_STR}"
+            case "${line}" in
+                ""|"#"*) break ;;
+                export|export[$' \t\f\r']*)
+                    ENV_STR="${line:6}"
+                    env_strip start "${ENV_BLANK}"
+                    line="${ENV_STR}" ;;
+            esac
+            [[ "${line}" =~ ^[^=:]* ]]
+            name="${BASH_REMATCH[0]}"
+            if ! env_name_ok "${name}"; then
+                ENV_REFUSAL="${i}: an invalid name, which Compose refuses"
+                break
+            fi
+            # A bare name takes its value from the environment, not the file.
+            [ "${name}" != "${line}" ] || break
+            ENV_STR="${name}"
+            env_strip end "${ENV_BLANK}"
+            key="${ENV_STR}"
+            ENV_STR="${line:$(( ${#name} + 1 ))}"
+            env_strip start "${ENV_BLANK}"
+            rest="${ENV_STR}"
+            at="${i}"
+            case "${rest}" in
+                \"*|\'*)
+                    raw="${rest:0:1}"
+                    re="${ENV_SQ_END}"
+                    [ "${raw}" = "'" ] || re="${ENV_DQ_END}"
+                    rest="${rest:1}"
+                    while ! [[ "${rest}" =~ ${re} ]]; do
+                        if [ "${i}" -ge "${n}" ]; then
+                            ENV_REFUSAL="${at}: an unterminated quoted value, which Compose refuses"
+                            break 3
+                        fi
+                        raw+="${rest}"$'\n'
+                        rest="${lines[i]}"
+                        i=$((i + 1))
+                    done
+                    raw+="${BASH_REMATCH[0]}"
+                    line="${rest:${#BASH_REMATCH[0]}}" ;;
+                *)
+                    ENV_STR="${rest}"
+                    env_strip end "${ENV_TRAIL}|${ENV_SPACE}"
+                    raw="${ENV_STR}"
+                    line="" ;;
+            esac
+            ENV_KEYS+=("${key}")
+            ENV_VALUES+=("${raw}")
+            ENV_LINES+=("${at}")
+        done
+    done
+    [ -z "${ENV_REFUSAL}" ] || return 0
+    # Compose replaces a '$' outside single quotes ('${X:-y}'): install-docker.sh
+    # could not tell the value it applies.
+    for key in "${ENV_READ_KEYS[@]}"; do
+        value=""
+        for k in "${!ENV_KEYS[@]}"; do
+            if [ "${ENV_KEYS[k]}" = "${key}" ]; then
+                value="${ENV_VALUES[k]}"
+                at="${ENV_LINES[k]}"
+            fi
+        done
+        if [[ "${value}" != \'* && "${value}" == *'$'* ]] \
+                && { [ -z "${first}" ] || [ "${at}" -lt "${first}" ]; }; then
+            first="${at}"
+            ENV_REFUSAL="${at}: ${key} holds a '\$', which Compose replaces"
+        fi
+    done
+}
+
+# The raw value of NAME ($1) in the last env_scan, into ENV_VALUE: its last
+# assignment, even empty; empty when there is none.
+env_value() {
+    local i
+    ENV_VALUE=""
+    for i in "${!ENV_KEYS[@]}"; do
+        [ "${ENV_KEYS[i]}" != "$1" ] || ENV_VALUE="${ENV_VALUES[i]}"
+    done
+}
+
+# The value of NAME ($1) in an environment file's text ($2), raw (env_scan,
+# env_value).
+env_file_value() {
+    env_scan "$2"
+    env_value "$1"
+    printf '%s\n' "${ENV_VALUE}"
+}
+
+# "<line>: <reason>" for the statement of an environment file's text ($1)
+# that makes install-docker.sh refuse the file (env_scan), else nothing.
+env_file_refusal() {
+    env_scan "$1"
+    [ -z "${ENV_REFUSAL}" ] || printf '%s\n' "${ENV_REFUSAL}"
+}
+
+# An environment file's text ($1, its path) for env_scan, a NUL byte (no
+# shell string holds one) read as \001: Compose refuses both in a name and
+# keeps them in a value. Fails when the file cannot be read.
+env_file_text() {
+    LC_ALL=C tr '\000' '\001' <"$1"
+}
+
+# A raw .env value ($1, env_scan's) as Compose v5.8.1 applies it, into
+# COMPOSE_VALUE (where a final newline survives): the text between the quotes
+# of a quoted one, its escapes as they are; another cut at its first " #" and
+# stripped of the white space ending it, a CR included. env_scan refuses a
+# '$' Compose would replace in the values this installer reads.
 compose_value() {
-    local value="${1%$'\r'}" blanks=$' \t' quote
-    value="${value%"${value##*[!${blanks}]}"}"
+    local LC_ALL=C
+    local value="$1" re=' #.*'
     case "${value}" in
         \"*|\'*)
-            quote="${value:0:1}"
-            case "${value:1}" in
-                *"${quote}"*)
-                    value="${value:1}"
-                    value="${value%%"${quote}"*}" ;;
-            esac ;;
+            [ "${#value}" -lt 2 ] || value="${value:1:$(( ${#value} - 2 ))}" ;;
         *)
-            value="${value%%[${blanks}]#*}"
-            value="${value%"${value##*[!${blanks}]}"}" ;;
+            if [[ "${value}" =~ ${re} ]]; then
+                value="${value:0:$(( ${#value} - ${#BASH_REMATCH[0]} ))}"
+            fi
+            ENV_STR="${value}"
+            env_strip end "${ENV_BLANK}|${ENV_SPACE}"
+            value="${ENV_STR}" ;;
     esac
-    printf '%s\n' "${value}"
+    COMPOSE_VALUE="${value}"
+}
+
+# Read, before any change, the .env of the deployment in place (OLD_ENV=1):
+# the stack and container it records, as Compose applies them (OLD_STACK,
+# OLD_CONTAINER; empty when unset), the one read this run takes them from.
+# Refuse one that cannot be read, that Compose refuses, or whose stack,
+# container or project Compose would replace a '$' in (ADR 0019, amendment 5).
+check_deployed_env() {
+    local env="${DEPLOY_DIR}/.env" text
+    [ -f "${env}" ] || return 0
+    if ! text="$(env_file_text "${env}")"; then
+        err "Cannot read ${env}."
+        exit 1
+    fi
+    env_scan "${text}"
+    if [ -n "${ENV_REFUSAL}" ]; then
+        err "${env}, line ${ENV_REFUSAL%%: *}: ${ENV_REFUSAL#*: }: fix or remove it."
+        exit 1
+    fi
+    OLD_ENV=1
+    env_value MONITORING_PTP_STACK
+    compose_value "${ENV_VALUE}"
+    OLD_STACK="${COMPOSE_VALUE}"
+    env_value MONITORING_CONTAINER
+    compose_value "${ENV_VALUE}"
+    OLD_CONTAINER="${COMPOSE_VALUE}"
 }
 
 # The settings the deployment compose file interpolates, kept beside it: docker
@@ -700,16 +896,14 @@ write_env_file() {
 
 deploy() {
     local -a names=() files=()
-    local name old_stack="" old_container="" old_text running="" driver override config_var
+    local name old_stack="" old_container="" running="" driver override config_var
     mkdir -p "${DEPLOY_DIR}"
     # The stack and container of the deployment in place, as Compose runs them
-    # from its .env (the manifest's defaults when unset or empty), read before
-    # it is rewritten.
-    if [ -f "${DEPLOY_DIR}/.env" ]; then
-        old_text="$(cat -- "${DEPLOY_DIR}/.env")"
-        old_stack="$(compose_value "$(env_file_value MONITORING_PTP_STACK "${old_text}")")"
-        old_container="$(compose_value "$(env_file_value MONITORING_CONTAINER "${old_text}")")"
-        old_stack="${old_stack:-container}"
+    # from its .env (the manifest's defaults when unset or empty), as read
+    # before any change (check_deployed_env).
+    if [ "${OLD_ENV}" = "1" ]; then
+        old_stack="${OLD_STACK:-container}"
+        old_container="${OLD_CONTAINER}"
     fi
     old_container="${old_container:-${DEFAULT_CONTAINER_NAME}}"
 
@@ -774,6 +968,7 @@ main() {
     resolve_records_drivers
     resolve_gpio_extra
     require_root
+    check_deployed_env
     log "Starting Docker-only installation of the monitoring service."
 
     choose_ptp_stack

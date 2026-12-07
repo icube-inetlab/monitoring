@@ -647,12 +647,36 @@ CI_LOCALE_FAILURE = ("no {} locale: required in CI (CI is set), the pytest job o
 LOCALE_CASES = (
     "tests/test_setup_sh.py::TestValidation::test_an_accented_letter_is_refused_in_a_utf8_locale",
     "tests/test_setup_sh.py::TestEnvReadAsCompose::test_an_em_space_is_no_blank_in_a_utf8_locale",
-    "tests/test_setup_sh.py::TestEnvReadAsCompose::"
-    "test_an_em_space_before_the_separator_names_no_setting",
+    "tests/test_setup_sh.py::TestEnvReadAsCompose::test_an_em_space_in_a_name_refuses_the_file",
     "tests/test_setup_sh.py::TestTomlTheUnitWouldLose::test_an_em_space_at_the_end_is_no_blank",
     "tests/test_setup_sh.py::TestValidation::test_the_root_directory_is_refused_in_a_utf8_locale",
+    "tests/test_setup_sh.py::TestEnvReadAsCompose::"
+    "test_the_white_space_ending_a_value_is_dropped_in_every_locale",
+    "tests/test_setup_sh.py::TestEnvStatementsAsCompose::test_statements_values_and_refusals",
+    "tests/test_setup_sh.py::TestEnvStatementsAsCompose::"
+    "test_a_name_s_value_is_its_last_whole_statement",
+    "tests/test_setup_sh.py::TestRefusedEnvFile::test_the_refusal_holds_in_every_locale",
+    "tests/test_setup_sh.py::TestRefusedEnvFile::test_keep_keeps_loopback_in_the_note_example",
+    "tests/test_setup_sh.py::TestRefusedEnvFile::"
+    "test_change_refuses_the_launch_directory_in_a_utf8_locale",
+    "tests/test_setup_sh.py::TestRefusedEnvFile::"
+    "test_a_value_is_cut_after_200_characters_in_a_utf8_locale",
 )
 LOCALE_CHILD_TIMEOUT_S = 300
+
+
+def _locale_c_cases() -> dict[str, int]:
+    """The C locale's cases of LOCALE_CASES, per function: those that need no UTF-8
+    locale and run in the child (a function absent: none)."""
+    return {
+        "TestTomlTheUnitWouldLose::test_an_em_space_at_the_end_is_no_blank": len(TOML_DRIVERS),
+        "TestEnvReadAsCompose::test_the_white_space_ending_a_value_is_dropped_in_every_locale": 7,
+        "TestEnvStatementsAsCompose::test_statements_values_and_refusals":
+            len(TestEnvStatementsAsCompose.CASES),
+        "TestEnvStatementsAsCompose::test_a_name_s_value_is_its_last_whole_statement": 1,
+        "TestRefusedEnvFile::test_the_refusal_holds_in_every_locale": 3,
+        "TestRefusedEnvFile::test_keep_keeps_loopback_in_the_note_example": 2,
+    }
 
 
 def _set_ci(monkeypatch, ci: str | None) -> None:
@@ -876,8 +900,14 @@ class TestLocaleRule:
             counts = {name: sum(_case_locale(node) == name for node in mine)
                       for name in UTF8_LOCALES}
             assert counts["C.UTF-8"] == counts["fr_FR.UTF-8"] > 0, (function, counts)
-        # The C locale's cases: one per driver of the em space at a TOML's end.
-        assert sum(_case_locale(node) is None for node in outcomes) == len(TOML_DRIVERS)
+        # The C locale's cases, per function: one per driver of the em space at a
+        # TOML's end, and amendment 5's reader cases (_locale_c_cases).
+        c_cases: dict[str, int] = {}
+        for node in outcomes:
+            if _case_locale(node) is None:
+                function = node.split("[", 1)[0]
+                c_cases[function] = c_cases.get(function, 0) + 1
+        assert c_cases == _locale_c_cases()
 
 
 class TestParseArgs:
@@ -7240,6 +7270,53 @@ def lookalikes(values: dict[str, str]) -> list[str]:
             for line in env_lines(values, template)]
 
 
+# The reasons install-docker.sh refuses a .env for (ADR 0019 amendment 5, C8 rule 5).
+UNTERMINATED = "an unterminated quoted value, which Compose refuses"
+INVALID_NAME = "an invalid name, which Compose refuses"
+DOLLAR = "{} holds a '$', which Compose replaces"
+
+
+def refused_file_line(env: Path | str, line: int, reason: str) -> str:
+    """The Docker settings screen's line for a launch .env install-docker.sh refuses."""
+    return (f"{env}, line {line}: {reason}: install-docker.sh refuses the file. Fix or remove "
+            "it, or Change the deployment directory.")
+
+
+def refused_dir_box(value: str, line: int, reason: str) -> str:
+    """The box refusing a directory typed under Change whose .env install-docker.sh refuses."""
+    return (f"{value}/.env, line {line}: {reason}: install-docker.sh refuses the file. Fix or "
+            "remove it, or choose another directory.")
+
+
+def refused_names_text(directory: Path | str, line: int, reason: str,
+                       values: dict[str, str] = DEFAULT_SETTINGS) -> str:
+    """The Change/Keep screen over a refused launch .env: the six, then its line."""
+    return "\n".join(["Current Docker settings:", *shown_settings(directory, values), "",
+                      refused_file_line(f"{directory}/.env", line, reason), "", NAMES_QUESTION])
+
+
+def refused_keep_box(directory: Path | str, line: int, reason: str) -> str:
+    return "\n".join([f"These settings from {directory}/.env are not accepted by the wizard:",
+                      f"- {refused_file_line(f'{directory}/.env', line, reason)}", "",
+                      "Choose Change to enter valid values."])
+
+
+def check_refused_file(host: Host, before: dict, line: int, reason: str) -> Run:
+    """A Pi 4B's Docker run over a launch .env install-docker.sh refuses: no setting read
+    (the defaults shown), its line on the screen, Keep refused by its box, then abort."""
+    run = run_setup(host, [*TO_NAMES, no(), *ABORT_FROM_NAMES])
+    assert run.returncode == 1, run.stderr
+    assert names(run) == [*START_NAMES, "names", "msgbox", *ABORT_NAMES]
+    shown = screens_named(run, "names")
+    assert shown[0]["text"] == refused_names_text(host.docker_dir, line, reason), shown[0]["text"]
+    assert shown[1]["text"] == shown[0]["text"]
+    assert screens_named(run, "msgbox")[0]["text"] == refused_keep_box(host.docker_dir, line,
+                                                                       reason)
+    assert command_lines(run.stdout) == []
+    assert_nothing_changed(host, before)
+    return run
+
+
 class TestRecordedDockerSettings:
     """What the deployment's .env records, as the Change/Keep screen shows it (ADR 0019,
     amendment 3), on a Pi 4B: each name, the last line winning, comments, look-alike
@@ -7309,10 +7386,11 @@ class TestRecordedDockerSettings:
                                              ("Container",)),
         "port-without-host-alone": (["MONITORING_DATA_ADDR=9101"], True,
                                     {**DEFAULT_SETTINGS, "Data endpoint": "9101"}, ("Data endpoint",)),
-        # A backslash and blanks around the value stay as they are (no read escapes).
+        # A backslash and blanks around the value stay as they are (no read escapes);
+        # the screen names a backslash <backslash> (amendment 5, C8 rule 7).
         "backslash": (["MONITORING_IMAGE_NAME=rec\\-image", "MONITORING_CONTAINER=rec-container\\"],
-                      True, {**DEFAULT_SETTINGS, "Image": "rec\\-image",
-                             "Container": "rec-container\\"}, ("Image", "Container")),
+                      True, {**DEFAULT_SETTINGS, "Image": "rec<backslash>-image",
+                             "Container": "rec-container<backslash>"}, ("Image", "Container")),
         "blanks-around-alone": (["MONITORING_CONTAINER= \trec-container \t"], True,
                                 {**DEFAULT_SETTINGS, "Container": "rec-container"}, ()),
         # Values whiptail would take for options were they not after "--".
@@ -11635,10 +11713,12 @@ class TestRootDirectoryRefused:
 class TestEnvReadAsCompose:
     """ADR 0019 amendment 4, commit 5: the wizard reads the .env as Compose v5.8.1
     does: ``NAME = value`` (spaces or tabs around '=' or ':'), after optional blanks
-    and ``export `` plus blanks; the value's leading and trailing spaces and tabs
-    dropped, nothing else (quotes, a CR, a comment, U+2003 kept: marked); a UTF-8
-    BOM at the start dropped; the last assignment wins, even empty; look-alike
-    names not read. A Pi 4B, Keep (or the refusal, then abort)."""
+    and ``export `` plus blanks; the value's leading spaces and tabs dropped, a
+    quote, a CR or a comment kept (marked); a UTF-8 BOM at the start dropped; the
+    last assignment wins, even empty; look-alike names not read. Amendment 5 (C8):
+    the white space ending a value dropped, U+2003 included; a U+2003 in a name
+    or a BOM after the file's start refuses the file. A Pi 4B, Keep (or the
+    refusal, then abort)."""
 
     CASES = {
         "spaces-around-equals": (env_lines(RECORDED, "{} = {}"), RECORDED, ()),
@@ -11658,7 +11738,10 @@ class TestEnvReadAsCompose:
                                        *env_lines(STALE, " \t#{}={}")], RECORDED, ()),
         "lookalikes-after": ([*env_lines(RECORDED, "{} = {}"),
                               *env_lines(STALE, "X{} = {}"), *env_lines(STALE, "{}_X = {}"),
-                              *env_lines(STALE, "{}X = {}"), *env_lines(STALE, "exportX {} = {}"),
+                              *env_lines(STALE, "{}X = {}"),
+                              # A tab inside a name is part of it (amendment 5: a
+                              # space there refuses the file, TestRefusedEnvFile).
+                              *env_lines(STALE, "exportX\t{} = {}"),
                               *env_lines(STALE, "export{} = {}")],
                              RECORDED, ()),
         "colon": (["MONITORING_IMAGE_NAME: rec-image", "MONITORING_CONTAINER : rec-container",
@@ -11677,9 +11760,13 @@ class TestEnvReadAsCompose:
                                            {**DEFAULT_SETTINGS,
                                             "Container": "rec-container # renamed"},
                                            ("Container",)),
-        "em-space-kept-and-marked": ([f"MONITORING_CONTAINER = rec-container{EM_SPACE}"],
-                                     {**DEFAULT_SETTINGS, "Container": f"rec-container{EM_SPACE}"},
-                                     ("Container",)),
+        # The white space ending a value dropped, as Compose does (amendment 5).
+        "em-space-end-dropped": ([f"MONITORING_CONTAINER = rec-container{EM_SPACE}"],
+                                 {**DEFAULT_SETTINGS, "Container": "rec-container"}, ()),
+        "em-space-start-kept-and-marked": ([f"MONITORING_CONTAINER = {EM_SPACE}rec-container"],
+                                           {**DEFAULT_SETTINGS,
+                                            "Container": f"{EM_SPACE}rec-container"},
+                                           ("Container",)),
     }
 
     @pytest.mark.parametrize("case", list(CASES))
@@ -11707,28 +11794,53 @@ class TestEnvReadAsCompose:
         assert_nothing_changed(host, before)
 
     @pytest.mark.parametrize("locale", _locales())
-    @pytest.mark.parametrize("value", [f"rec-container{EM_SPACE}", f"{EM_SPACE}rec-container"],
-                             ids=["end", "start"])
+    @pytest.mark.parametrize("value", [f"{EM_SPACE}rec-container"], ids=["start"])
     def test_an_em_space_is_no_blank_in_a_utf8_locale(self, host, locale, value):
-        # Blanks are exactly space and tab in every locale (a UTF-8 one's
-        # [[:blank:]] and [[:space:]] hold U+2003): the value keeps it, marked.
+        # Blanks after the separator are Compose's in every locale (a UTF-8
+        # one's [[:blank:]] and [[:space:]] hold U+2003): the value keeps an
+        # opening U+2003, marked.
         _require_locale(locale)
         host.model(PI4B)
         host.extra.update({"LC_ALL": locale, "LANG": locale})
         before = recorded_env(host, env_body([f"MONITORING_CONTAINER = {value}"]))
         self._check(host, before, {**DEFAULT_SETTINGS, "Container": value}, ("Container",))
 
+    @pytest.mark.parametrize("locale", [pytest.param(None, id="C"), *_locales()])
+    @pytest.mark.parametrize("end", [EM_SPACE, chr(0x3000), chr(0xA0), chr(0x85), "\v", "\f",
+                                     f" {EM_SPACE}\t"],
+                             ids=["u2003", "u3000", "u00a0", "u0085", "vt", "ff", "mixed"])
+    def test_the_white_space_ending_a_value_is_dropped_in_every_locale(self, host, locale, end):
+        # Amendment 5 (C8, rule 2): Keep passes the endpoint Compose reads.
+        if locale:
+            _require_locale(locale)
+            host.extra.update({"LC_ALL": locale, "LANG": locale})
+        host.model(PI4B)
+        before = recorded_env(host, env_body([*env_lines(RECORDED)[:3],
+                                              f"MONITORING_CONTROL_ADDR=127.0.0.1:9100{end}",
+                                              *env_lines(RECORDED)[4:]]))
+        self._check(host, before, RECORDED, ())
+
     @pytest.mark.parametrize("locale", _locales())
     @pytest.mark.parametrize("separator", ["=", ":"])
-    def test_an_em_space_before_the_separator_names_no_setting(self, host, locale, separator):
-        # Only spaces and tabs stand between the name and its separator, in a
-        # UTF-8 locale too: after the real lines, U+2003 ones are look-alikes.
+    def test_an_em_space_in_a_name_refuses_the_file(self, host, locale, separator):
+        # Amendment 5 (C8): a U+2003 before the separator is part of the name,
+        # which Compose refuses with the whole file: no setting read from it,
+        # the line named, in a UTF-8 locale too (the C locale's: the sourced
+        # TestEnvStatementsAsCompose cases).
         _require_locale(locale)
-        host.model(PI4B)
         host.extra.update({"LC_ALL": locale, "LANG": locale})
-        lookalikes = env_lines(STALE, "{}" + EM_SPACE + separator + " {}")
-        before = recorded_env(host, env_body([*env_lines(RECORDED, "{} = {}"), *lookalikes]))
-        self._check(host, before, RECORDED, ())
+        host.model(PI4B)
+        lookalike = f"MONITORING_IMAGE_NAME{EM_SPACE}{separator} stale-image"
+        before = recorded_env(host, env_body([*env_lines(RECORDED, "{} = {}"), lookalike]))
+        check_refused_file(host, before, 6, INVALID_NAME)
+
+    def test_a_bom_elsewhere_refuses_the_file(self, host):
+        # Only at the start of the file: a later line starting with one holds
+        # a name Compose refuses (amendment 5, C8).
+        host.model(PI4B)
+        body = env_body(env_lines(RECORDED)) + b"\xef\xbb\xbfMONITORING_IMAGE_NAME=stale-image\n"
+        before = recorded_env(host, body)
+        check_refused_file(host, before, 6, INVALID_NAME)
 
     def test_a_cr_still_marks_a_spaced_line(self, host):
         host.model(PI4B)
@@ -11744,14 +11856,6 @@ class TestEnvReadAsCompose:
         before = recorded_env(host, (b"\xef\xbb\xbf" if bom else b"") + body)
         self._check(host, before, RECORDED, ())
 
-    def test_a_bom_elsewhere_is_no_blank(self, host):
-        # Only at the start of the file: a later line starting with one
-        # names no setting (a look-alike), the earlier value stays.
-        host.model(PI4B)
-        body = env_body(env_lines(RECORDED)) + b"\xef\xbb\xbfMONITORING_IMAGE_NAME=stale-image\n"
-        before = recorded_env(host, body)
-        self._check(host, before, RECORDED, ())
-
     @pytest.mark.parametrize(("line", "stack"), [
         ("MONITORING_PTP_STACK = none", "none"), ("MONITORING_PTP_STACK\t=\tnone", "none"),
         ("export MONITORING_PTP_STACK = none", "none"), ("MONITORING_PTP_STACK: none", "none"),
@@ -11763,6 +11867,515 @@ class TestEnvReadAsCompose:
         choices, default = probed_stacks(host, "docker", "ppk2")
         assert "none" in choices and "container" in choices
         assert default == stack
+        assert_nothing_changed(host, before)
+
+
+def env_reading(tmp_path: Path, body: bytes, keys: tuple[str, ...], locale: str | None = None
+                ) -> tuple[str, dict[str, bytes]]:
+    """setup.sh's reading of a .env holding ``body`` (env_file_text): the refusal
+    (env_file_refusal, "" for none) and each of ``keys``' raw value (env_file_value),
+    byte for byte; under ``locale`` (LC_ALL) when given."""
+    path = tmp_path / "read.env"
+    path.write_bytes(body)
+    script = "\n".join([f"source {shlex.quote(str(SETUP_SH))}",
+                        'text="$(env_file_text "$1")" || exit 9', "shift",
+                        'env_file_refusal "$text"', "printf '\\0'",
+                        'for key in "$@"; do env_file_value "$key" "$text"; printf "\\0"; done'])
+    environment = {"PATH": os.environ["PATH"], **({"LC_ALL": locale} if locale else {})}
+    result = subprocess.run(["bash", "-c", script, "read", str(path), *keys], env=environment,
+                            capture_output=True, check=False, timeout=TIMEOUT)
+    assert (result.returncode, result.stderr) == (0, b""), result.stderr
+    refusal, *values, rest = result.stdout.split(b"\0")
+    assert rest == b"" and len(values) == len(keys), result.stdout
+    # Each printed with one newline after it.
+    assert refusal in (b"",) or refusal.endswith(b"\n"), refusal
+    assert all(value.endswith(b"\n") for value in values), values
+    return refusal.decode().removesuffix("\n"), {key: value[:-1] for key, value in zip(keys, values)}
+
+
+NBSP, IDEO_SPACE, NEL, BOM = chr(0xA0), chr(0x3000), chr(0x85), chr(0xFEFF)
+INSTALLER_KEYS = ("MONITORING_PTP_STACK", "MONITORING_CONTAINER", "COMPOSE_PROJECT_NAME")
+
+
+class TestEnvStatementsAsCompose:
+    """ADR 0019 amendment 5, C8 (rules 1, 2, 4, 5): setup.sh's .env reader, sourced
+    (env_file_text, env_file_value, env_file_refusal), splits the file into
+    statements as Compose v5.8.1 does (each case checked with ``docker compose
+    config`` on the dev PC): a quoted value owns its lines to its closing quote,
+    the raw value kept from quote to quote; an unquoted value is the rest of its
+    line, the white space ending it dropped but a CR; names compared after Compose's
+    trimming; the first statement Compose refuses, else the first '$' it would
+    replace in a key install-docker.sh reads, named with its line. Byte-wise in
+    the C, C.UTF-8 and fr_FR.UTF-8 locales."""
+
+    # (the .env's text, {key: its raw value}, the refusal "<line>: <reason>" or "")
+    CASES = {
+        # A quoted value owns its lines: an assignment-looking one inside
+        # assigns nothing (the NOTE example).
+        "note-single": ("MONITORING_CONTROL_ADDR=127.0.0.1:9100\nNOTE='moved:\n"
+                        "MONITORING_CONTROL_ADDR=0.0.0.0:9100\n'\n",
+                        {"MONITORING_CONTROL_ADDR": "127.0.0.1:9100",
+                         "NOTE": "'moved:\nMONITORING_CONTROL_ADDR=0.0.0.0:9100\n'"}, ""),
+        "note-double": ('MONITORING_CONTAINER=rec\nNOTE="x\nMONITORING_CONTAINER=stale\n"\n',
+                        {"MONITORING_CONTAINER": "rec",
+                         "NOTE": '"x\nMONITORING_CONTAINER=stale\n"'}, ""),
+        "real-assignment-after": ("C=1\nNOTE='\nC=2\n'\nC=3\n", {"C": "3"}, ""),
+        "real-empty-after": ("C=1\nNOTE=\"\nC=2\n\"\nC=\n", {"C": ""}, ""),
+        "escaped-double-quote": ('A="a\\"\nB=2"\nC=3\n',
+                                 {"A": '"a\\"\nB=2"', "B": "", "C": "3"}, ""),
+        "escaped-single-quote": ("A='a\\'\nB=2'\nC=3\n",
+                                 {"A": "'a\\'\nB=2'", "B": "", "C": "3"}, ""),
+        "escaped-backslash-closes": ('A="x\\\\"\nB=2\n', {"A": '"x\\\\"', "B": "2"}, ""),
+        "backslash-ends-a-line": ('A="x\\\nB=2"\n', {"A": '"x\\\nB=2"', "B": ""}, ""),
+        "blank-and-comment-lines-inside": ('A="\n\n# c\nB=1\n"\n',
+                                           {"A": '"\n\n# c\nB=1\n"', "B": ""}, ""),
+        "statement-after-quote": ('A="x" B=2\n', {"A": '"x"', "B": "2"}, ""),
+        "statement-glued-after-quote": ('A="x"B=2\n', {"A": '"x"', "B": "2"}, ""),
+        "rest-of-line-after-quote": ('A="x" B=2 C=3\n', {"A": '"x"', "B": "2 C=3", "C": ""}, ""),
+        "comment-after-quote": ("A='x' #c B=3\n", {"A": "'x'", "B": ""}, ""),
+        "bare-name-after-quote": ('A="x" junk\nB=2\n', {"A": '"x"', "B": "2"}, ""),
+        "no-final-newline": ('A=1\nB="x\ny"', {"A": "1", "B": '"x\ny"'}, ""),
+        "no-final-newline-unquoted": ("A=1\nB=2", {"A": "1", "B": "2"}, ""),
+        # A CR alone ends no line: the rest of the line is the value.
+        "lone-cr-in-a-value": ("A=1\rB=2\n", {"A": "1\rB=2", "B": ""}, ""),
+        "quote-not-at-the-start": ('N=a"b\nB=2\n', {"N": 'a"b', "B": "2"}, ""),
+        "quote-in-a-comment-line": ('# A="x\nB=1\n', {"A": "", "B": "1"}, ""),
+        "spaces-before-the-quote": ('A =  "x\ny"\nB=2\n', {"A": '"x\ny"', "B": "2"}, ""),
+        # The comment cut is Compose's: the raw value keeps it (marked).
+        "comment-cuts": ("A=1#c\nB=x\t#c\nC= #c\nN=v #c\n",
+                         {"A": "1#c", "B": "x\t#c", "C": "#c", "N": "v #c"}, ""),
+        # The white space ending an unquoted value dropped, but a CR.
+        "white-space-ends": (f"A=v{EM_SPACE}\nB=v{IDEO_SPACE}\nC=v{NBSP}\nN=v{NEL}\n"
+                             "NOTE=v\v\f \t\n", {"A": "v", "B": "v", "C": "v", "N": "v",
+                                                 "NOTE": "v"}, ""),
+        "cr-kept": ("A=v\r\nB=v\r\v\nC=v\r\n", {"A": "v\r", "B": "v\r", "C": "v\r"}, ""),
+        "inner-white-space-kept": (f"A=a b{EM_SPACE}c\n", {"A": f"a b{EM_SPACE}c"}, ""),
+        "crlf-file": ("A=1\r\nB='2'\r\n", {"A": "1\r", "B": "'2'"}, ""),
+        "crlf-quoted-lines": ("A='x\r\ny'\r\nB=2\r\n", {"A": "'x\r\ny'", "B": "2\r"}, ""),
+        # White space opening a statement.
+        "line-openings": (f"\vA=1\n\fB=2\n\rC=3\n{NBSP}N=4\n{IDEO_SPACE}NOTE=5\n{EM_SPACE}X=6\n"
+                          f"{NEL}Y=7\n",
+                          {"A": "1", "B": "2", "C": "3", "N": "4", "NOTE": "5", "X": "6",
+                           "Y": "7"}, ""),
+        "blanks-before-the-separator": (f"A\v=1\nB{NBSP}:2\nC\r=3\n",
+                                        {"A": "1", "B": "2", "C": "3"}, ""),
+        "more-blanks-before-the-separator": (f"A\f=1\nB{NEL}=2\nC\t:3\n",
+                                             {"A": "1", "B": "2", "C": "3"}, ""),
+        # Each blank after the separator skipped, before a quote too; an
+        # opening U+2003 is no blank (kept: TestEnvReadAsCompose).
+        "blanks-after-the-separator": (f"A=\v1\nB=\f2\nC={NBSP}\"x\"\nN={NEL}y\nX=\r1\n",
+                                       {"A": "1", "B": "2", "C": '"x"', "N": "y", "X": "1"}, ""),
+        # export, then a space, a tab, a FF or a CR; VT and U+00A0 are not.
+        "export-separators": ("export A=1\nexport\tB=2\nexport\fC=3\nexport\rN=4\n",
+                              {"A": "1", "B": "2", "C": "3", "N": "4"}, ""),
+        "export-vt": ("export\vA=1\n", {"A": "", "export\vA": "1"}, ""),
+        "export-nbsp": (f"export{NBSP}A=1\n", {"A": "", f"export{NBSP}A": "1"}, ""),
+        # export glued to the separator is the name; export then a bare name.
+        "export-as-the-name": ("export=1\nB:2\n", {"export": "1", "B": "2"}, ""),
+        "export-then-a-bare-name": ("export A\nB=1\n", {"A": "", "B": "1"}, ""),
+        # Names Compose accepts.
+        "accepted-names": (f"[x]=1\n.=2\n-=3\n1A=4\n{E_ACUTE}=5\nA\tB=6\n",
+                           {"[x]": "1", ".": "2", "-": "3", "1A": "4", E_ACUTE: "5",
+                            "A\tB": "6"}, ""),
+        "bare-names": ("hello\nA=1\nworld\n", {"A": "1", "hello": ""}, ""),
+        "last-wins-even-empty": ("A=1\nA=\n", {"A": ""}, ""),
+        "bom-at-the-start": (f"{BOM}A=1\n", {"A": "1"}, ""),
+        # A NUL read as \001: kept in a value.
+        "nul-in-a-value": ("A=1\x002\n", {"A": "1\x012"}, ""),
+        # Refused: the first statement Compose refuses, with its line.
+        "unterminated-at-eof": ('A=1\nB="x\n', {}, f"2: {UNTERMINATED}"),
+        "unterminated-mid-file": ("A=1\nB='x\nC=2\n", {}, f"2: {UNTERMINATED}"),
+        "unterminated-mixed-quotes": ("A=1\nB=\"x'\n", {}, f"2: {UNTERMINATED}"),
+        "unterminated-escaped-close": ('A="x\\"\n', {}, f"1: {UNTERMINATED}"),
+        "dollar-in-a-name": ("A=1\n$A=1\n", {}, f"2: {INVALID_NAME}"),
+        "backslash-in-a-name": ("A\\=1\n", {}, f"1: {INVALID_NAME}"),
+        "slash-in-a-name": ("A=1\n\nA/B=1\n", {}, f"3: {INVALID_NAME}"),
+        "hash-in-a-name": ("A#B=1\n", {}, f"1: {INVALID_NAME}"),
+        "quote-in-a-name": ("A\"B=1\n", {}, f"1: {INVALID_NAME}"),
+        "space-in-a-name": ("A B=1\n", {}, f"1: {INVALID_NAME}"),
+        "em-space-in-a-name": (f"A{EM_SPACE}B=1\n", {}, f"1: {INVALID_NAME}"),
+        "em-space-before-the-separator": (f"A{EM_SPACE}=1\n", {}, f"1: {INVALID_NAME}"),
+        "ideographic-space-in-a-name": (f"A{IDEO_SPACE}B=1\n", {}, f"1: {INVALID_NAME}"),
+        "bom-on-a-later-line": (f"A=1\n{BOM}B=2\n", {}, f"2: {INVALID_NAME}"),
+        "nul-in-a-name": ("A\x00=1\n", {}, f"1: {INVALID_NAME}"),
+        "empty-name": ("A=1\n=1\n", {}, f"2: {INVALID_NAME}"),
+        "export-empty-name": ("export =1\n", {}, f"1: {INVALID_NAME}"),
+        "bare-export": ("export\nA=1\n", {}, f"1: {INVALID_NAME}"),
+        "bare-export-blanks-after": ("A=1\nexport \t\nB=2\n", {}, f"2: {INVALID_NAME}"),
+        "bare-export-space-then-vt": ("export \v\nA=1\n", {}, f"1: {INVALID_NAME}"),
+        # export then a VT, U+0085 or U+00A0 alone: the bare name export
+        # (its ending blanks dropped), accepted (Compose: A=1).
+        "export-vt-alone-a-bare-name": ("export\v\nA=1\n", {"A": "1", "export": ""}, ""),
+        "export-nel-alone-a-bare-name": (f"export{NEL}\nA=1\n", {"A": "1", "export": ""}, ""),
+        "export-nbsp-alone-a-bare-name": (f"export{NBSP}{NBSP}\v\nA=1\n",
+                                          {"A": "1", "export": ""}, ""),
+        "bare-name-with-a-space": ("A=1\nhello world\n", {}, f"2: {INVALID_NAME}"),
+        "words-after-quote": ('A="x" junk words\n', {}, f"1: {INVALID_NAME}"),
+        # The line counts the quoted value's lines (Compose names line 3, 2, 3).
+        "invalid-name-after-quoted-lines": ("NOTE='a\nb'\nA B=1\n", {}, f"3: {INVALID_NAME}"),
+        "words-after-a-closing-quote-line": ('A="x\ny" junk words\n', {}, f"2: {INVALID_NAME}"),
+        "crlf-invalid-name-after-quoted-lines": ("A='x\r\ny'\r\nB C=1\r\n", {},
+                                                 f"3: {INVALID_NAME}"),
+        "first-refused-statement-wins": ("A=1\nA B=1\nC='x\n", {}, f"2: {INVALID_NAME}"),
+        "unterminated-before-a-name": ("A='x\nA B=1\n", {}, f"1: {UNTERMINATED}"),
+        # A '$' Compose would replace in a key install-docker.sh reads.
+        **{f"dollar-unquoted-{key}": (f"A=1\n{key}=x$Y\n", {}, f"2: {DOLLAR.format(key)}")
+           for key in INSTALLER_KEYS},
+        **{f"dollar-double-quoted-{key}": (f'{key}="${{Y:-x}}"\n', {},
+                                           f"1: {DOLLAR.format(key)}")
+           for key in INSTALLER_KEYS},
+        **{f"dollar-single-quoted-{key}": (f"{key}='x$Y'\n", {key: "'x$Y'"}, "")
+           for key in INSTALLER_KEYS},
+        "dollar-in-another-key": ("MONITORING_IMAGE_NAME=a$X\nADECWATTS_PORT=$P\n",
+                                  {"MONITORING_IMAGE_NAME": "a$X", "ADECWATTS_PORT": "$P"}, ""),
+        "dollar-the-smallest-line": ("MONITORING_PTP_STACK=$a\nMONITORING_CONTAINER=$b\n"
+                                     "COMPOSE_PROJECT_NAME=p\nMONITORING_PTP_STACK=$c\n", {},
+                                     f"2: {DOLLAR.format('MONITORING_CONTAINER')}"),
+        # A quoted value spanning lines: the line it opens at, as an
+        # unterminated one's (not its closing quote's).
+        "dollar-quoted-lines-at-the-opening-line": ('A=1\nMONITORING_CONTAINER="$a\nb"\n', {},
+                                                    f"2: {DOLLAR.format('MONITORING_CONTAINER')}"),
+        "dollar-quoted-lines-the-smallest-line": ('MONITORING_CONTAINER="x\n\n$a"\n'
+                                                  "MONITORING_PTP_STACK=$b\n", {},
+                                                  f"1: {DOLLAR.format('MONITORING_CONTAINER')}"),
+        "dollar-the-last-assignment-only": ("MONITORING_CONTAINER=$a\nMONITORING_CONTAINER=b\n",
+                                            {"MONITORING_CONTAINER": "b"}, ""),
+        "dollar-after-an-invalid-name": ("MONITORING_CONTAINER=$a\nA B=1\n", {},
+                                         f"2: {INVALID_NAME}"),
+        "dollar-inside-a-quoted-note": ("NOTE='\nMONITORING_CONTAINER=$a\n'\n",
+                                        {"MONITORING_CONTAINER": ""}, ""),
+    }
+
+    @pytest.mark.parametrize("locale", [pytest.param(None, id="C"), *_locales()])
+    @pytest.mark.parametrize("case", list(CASES))
+    def test_statements_values_and_refusals(self, tmp_path, case, locale):
+        if locale:
+            _require_locale(locale)
+        text, values, refusal = self.CASES[case]
+        found, read = env_reading(tmp_path, text.encode(), tuple(values), locale)
+        assert found == refusal
+        assert read == {key: value.encode() for key, value in values.items()}
+
+    @pytest.mark.parametrize("locale", [pytest.param(None, id="C"), *_locales()])
+    def test_a_name_s_value_is_its_last_whole_statement(self, tmp_path, locale):
+        # Every installer key and setting through one file: a quoted NOTE
+        # holding stale assignments, then real ones (one empty).
+        if locale:
+            _require_locale(locale)
+        stale = "\n".join([*env_lines(STALE), *(f"{key}=stale" for key in INSTALLER_KEYS)])
+        text = "\n".join([*env_lines(RECORDED), f"NOTE='{stale}", "'",
+                          "MONITORING_PTP_STACK=none", "ADECWATTS_PORT="]) + "\n"
+        keys = (*SETTING_VARIABLES.values(), "MONITORING_PTP_STACK", "ADECWATTS_PORT")
+        found, read = env_reading(tmp_path, text.encode(), keys, locale)
+        assert found == ""
+        assert read == {**{SETTING_VARIABLES[label]: RECORDED[label].encode()
+                           for label in SETTING_LABELS},
+                        "MONITORING_PTP_STACK": b"none", "ADECWATTS_PORT": b""}
+
+
+class TestRefusedEnvFile:
+    """ADR 0019 amendment 5, C8 (rules 1, 6, 7) through whole runs: a launch .env
+    install-docker.sh refuses records nothing (the defaults shown, no recorded
+    preselection), its line on the Docker settings screen, Keep refused by the
+    existing box listing that line until a Change chooses a directory; under Change
+    a directory whose .env it refuses (the launch one in any spelling) refused by
+    its box, the same input again; one accepted ending the refusal; Esc keeping it.
+    A quoted value owning its lines; a newline shown as <LF>. A Pi 4B unless named."""
+
+    # (the .env's lines, the refused statement's line, its reason)
+    REFUSED = {
+        "unterminated-at-eof": ([*env_lines(RECORDED), 'MONITORING_IMAGE_NAME="stale'], 6,
+                                UNTERMINATED),
+        "unterminated-mid-file": ([*env_lines(RECORDED)[:2], "NOTE='open",
+                                   *env_lines(RECORDED)[2:]], 3, UNTERMINATED),
+        "mixed-quotes": (['MONITORING_CONTAINER="rec-container\'', *env_lines(RECORDED)], 1,
+                         UNTERMINATED),
+        "space-in-a-name": ([*env_lines(RECORDED), "exportX MONITORING_CONTAINER=stale"], 6,
+                            INVALID_NAME),
+        "dollar-in-a-name": ([*env_lines(RECORDED), "$MONITORING_CONTAINER=stale"], 6,
+                             INVALID_NAME),
+        "empty-name": ([*env_lines(RECORDED), "=stale"], 6, INVALID_NAME),
+        "bare-name-with-a-space": ([*env_lines(RECORDED), "hello world"], 6, INVALID_NAME),
+        "words-after-a-quote": ([*env_lines(RECORDED), 'NOTE="x" junk words'], 6, INVALID_NAME),
+        "nul-in-a-name": ([*env_lines(RECORDED), "MONITORING\0CONTAINER=stale"], 6, INVALID_NAME),
+        "ideographic-space-in-a-name": ([*env_lines(RECORDED), f"A{IDEO_SPACE}B=1"], 6,
+                                        INVALID_NAME),
+        "dollar-stack": ([*env_lines(RECORDED), "MONITORING_PTP_STACK=$STACK"], 6,
+                         DOLLAR.format("MONITORING_PTP_STACK")),
+        "dollar-container": ([*env_lines(RECORDED), 'MONITORING_CONTAINER="rec-$X"'], 6,
+                             DOLLAR.format("MONITORING_CONTAINER")),
+        "dollar-project": ([*env_lines(RECORDED), "COMPOSE_PROJECT_NAME=${P:-rec-project}"], 6,
+                           DOLLAR.format("COMPOSE_PROJECT_NAME")),
+        "first-statement-wins": ([*env_lines(RECORDED), "MONITORING_CONTAINER=$X", "A B=1",
+                                  "NOTE='open"], 7, INVALID_NAME),
+        "crlf": ([*env_lines(RECORDED), "A B=1"], 6, INVALID_NAME),
+        # A line holding only export (blanks after it or not): an empty name.
+        "bare-export-first": (["export", *env_lines(RECORDED)], 1, INVALID_NAME),
+        "bare-export-blanks-after": ([*env_lines(RECORDED), "export \t", "A=1"], 6, INVALID_NAME),
+    }
+
+    @pytest.mark.parametrize("msgbox", ["0", "255"], ids=["ok", "esc"])
+    @pytest.mark.parametrize("case", list(REFUSED))
+    def test_a_refused_file_records_nothing_and_keep_waits(self, host, case, msgbox):
+        host.model(PI4B)
+        host.extra["STUB_MSGBOX_STATUS"] = msgbox
+        lines_, line, reason = self.REFUSED[case]
+        before = recorded_env(host, env_body(lines_, newline="\r\n" if case == "crlf" else "\n"))
+        check_refused_file(host, before, line, reason)
+
+    @pytest.mark.parametrize("locale", [pytest.param(None, id="C"), *_locales()])
+    @pytest.mark.parametrize("case", ["unterminated-mid-file", "ideographic-space-in-a-name",
+                                      "dollar-container"])
+    def test_the_refusal_holds_in_every_locale(self, host, case, locale):
+        if locale:
+            _require_locale(locale)
+            host.extra.update({"LC_ALL": locale, "LANG": locale})
+        host.model(PI4B)
+        lines_, line, reason = self.REFUSED[case]
+        check_refused_file(host, recorded_env(host, env_body(lines_)), line, reason)
+
+    # Files install-docker.sh takes: (the .env's lines, the values shown, the labels marked).
+    ACCEPTED = {
+        # Single-quoted: no '$' replaced (the value marked, as any quoted one).
+        "dollar-single-quoted-container": ([*env_lines(RECORDED),
+                                            "MONITORING_CONTAINER='rec-$X'"],
+                                           {**RECORDED, "Container": "'rec-$X'"}, ("Container",)),
+        "dollar-single-quoted-project": ([*env_lines(RECORDED), "COMPOSE_PROJECT_NAME='rec-$X'"],
+                                         {**RECORDED, "Compose project": "'rec-$X'"},
+                                         ("Compose project",)),
+        "dollar-in-the-image": ([*env_lines(RECORDED), "MONITORING_IMAGE_NAME=rec-$X"],
+                                {**RECORDED, "Image": "rec-$X"}, ("Image",)),
+        "tab-inside-a-name": ([*env_lines(RECORDED), "MONITORING\tCONTAINER=stale"], RECORDED, ()),
+        "bare-name": ([*env_lines(RECORDED), "MONITORING_CONTAINER"], RECORDED, ()),
+        "statement-after-a-quote": (["NOTE='x' MONITORING_CONTAINER=rec-container",
+                                     *env_lines(RECORDED)[:1], *env_lines(RECORDED)[2:]],
+                                    RECORDED, ()),
+        "comment-after-a-quote": ([*env_lines(RECORDED),
+                                   "NOTE='x' #MONITORING_CONTAINER=stale"], RECORDED, ()),
+    }
+
+    @pytest.mark.parametrize("case", list(ACCEPTED))
+    def test_a_file_install_docker_sh_takes_is_read(self, host, case):
+        host.model(PI4B)
+        lines_, values, refused = self.ACCEPTED[case]
+        before = recorded_env(host, env_body(lines_))
+        TestEnvReadAsCompose._check(host, before, values, refused)
+
+    @pytest.mark.parametrize("locale", [pytest.param(None, id="C"), *_locales()])
+    @pytest.mark.parametrize("quote", ["'", '"'], ids=["single", "double"])
+    def test_keep_keeps_loopback_in_the_note_example(self, host, quote, locale):
+        # The NOTE quotes the old endpoints: they assign nothing, Keep passes
+        # the deployment's loopback endpoints.
+        if locale:
+            _require_locale(locale)
+            host.extra.update({"LC_ALL": locale, "LANG": locale})
+        host.model(PI4B)
+        before = recorded_env(host, env_body([
+            ENV_COMMENT, *env_lines(RECORDED), f"NOTE={quote}moved to loopback; was:",
+            "MONITORING_CONTROL_ADDR=0.0.0.0:9100", "MONITORING_DATA_ADDR=0.0.0.0:9101",
+            *env_lines(STALE)[:3], quote]))
+        TestEnvReadAsCompose._check(host, before, RECORDED, ())
+
+    @pytest.mark.parametrize("last", ["after", ""], ids=["value", "empty"])
+    def test_a_real_assignment_after_the_quote_is_taken(self, host, last):
+        host.model(PI4B)
+        before = recorded_env(host, env_body([
+            *env_lines(RECORDED), "NOTE=\"", "MONITORING_CONTAINER=stale-container", '"',
+            f"MONITORING_CONTAINER={last}"]))
+        TestEnvReadAsCompose._check(host, before, {
+            **RECORDED, "Container": "after" if last else DEFAULT_SETTINGS["Container"]}, ())
+
+    def test_the_recorded_stack_inside_a_quote_is_none(self, host):
+        # A CM4, nothing in place: the stack the file records (none), not the
+        # one quoted in the NOTE (container, a new install's preselection).
+        before = recorded_env(host, env_body([
+            ENV_COMMENT, "MONITORING_PTP_STACK=none", "NOTE='",
+            "MONITORING_PTP_STACK=container'"]))
+        choices, default = probed_stacks(host, "docker", "ppk2")
+        assert "none" in choices and "container" in choices
+        assert default == "none"
+        assert_nothing_changed(host, before)
+
+    def test_a_newline_is_shown_as_lf_and_a_cr_raw(self, host):
+        # Rule 7: the screen's line stays one line; the Keep box lists the same.
+        host.model(PI4B)
+        before = recorded_env(host, env_body([
+            *env_lines(RECORDED), 'MONITORING_IMAGE_NAME="rec', 'image"',
+            "MONITORING_CONTAINER=rec-container\r", "COMPOSE_PROJECT_NAME='rec\n\nproject'"]))
+        values = {**RECORDED, "Image": '"rec<LF>image"', "Container": "rec-container\r",
+                  "Compose project": "'rec<LF><LF>project'"}
+        TestEnvReadAsCompose._check(host, before, values, ("Image", "Container", "Compose project"))
+
+    def test_a_value_is_shown_cut_after_200_characters_a_backslash_named(self, host):
+        # Rule 7: the first 200 characters (the raw value's), then "..." when
+        # longer; a backslash as <backslash>, a newline as <LF>. 200 exactly: whole.
+        host.model(PI4B)
+        before = recorded_env(host, env_body([
+            "MONITORING_IMAGE_NAME='" + "i" * 198 + "'",
+            "MONITORING_CONTAINER='" + "c" * 199 + "'",
+            "COMPOSE_PROJECT_NAME='" + "p" * 197 + "\\", "q'",
+            "MONITORING_CONTROL_ADDR=127.0.0.1:9100\\",
+            "MONITORING_DATA_ADDR=\\" + "d" * 300]))
+        values = {"Image": "'" + "i" * 198 + "'",
+                  "Container": "'" + "c" * 199 + "...",
+                  "Compose project": "'" + "p" * 197 + "<backslash><LF>...",
+                  "Control endpoint": "127.0.0.1:9100<backslash>",
+                  "Data endpoint": "<backslash>" + "d" * 199 + "..."}
+        TestEnvReadAsCompose._check(host, before, values, SETTING_LABELS)
+
+    @pytest.mark.parametrize("locale", _locales())
+    def test_a_value_is_cut_after_200_characters_in_a_utf8_locale(self, host, locale):
+        # Characters, not bytes: an accented letter is one.
+        _require_locale(locale)
+        host.model(PI4B)
+        host.extra.update({"LC_ALL": locale, "LANG": locale})
+        before = recorded_env(host, env_body(["MONITORING_CONTAINER='" + E_ACUTE * 250 + "'"]))
+        TestEnvReadAsCompose._check(host, before,
+                                    {**DEFAULT_SETTINGS, "Container": "'" + E_ACUTE * 199 + "..."},
+                                    ("Container",))
+
+    def test_a_long_value_is_shown_cut_and_passed_whole(self, host):
+        # Rule 7: the cut is the screen's only; a valid 250-character
+        # container name, unmarked, reaches the installer whole on Keep.
+        host.model(PI4B)
+        long = "c" * 250
+        before = recorded_env(host, env_body(env_lines({**RECORDED, "Container": long})))
+        run = run_setup(host, [*TO_NAMES, no(), yes()])
+        assert run.returncode == 0, run.stderr
+        (shown,) = screens_named(run, "names")
+        assert shown["text"] == names_text(host.docker_dir,
+                                           {**RECORDED, "Container": "c" * 200 + "..."})
+        assert printed_command(run.stdout) == (
+            sorted(["DRIVERS=ppk2", *passed_settings(host.docker_dir,
+                                                     {**RECORDED, "Container": long})]),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert_nothing_changed(host, before)
+
+    @staticmethod
+    def _change_to(directories: list, endpoints: bool = True) -> list:
+        """Change, the names kept, ``directories``' answers, then the endpoints kept."""
+        return [yes(), text(DEFAULT_SETTINGS["Image"]), text(DEFAULT_SETTINGS["Container"]),
+                text(DEFAULT_SETTINGS["Compose project"]), *directories,
+                *([text(DEFAULT_SETTINGS["Control endpoint"]),
+                   text(DEFAULT_SETTINGS["Data endpoint"])] if endpoints else [])]
+
+    @pytest.mark.parametrize("other", ["absent", "valid-env", "env-a-directory"])
+    @pytest.mark.parametrize("spelling", ["{}", "{}/", "{}//"], ids=["as-launched", "trailing-slash",
+                                                                    "doubled-slash"])
+    def test_change_refuses_the_launch_directory_and_takes_another(self, host, spelling, other):
+        host.model(PI4B)
+        lines_, line, reason = self.REFUSED["space-in-a-name"]
+        before = recorded_env(host, env_body(lines_))
+        same = spelling.format(host.docker_dir)
+        directory = host.root / "srv" / "other"
+        if other == "valid-env":
+            recorded_deployment(host, directory=directory)
+        elif other == "env-a-directory":
+            (directory / ".env").mkdir(parents=True)
+        run = run_setup(host, [*TO_NAMES, *self._change_to([text(same), text(str(directory))]),
+                               no(),            # summary: Back, to the screen
+                               no(), yes()])    # Keep, then Print
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "names", "input", "input", "input", "input", "msgbox",
+                              "input", "input", "input", "summary", "names", "summary"]
+        (box,) = screens_named(run, "msgbox")
+        assert box["text"] == refused_dir_box(same, line, reason)
+        assert [screen["init"] for screen in screens_named(run, "input")][3:5] == [
+            str(host.docker_dir), same]
+        shown = screens_named(run, "names")
+        assert shown[0]["text"] == refused_names_text(host.docker_dir, line, reason)
+        # The directory chosen ends the refusal; the settings stay the defaults
+        # (another directory's .env is never read).
+        assert shown[1]["text"] == names_text(directory, DEFAULT_SETTINGS)
+        assert printed_command(run.stdout) == (
+            sorted(["DRIVERS=ppk2", *passed_settings(directory, DEFAULT_SETTINGS)]),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("locale", _locales())
+    def test_change_refuses_the_launch_directory_in_a_utf8_locale(self, host, locale):
+        _require_locale(locale)
+        host.extra.update({"LC_ALL": locale, "LANG": locale})
+        host.model(PI4B)
+        lines_, line, reason = self.REFUSED["ideographic-space-in-a-name"]
+        before = recorded_env(host, env_body(lines_))
+        directory = host.root / "srv" / "other"
+        run = run_setup(host, [*TO_NAMES, *self._change_to([text(str(host.docker_dir)),
+                                                             text(str(directory))]), yes()])
+        assert run.returncode == 0, run.stderr
+        (box,) = screens_named(run, "msgbox")
+        assert box["text"] == refused_dir_box(str(host.docker_dir), line, reason)
+        assert printed_command(run.stdout)[0] == sorted(
+            ["DRIVERS=ppk2", *passed_settings(directory, DEFAULT_SETTINGS)])
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("case", ["unterminated-mid-file", "dollar-stack", "mixed-quotes"])
+    def test_change_refuses_a_typed_directory_whose_env_is_refused(self, host, case):
+        # The launch directory holds no .env: another directory's refused one
+        # is refused all the same; a third accepted.
+        host.model(PI4B)
+        lines_, line, reason = self.REFUSED[case]
+        refused = host.root / "srv" / "refused"
+        refused_files = recorded_env(host, env_body(lines_), refused)
+        directory = host.root / "srv" / "other"
+        run = run_setup(host, [*TO_NAMES, *self._change_to([text(str(refused)),
+                                                             text(str(directory))]), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "names", "input", "input", "input", "input", "msgbox",
+                              "input", "input", "input", "summary"]
+        (box,) = screens_named(run, "msgbox")
+        assert box["text"] == refused_dir_box(str(refused), line, reason)
+        assert screens_named(run, "names")[0]["text"] == names_text(host.docker_dir,
+                                                                    DEFAULT_SETTINGS)
+        assert printed_command(run.stdout)[0] == sorted(
+            ["DRIVERS=ppk2", *passed_settings(directory, DEFAULT_SETTINGS)])
+        assert_nothing_changed(host)
+        assert {path.name: path.read_bytes() for path in refused.iterdir()} == refused_files
+
+    @pytest.mark.parametrize("where", ["image", "directory"])
+    def test_esc_under_change_keeps_the_refusal(self, host, where):
+        # Esc on the first input, or on the directory's after its refusal: back
+        # to the drivers, then the screen again with its line, Keep refused.
+        host.model(PI4B)
+        lines_, line, reason = self.REFUSED["dollar-container"]
+        before = recorded_env(host, env_body(lines_))
+        change = ([yes(), esc("inputbox")] if where == "image" else
+                  self._change_to([text(str(host.docker_dir)), esc("inputbox")], endpoints=False))
+        run = run_setup(host, [*TO_NAMES, *change, checklist("ppk2"), no(), *ABORT_FROM_NAMES])
+        assert run.returncode == 1, run.stderr
+        inputs = ["input"] if where == "image" else ["input"] * 4 + ["msgbox", "input"]
+        assert names(run) == [*START_NAMES, "names", *inputs, "drivers", "names", "msgbox",
+                              *ABORT_NAMES]
+        shown = screens_named(run, "names")
+        assert {screen["text"] for screen in shown} == {
+            refused_names_text(host.docker_dir, line, reason)}
+        assert screens_named(run, "msgbox")[-1]["text"] == refused_keep_box(host.docker_dir, line,
+                                                                            reason)
+        assert command_lines(run.stdout) == []
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("refused", [True, False], ids=["refused", "control"])
+    def test_a_refused_file_preselects_nothing(self, host, refused):
+        # A CM4 with the MV2: the recorded stack (none) and port (the second
+        # link) preselected only from a file install-docker.sh takes. A Change
+        # to another directory gets past the screen in both runs.
+        toml = host.toml()
+        host.serial(LINK_1, "ttyUSB0")
+        host.serial(LINK_2, "ttyUSB1")
+        before = recorded_deployment(host, extra=(f"ADECWATTS_PORT={host.port(LINK_2)}",
+                                                  *(["A B=1"] if refused else [])))
+        directory = host.root / "srv" / "other"
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2", "adecwatts"),
+                               enter_menu(), *self._change_to([text(str(directory))]),
+                               menu("existing"), text(str(toml)), enter_menu(), yes()])
+        assert run.returncode == 0, run.stderr
+        (ptp,) = screens_named(run, "ptp")
+        (port,) = screens_named(run, "mv2_port")
+        stack, link = ("container", LINK_1) if refused else ("none", LINK_2)
+        assert (highlighted(ptp), highlighted(port)) == (stack, link)
+        env, cmd = printed_command(run.stdout)
+        assert cmd == ["bash", str(host.install_docker_sh), "--ptp", stack]
+        assert f"ADECWATTS_PORT={host.port(link)}" in env
         assert_nothing_changed(host, before)
 
 
@@ -12237,3 +12850,4 @@ class TestTomlCheckOrder:
         assert (accepted.returncode, accepted.stdout.splitlines()[-1]) == (0, "accepted"), (
             accepted.stderr)
         assert_nothing_changed(host)
+

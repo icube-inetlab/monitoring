@@ -9,6 +9,7 @@ are read as text, and merged by ``docker compose config`` (which changes
 nothing) where the Docker CLI is installed.
 """
 
+import functools
 import json
 import os
 import re
@@ -16,11 +17,13 @@ import shlex
 import shutil
 import stat
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci_support import skip_unless_ci
 from docker_stub_support import write_docker_stub
 from drivers.registry import DRIVERS
 from service_support import service_stop_worst_case_s
@@ -3676,6 +3679,16 @@ def _env_deployment(deploy_dir: Path, lines) -> dict[str, bytes]:
 
 BOM = chr(0xFEFF)
 EM_SPACE = chr(0x2003)
+# The reasons install-docker.sh refuses a .env Compose refuses (amendment 5).
+UNTERMINATED = "an unterminated quoted value, which Compose refuses"
+INVALID_NAME = "an invalid name, which Compose refuses"
+
+
+@dataclass(frozen=True)
+class Refused:
+    """A .env refused before any change (amendment 5): its line, the reason."""
+    line: int
+    reason: str
 
 
 def _table(tmp_path) -> list[tuple[str, str]]:
@@ -3692,9 +3705,12 @@ class TestOldStack:
     (blanks around ``=``), after optional leading blanks and ``export`` plus
     blanks, its value's leading and trailing spaces and tabs dropped; the
     last assignment wins, even empty; comments and look-alike names assign
-    nothing. Moving to ptp-container from an old container stack, the OLD
-    container, when running, is stopped (``docker stop -t 35 <old>``) before
-    ``compose up``, also when MONITORING_CONTAINER now names another one;
+    nothing. Amendment 5 (TestEnvGrammar, TestDeployedEnvRead) reads it as
+    Compose v5.8.1 does: a tab-# stays in the value, the white space ending
+    it is dropped, a file Compose refuses (an unterminated quote, a BOM in a
+    later name) is refused before any change. Moving to ptp-container from
+    an old container stack, the OLD container, when running, is stopped
+    (``docker stop -t 35 <old>``) before ``compose up``, also when MONITORING_CONTAINER now names another one;
     nothing is stopped for another old stack, another new stack, or an old
     container not running. docker's name filters are regular expressions:
     decoys (``<old>-ptp``, the default name, the new name) run beside it.
@@ -3749,13 +3765,16 @@ class TestOldStack:
         (["MONITORING_PTP_STACK='container'"], True),
         (['MONITORING_PTP_STACK="container"\r'], True),
         (['MONITORING_PTP_STACK="host"'], False),
-        (['MONITORING_PTP_STACK="container'], False),
+        # (amendment 5) An unterminated quoted value: Compose refuses the file.
+        (['MONITORING_PTP_STACK="container'], Refused(3, UNTERMINATED)),
         (["MONITORING_PTP_STACK=container # moved later"], True),
-        (["MONITORING_PTP_STACK=container\t#note"], True),
+        # (amendment 5) The comment starts at " #" only: a tab-# stays in the value.
+        (["MONITORING_PTP_STACK=container\t#note"], False),
         (["MONITORING_PTP_STACK=host # not container"], False),
         (["MONITORING_PTP_STACK=container#note"], False),
-        # Blanks are space and tab only: an em space stays in the value.
-        (["MONITORING_PTP_STACK=container" + EM_SPACE], False),
+        # (amendment 5) The white space ending a value, an em space included,
+        # is dropped.
+        (["MONITORING_PTP_STACK=container" + EM_SPACE], True),
         # Comments after a real line assign nothing.
         (["MONITORING_PTP_STACK=container", "#MONITORING_PTP_STACK=host",
           "  # MONITORING_PTP_STACK=none", "# export MONITORING_PTP_STACK=host"], True),
@@ -3771,9 +3790,10 @@ class TestOldStack:
         # Another value.
         (["MONITORING_PTP_STACK = containers"], False),
         (["MONITORING_PTP_STACK=ptp-container"], False),
-        # (test-hardener) Quotes of two kinds are no pair: the value stays raw.
-        (["MONITORING_PTP_STACK=\"container'"], False),
-        (["MONITORING_PTP_STACK='container\""], False),
+        # (test-hardener) Quotes of two kinds are no pair: (amendment 5) the
+        # value is unterminated, the file refused.
+        (["MONITORING_PTP_STACK=\"container'"], Refused(3, UNTERMINATED)),
+        (["MONITORING_PTP_STACK='container\""], Refused(3, UNTERMINATED)),
         # The comment starts at the first blank-led '#'.
         (["MONITORING_PTP_STACK=container # a # b"], True),
         # A quoted value keeps a blank-led '#' (quotes removed, no comment).
@@ -3782,16 +3802,19 @@ class TestOldStack:
         # A backslash is a character (raw): no escape, no line continuation.
         (["MONITORING_PTP_STACK=contai\\ner"], False),
         (["MONITORING_PTP_STACK=container\\"], False),
-        # A BOM starts the file only: on a later line it is part of the name.
-        (["MONITORING_PTP_STACK=container", BOM + "MONITORING_PTP_STACK=host"], True),
+        # A BOM starts the file only: on a later line it is part of the name,
+        # (amendment 5) which Compose refuses.
+        (["MONITORING_PTP_STACK=container", BOM + "MONITORING_PTP_STACK=host"],
+         Refused(4, INVALID_NAME)),
         # (test-hardener) A quoted value ends at its closing quote, whatever
-        # follows dropped (a comment or text); a lone quote stays raw.
+        # follows dropped (a comment or text); (amendment 5) a lone quote is
+        # unterminated, the file refused.
         (['MONITORING_PTP_STACK="container" # note'], True),
         (["MONITORING_PTP_STACK='container' #x"], True),
         (['MONITORING_PTP_STACK="container"tail'], True),
         (['MONITORING_PTP_STACK="contai"ner'], False),
         (['MONITORING_PTP_STACK="host" container'], False),
-        (['MONITORING_PTP_STACK="'], False),
+        (['MONITORING_PTP_STACK="'], Refused(3, UNTERMINATED)),
         (['MONITORING_PTP_STACK="container" # was "host"'], True),
         # A final CR and the blanks before it dropped first.
         (['MONITORING_PTP_STACK="container" \r'], True),
@@ -3822,10 +3845,21 @@ class TestOldStack:
     @pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
     @pytest.mark.parametrize(("lines", "stopped"), STACK_LINES, ids=STACK_IDS)
     def test_the_old_stack_is_read_as_compose_reads_it(self, tmp_path, lines, stopped, locale):
-        _env_deployment(tmp_path / "deploy", lines)
+        before = _env_deployment(tmp_path / "deploy", lines)
         table = [("monitoring-service", "running"), ("monitoring-service-ptp", "running")]
         result, commands, src, deploy_dir = self._main(tmp_path, "--ptp", "ptp-container",
                                                        env={"LC_ALL": locale}, containers=table)
+        if isinstance(stopped, Refused):
+            # (amendment 5) A file Compose refuses: refused before any change,
+            # nothing called, the deployment and its containers as they were.
+            assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
+            assert stub_calls(tmp_path) == []
+            assert _errors(result.stderr) == [
+                f"[ERROR] {deploy_dir}/.env, line {stopped.line}: {stopped.reason}: "
+                "fix or remove it."]
+            assert _tree(deploy_dir) == before
+            assert _table(tmp_path) == table
+            return
         assert result.returncode == 0, result.stderr
         assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
                                    stop=self._stop("monitoring-service") if stopped else None)
@@ -4510,3 +4544,772 @@ class TestRecordsTomlSelfCopy:
             assert (deploy / f"{record}.toml").read_bytes() == self._holder(record, mv2,
                                                                           meter).content
         assert _tree(tmp_path / "at-up")[f"{driver}.toml"] == holder.content
+
+
+# ------------- ADR 0019 amendment 5 (C8): the .env read as Compose v5.8.1 reads it ----
+#
+# Every expectation of the grammar tables below (GRAMMAR, REFUSED) was read from
+# `docker compose config` (Compose v5.8.1) on the dev PC. The divergences the
+# spec keeps open are left unpinned: escapes inside quotes (compose_value does
+# not decode them), a NUL in a value (read as U+0001), a non-ASCII non-letter in
+# a name (accepted).
+
+LOCALES = ("C", "C.UTF-8", "fr_FR.UTF-8")
+NBSP = chr(0xA0)
+NEL = chr(0x85)
+IDEOGRAPHIC_SPACE = chr(0x3000)
+E_ACUTE = chr(0xE9)
+# Compose's blanks: inside and around a name, after its separator; with the
+# other Unicode white space, they open a statement and end an unquoted value.
+BLANKS = {"space": " ", "tab": "\t", "vt": "\v", "ff": "\f", "cr": "\r", "nel": NEL,
+          "nbsp": NBSP}
+OTHER_SPACES = {"ogham": chr(0x1680), "en-quad": chr(0x2000), "em-space": EM_SPACE,
+                "hair-space": chr(0x200A), "line-separator": chr(0x2028),
+                "paragraph-separator": chr(0x2029), "narrow-nbsp": chr(0x202F),
+                "math-space": chr(0x205F), "ideographic-space": IDEOGRAPHIC_SPACE}
+WHITE_SPACE = {**BLANKS, **OTHER_SPACES}
+# The values install-docker.sh reads from the deployment in place's .env.
+READ_KEYS = ("MONITORING_PTP_STACK", "MONITORING_CONTAINER", "COMPOSE_PROJECT_NAME")
+
+
+def _dollar(key: str) -> str:
+    """The reason a '$' in an installer key's value refuses the file."""
+    return f"{key} holds a '$', which Compose replaces"
+
+
+def _locale_key(name: str) -> str:
+    """A locale name as ``locale -a`` lists it, whatever the spelling: ``c.utf8``."""
+    return name.lower().replace("-", "")
+
+
+@functools.cache
+def _installed_locales() -> frozenset[str]:
+    """The locales ``locale -a`` lists (``_locale_key``'s form), read when a case
+    first needs them; none when it cannot run."""
+    try:
+        listed = subprocess.run(["locale", "-a"], capture_output=True, text=True,
+                                timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    return frozenset(_locale_key(name) for name in listed.split())
+
+
+def _require_locale(name: str) -> None:
+    """C always runs; a UTF-8 locale ``locale -a`` does not list fails the case in
+    CI and skips it elsewhere (``ci_support``'s rule)."""
+    if name != "C" and _locale_key(name) not in _installed_locales():
+        skip_unless_ci(f"no {name} locale")
+
+
+# The installer's own reading of a .env ($1), then of each key ($2...): its
+# refusal (env_file_refusal), each raw value (env_file_value) and the value
+# Compose applies (compose_value, through COMPOSE_VALUE), NUL-separated.
+READ_ENV = r'''
+text="$(env_file_text "$1")"
+shift
+printf '%s\0' "$(env_file_refusal "${text}")"
+for key in "$@"; do
+    raw="$(env_file_value "${key}" "${text}")"
+    compose_value "${raw}"
+    printf '%s\0%s\0' "${raw}" "${COMPOSE_VALUE}"
+done
+'''
+
+
+@dataclass
+class EnvReading:
+    """What install-docker.sh reads from a .env: the refusal (``<line>: <reason>``,
+    empty when accepted), and per key the raw value and the value applied."""
+    refusal: str
+    raw: dict[str, str]
+    applied: dict[str, str]
+
+
+def _read_env(tmp_path, text: str, keys=(), locale: str = "C") -> EnvReading:
+    """``text`` (UTF-8) as install-docker.sh, sourced, reads it under ``locale``."""
+    path = tmp_path / "read.env"
+    path.write_bytes(text.encode())
+    result = subprocess.run(
+        ["bash", "-c", f"source {shlex.quote(str(INSTALL_DOCKER_SH))}\n{READ_ENV}", "bash",
+         str(path), *keys],
+        env={"PATH": os.environ["PATH"], "LC_ALL": locale, "LANG": locale},
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
+    assert result.returncode == 0, result.stderr
+    parts = result.stdout.decode("utf-8", "surrogateescape").split("\0")
+    assert len(parts) == 2 + 2 * len(keys) and parts[-1] == "", parts
+    return EnvReading(parts[0], dict(zip(keys, parts[1:-1:2])),
+                      dict(zip(keys, parts[2:-1:2])))
+
+
+# (id, text, {key: the value Compose applies, None when the file assigns none}).
+GRAMMAR = [
+    # A quoted value spans lines; what it holds assigns nothing.
+    ("double-quoted-lines", 'A=1\nN="first\nA=2\nlast"\n', {"A": "1", "N": "first\nA=2\nlast"}),
+    ("single-quoted-lines", "A=1\nN='x\nA=2\ny'\n", {"A": "1", "N": "x\nA=2\ny"}),
+    ("escaped-double-quote-does-not-close", 'A="a\\"b"\nB=2\n', {"B": "2"}),
+    ("escaped-single-quote-does-not-close", "A='a\\'b'\nB=2\n", {"B": "2"}),
+    ("escaped-backslash-then-closing-quote", 'A="x\\\\"\nB=2\n', {"B": "2"}),
+    ("backslash-ending-a-line", 'A="x\\\ny"\nB=2\n', {"A": "x\\\ny", "B": "2"}),
+    ("blank-lines-and-comments-inside", 'A="x\n\n# c\ny"\nB=2\n',
+     {"A": "x\n\n# c\ny", "B": "2"}),
+    ("tracked-keys-inside",
+     "MONITORING_CONTAINER=mon-a\nNOTE='\nMONITORING_CONTAINER=mon-b\n"
+     "MONITORING_PTP_STACK=host\nCOMPOSE_PROJECT_NAME=other\n"
+     "MONITORING_CONTROL_ADDR=0.0.0.0:9100\n'\n",
+     {"MONITORING_CONTAINER": "mon-a", "MONITORING_PTP_STACK": None,
+      "COMPOSE_PROJECT_NAME": None, "MONITORING_CONTROL_ADDR": None}),
+    ("real-assignment-after", 'N="x\nA=2"\nA=3\n', {"A": "3", "N": "x\nA=2"}),
+    ("real-empty-assignment-after", 'N="x\nA=2"\nA=\n', {"A": "", "N": "x\nA=2"}),
+    # After the closing quote, the rest of its line is a further statement.
+    ("statement-after-a-closing-quote", 'A="x" B=2\n', {"A": "x", "B": "2"}),
+    ("statement-glued-to-a-closing-quote", 'A="x"B=2\n', {"A": "x", "B": "2"}),
+    ("comment-after-a-closing-quote", "A='x' #c B=3\n", {"A": "x", "B": None}),
+    ("bare-name-after-a-closing-quote", 'A="x" junk\n', {"A": "x", "junk": None}),
+    ("statement-after-a-spanning-quote", 'N="x\ny" A=2\n', {"N": "x\ny", "A": "2"}),
+    # (test-hardener) A statement after a closing quote opens as one at a
+    # line's start: after any white space, '#' a comment, export allowed.
+    ("ideographic-space-after-a-closing-quote", f'A="x"{IDEOGRAPHIC_SPACE}B=2\n',
+     {"A": "x", "B": "2"}),
+    ("comment-glued-to-a-closing-quote", 'A="x"#c B=2\n', {"A": "x", "B": None}),
+    ("export-after-a-closing-quote", 'A="x" export B=2\n', {"A": "x", "B": "2"}),
+    ("export-glued-to-a-closing-quote", 'A="x"export B=2\n', {"A": "x", "B": "2"}),
+    ("no-final-newline", "A=1\nB=2", {"A": "1", "B": "2"}),
+    ("quoted-without-final-newline", 'A="x"', {"A": "x"}),
+    ("quote-inside-an-unquoted-value", 'N=a"b\nA=1\n', {"N": 'a"b', "A": "1"}),
+    ("quotes-ending-an-unquoted-value", 'A=x"y"\n', {"A": 'x"y"'}),
+    ("quotes-in-a-comment-line", "# it's \"here\nA=1\n", {"A": "1"}),
+    ("quoted-after-blanks", "A=  'x'\n", {"A": "x"}),
+    ("quoted-final-newline", 'A="x\n"\n', {"A": "x\n"}),
+    ("single-quoted-final-newlines", "A='x\n\n'\n", {"A": "x\n\n"}),
+    ("single-quoted-hash", "A='x #y'\n", {"A": "x #y"}),
+    ("single-quoted-dollar", "MONITORING_PTP_STACK='$x'\n", {"MONITORING_PTP_STACK": "$x"}),
+    ("empty-quotes", 'A=""\nB=\'\'\n', {"A": "", "B": ""}),
+    # The comment cut: an ASCII space then '#'.
+    ("comment-cut", "A=1 #c\nB=x\t#c\nC=1#c\nD=a  #c # d\n",
+     {"A": "1", "B": "x\t#c", "C": "1#c", "D": "a"}),
+    ("comment-after-the-separator", "A= #c\n", {"A": "#c"}),
+    ("vt-then-comment", "A=x\v #c\nB=y\v#c\n", {"A": "x", "B": "y\v#c"}),
+    ("white-space-inside-a-value", "A=a b\tc\n", {"A": "a b\tc"}),
+    ("cr-then-vt-ending-a-value", "A=v\r\v\n", {"A": "v"}),
+    # Names Compose accepts.
+    ("tab-inside-a-name", "A\tB=1\nC=3\n", {"C": "3"}),
+    ("brackets-dot-dash-digit", "[x]=1\nA.B=2\nA-B=3\n1A=4\nA=5\n", {"A": "5"}),
+    ("non-ascii-letter", f"{E_ACUTE}=1\nA=2\n", {"A": "2"}),
+    ("non-latin-letters", f"{chr(0x4E2D)}{chr(0x3B1)}B=1\nA=2\n", {"A": "2"}),
+    ("bare-name", "C\nA=1\n", {"A": "1", "C": None}),
+    ("bare-name-after-an-assignment", "A=1\nA\nB=2\n", {"A": "1", "B": "2"}),
+    ("colon-and-spaces", "A: 1\nB :2\nC = 3\n", {"A": "1", "B": "2", "C": "3"}),
+    ("bom-at-the-start", f"{BOM}A=bom\n", {"A": "bom"}),
+    # export: followed by a space, tab, FF or CR (then any blanks).
+    ("export-space", "export A=1\n", {"A": "1"}),
+    ("export-tab", "export\tA=1\n", {"A": "1"}),
+    ("export-ff", "export\fA=1\n", {"A": "1"}),
+    ("export-cr", "export\rA=1\n", {"A": "1"}),
+    ("export-then-blanks", f"export \t{NBSP}\v A=1\n", {"A": "1"}),
+    ("export-vt-is-a-name", "export\vA=1\n", {"A": None}),
+    ("export-nbsp-is-a-name", f"export{NBSP}A=1\n", {"A": None}),
+    ("export-nel-is-a-name", f"export{NEL}A=1\n", {"A": None}),
+    ("export-glued-is-a-name", "exportA=1\n", {"A": None}),
+    # (test-hardener, revision 4) export then a VT, NEL or NBSP and nothing
+    # else: the bare name ``export``, accepted, as Compose does.
+    ("export-vt-alone", "export\v\nA=1\n", {"A": "1", "export": None}),
+    ("export-nel-alone", f"export{NEL}\nA=1\n", {"A": "1", "export": None}),
+    ("export-nbsp-alone", f"export{NBSP}\nA=1\n", {"A": "1", "export": None}),
+    ("export-nbsp-then-a-space-alone", f"export{NBSP} \nA=1\n", {"A": "1", "export": None}),
+    ("export-vt-then-a-tab-alone", "export\v\t\nA=1\n", {"A": "1", "export": None}),
+    # A NUL in a value: the file accepted, the other keys read (the value
+    # itself kept open).
+    ("nul-in-a-value", "A=1\0B\nB=2\n", {"B": "2"}),
+    ("crlf", "A=1\r\nB=\"x\"\r\nC='y'\r\nD=z #c\r\n", {"A": "1", "B": "x", "C": "y", "D": "z"}),
+    ("quoted-then-blank-and-cr", 'A="x" \r\nB=2\n', {"A": "x", "B": "2"}),
+    # Last assignment wins, even empty.
+    ("last-wins", "A=1\nA=2\n", {"A": "2"}),
+    ("last-wins-even-empty", "A=1\nA=\nB=1\nB=\"\"\nC=1\nC=''\n", {"A": "", "B": "", "C": ""}),
+    ("blank-lines", "\n\n \t\nA=1\n\n", {"A": "1"}),
+    *[(f"{name}-opens-a-line", f"{space}A=1\n{space}{space}B=2\n", {"A": "1", "B": "2"})
+      for name, space in WHITE_SPACE.items()],
+    *[(f"{name}-ends-a-value", f"A=1{space}\nB=x y{space}{space}\n", {"A": "1", "B": "x y"})
+      for name, space in WHITE_SPACE.items()],
+    *[(f"{name}-inside-a-value", f"A=a{space}b\n", {"A": f"a{space}b"})
+      for name, space in WHITE_SPACE.items()],
+    *[(f"{name}-around-the-separator", f"A{space}={space}1\n", {"A": "1"})
+      for name, space in BLANKS.items()],
+    *[(f"{name}-inside-a-name", f"X{space}Y=1\nA=2\n", {"A": "2"})
+      for name, space in BLANKS.items() if name != "space"],
+    *[(f"{name}-opening-a-value", f"A={space}1\n", {"A": f"{space}1"})
+      for name, space in OTHER_SPACES.items()],
+]
+
+# (id, text, the refusal: "<line>: <reason>") for files Compose refuses.
+REFUSED = [
+    ("unterminated-double", 'A=1\nB="x\nC=2\n', f"2: {UNTERMINATED}"),
+    ("unterminated-single", "B='x\nC=2\n", f"1: {UNTERMINATED}"),
+    ("unterminated-without-final-newline", 'A=1\nB="x', f"2: {UNTERMINATED}"),
+    ("unterminated-mid-file", "A=1\nB='x\nC=2\nD=\"y\"\nE=3\n", f"2: {UNTERMINATED}"),
+    ("escaped-quote-does-not-close", "A='a\\'b\nB=2\n", f"1: {UNTERMINATED}"),
+    ("escaped-double-quote-at-the-end", 'A="x\\"\n', f"1: {UNTERMINATED}"),
+    ("mixed-quotes", "A=\"x'\n", f"1: {UNTERMINATED}"),
+    ("lone-quote", 'A="\n', f"1: {UNTERMINATED}"),
+    ("dollar-in-a-name", "A=1\n$A=1\n", f"2: {INVALID_NAME}"),
+    ("backslash-in-a-name", "A\\B=1\n", f"1: {INVALID_NAME}"),
+    ("space-in-a-name", "A B=1\n", f"1: {INVALID_NAME}"),
+    ("slash-in-a-name", "A/B=1\n", f"1: {INVALID_NAME}"),
+    ("hash-in-a-name", "A#B=1\n", f"1: {INVALID_NAME}"),
+    ("quote-in-a-name", 'A"B=1\n', f"1: {INVALID_NAME}"),
+    ("nul-in-a-name", "A\0B=1\n", f"1: {INVALID_NAME}"),
+    ("em-space-inside-a-name", f"A{EM_SPACE}B=1\n", f"1: {INVALID_NAME}"),
+    ("em-space-before-the-separator", f"A{EM_SPACE}=1\n", f"1: {INVALID_NAME}"),
+    ("ideographic-space-inside-a-name", f"A{IDEOGRAPHIC_SPACE}B=1\n", f"1: {INVALID_NAME}"),
+    ("bom-on-a-later-line", f"A=1\n{BOM}B=2\n", f"2: {INVALID_NAME}"),
+    ("empty-name", "A=1\n=1\n", f"2: {INVALID_NAME}"),
+    ("export-empty-name", "export =1\n", f"1: {INVALID_NAME}"),
+    ("export-then-nothing", "export \nA=1\n", f"1: {INVALID_NAME}"),
+    # (A bare export as the file's last bytes, no newline after it: Compose
+    # accepts it, the reader refuses it; kept open, unpinned.)
+    ("export-then-a-newline", "export\nA=1\n", f"1: {INVALID_NAME}"),
+    ("export-then-crlf", "A=1\nexport\r\nB=2\n", f"2: {INVALID_NAME}"),
+    ("indented-export-then-a-newline", " export\nA=1\n", f"1: {INVALID_NAME}"),
+    ("bare-name-with-a-space", "hello world\nA=1\n", f"1: {INVALID_NAME}"),
+    ("bare-words-after-a-closing-quote", 'A="x" junk words\n', f"1: {INVALID_NAME}"),
+    ("invalid-name-after-a-spanning-quote", 'N="x\ny" bad name=1\n', f"2: {INVALID_NAME}"),
+    # (test-hardener) An unterminated value opening after a spanning quote:
+    # the line where it opens, not the line where its statement's line began.
+    ("unterminated-after-a-spanning-quote", 'N="x\ny" B="z\nA=1\n', f"2: {UNTERMINATED}"),
+    # (test-hardener) export's blanks are Compose's blanks only: an em space
+    # after them is part of the name; NBSP alone is no export separator, so
+    # the space after it is a space in the name.
+    ("export-then-an-em-space", f"export {EM_SPACE}A=1\n", f"1: {INVALID_NAME}"),
+    ("export-nbsp-then-a-space", f"export{NBSP} A=1\n", f"1: {INVALID_NAME}"),
+    ("export-after-a-closing-quote-then-a-space-in-a-name", 'A="x" export B C=1\n',
+     f"1: {INVALID_NAME}"),
+    # The first statement Compose refuses.
+    ("invalid-name-before-an-unterminated-quote", 'A B=1\nC="x\n', f"1: {INVALID_NAME}"),
+    ("unterminated-quote-holding-an-invalid-name", 'C="x\nA B=1\n', f"1: {UNTERMINATED}"),
+    ("invalid-name-after-a-quote-holding-one", 'A=1\nC="x\nA B=1\n"\nD E=1\n',
+     f"5: {INVALID_NAME}"),
+]
+
+# (id, text, the refusal or "") for a '$' install-docker.sh could not tell the
+# value of: Compose accepts these files and replaces it.
+DOLLARS = [
+    *[case for key in READ_KEYS for case in [
+        (f"{key}-unquoted", f"A=1\n{key}=a$b\n", f"2: {_dollar(key)}"),
+        (f"{key}-braces", f"{key}=${{X:-y}}\n", f"1: {_dollar(key)}"),
+        (f"{key}-double-quoted", f'A=1\n{key}="$x"\n', f"2: {_dollar(key)}"),
+        (f"{key}-double-quoted-spanning", f'{key}="a\n$b"\nA=1\n', f"1: {_dollar(key)}"),
+        (f"{key}-export-and-blanks", f"export {key} = $x\n", f"1: {_dollar(key)}"),
+        (f"{key}-single-quoted", f"{key}='$x'\n", ""),
+        (f"{key}-superseded", f"{key}=$x\n{key}=ok\n", ""),
+        (f"{key}-last", f"{key}=ok\nA=1\n{key}=$x\n", f"3: {_dollar(key)}"),
+        (f"{key}-last-of-two", f"{key}=$a\nA=1\n{key}=$b\n", f"3: {_dollar(key)}"),
+        (f"{key}-lookalikes", f"{key}_X=$x\nX{key}=$x\n", ""),
+        (f"{key}-inside-another-quoted-value", f"NOTE='\n{key}=$x\n'\n", ""),
+        # (test-hardener) The assignment's own line: after a spanning quote,
+        # the quote's closing line.
+        (f"{key}-after-a-spanning-quote", f'A=1\nN="x\ny" {key}=$c\n', f"3: {_dollar(key)}"),
+    ]],
+    ("another-key", 'MONITORING_CONTROL_ADDR=$x\nNOTE="${X}"\nMONITORING_IMAGE_NAME=$i\n', ""),
+    ("smallest-line-project", "A=1\nCOMPOSE_PROJECT_NAME=p$x\nMONITORING_CONTAINER=$c\n"
+     "MONITORING_PTP_STACK=$s\n", f"2: {_dollar('COMPOSE_PROJECT_NAME')}"),
+    ("smallest-line-stack", "MONITORING_CONTAINER=ok\nMONITORING_PTP_STACK=$s\n"
+     "COMPOSE_PROJECT_NAME=p$x\nMONITORING_CONTAINER=$c\n", f"2: {_dollar('MONITORING_PTP_STACK')}"),
+    ("smallest-line-container", "MONITORING_CONTAINER=$c\nCOMPOSE_PROJECT_NAME=p$x\n",
+     f"1: {_dollar('MONITORING_CONTAINER')}"),
+    ("syntax-first", "MONITORING_PTP_STACK=$x\nA B=1\n", f"2: {INVALID_NAME}"),
+    ("unterminated-first", 'MONITORING_CONTAINER=$x\nA="y\n', f"2: {UNTERMINATED}"),
+]
+
+# (id, text, key, the raw value env_file_value returns).
+RAW = [
+    ("double-quoted-then-comment", 'A="x" #c\n', "A", '"x"'),
+    ("escaped-double-quote", 'A="a\\"b"\n', "A", '"a\\"b"'),
+    ("escaped-single-quote", "A='a\\'b'\n", "A", "'a\\'b'"),
+    ("escaped-backslash", 'A="x\\\\"\n', "A", '"x\\\\"'),
+    ("spanning", 'A="x\n y\n"\n', "A", '"x\n y\n"'),
+    ("glued-statement", "A='x'B=2\n", "A", "'x'"),
+    ("cr-kept", "A=v\r\n", "A", "v\r"),
+    ("cr-kept-vt-dropped", "A=v\r\v\n", "A", "v\r"),
+    ("comment-kept", "A=v #c \n", "A", "v #c"),
+    ("tab-comment-kept", "A=v\t#c\n", "A", "v\t#c"),
+    ("em-space-dropped", f"A=v{EM_SPACE}\n", "A", "v"),
+    ("blanks-dropped", f"{IDEOGRAPHIC_SPACE}A {NBSP}= \tv\t \v{IDEOGRAPHIC_SPACE}\n", "A", "v"),
+    ("last-empty", "A=1\nA=\n", "A", ""),
+    ("none", "B=1\n", "A", ""),
+]
+
+
+def _ids(table) -> list[str]:
+    return [case[0] for case in table]
+
+
+class TestEnvGrammar:
+    """install-docker.sh's .env reader (env_file_value, compose_value,
+    env_file_refusal on env_file_text's text) against Compose v5.8.1's dotenv
+    grammar, byte-wise in every locale (ADR 0019 amendment 5, C8 rules 1-5)."""
+
+    @pytest.mark.parametrize("locale", LOCALES)
+    @pytest.mark.parametrize(("case", "text", "expected"), GRAMMAR, ids=_ids(GRAMMAR))
+    def test_an_accepted_file_reads_as_compose_applies_it(self, tmp_path, case, text, expected,
+                                                         locale):
+        _require_locale(locale)
+        reading = _read_env(tmp_path, text, tuple(expected), locale)
+        assert reading.refusal == ""
+        # Unset or empty: the same to the installer (the manifest's default).
+        assert reading.applied == {key: value or "" for key, value in expected.items()}
+        assert [key for key, value in expected.items()
+                if value is None and reading.raw[key] != ""] == []
+
+    @pytest.mark.parametrize("locale", LOCALES)
+    @pytest.mark.parametrize(("case", "text", "refusal"), REFUSED + DOLLARS,
+                             ids=_ids(REFUSED + DOLLARS))
+    def test_the_refusal_is_the_first_statement_compose_refuses(self, tmp_path, case, text,
+                                                               refusal, locale):
+        _require_locale(locale)
+        assert _read_env(tmp_path, text, (), locale).refusal == refusal
+
+    @pytest.mark.parametrize("locale", LOCALES)
+    @pytest.mark.parametrize(("case", "text", "key", "raw"), RAW, ids=_ids(RAW))
+    def test_the_raw_value_keeps_quotes_a_cr_and_a_comment(self, tmp_path, case, text, key, raw,
+                                                           locale):
+        _require_locale(locale)
+        assert _read_env(tmp_path, text, (key,), locale).raw == {key: raw}
+
+    COMPOSE_VALUES = [
+        # A quoted value: the text between its quotes, a final newline kept.
+        ('"x\n"', "x\n"), ("'x\n\n'", "x\n\n"), ('"a\nb"', "a\nb"), ('"x"', "x"), ("''", ""),
+        ("'x #y'", "x #y"), ('"x\t "', "x\t "), ("' x\r'", " x\r"),
+        # Another: cut at its first " #", its ending white space dropped, a CR
+        # included; white space inside kept.
+        ("v #c", "v"), ("v #c # d", "v"), ("v  #c", "v"), ("v\t #c", "v"), ("v\t#c", "v\t#c"),
+        ("v#c", "v#c"), ("#c", "#c"), ("v\r", "v"), ("v \r", "v"), ("v #c\r", "v"),
+        (f"v{EM_SPACE}\r", "v"), (f"v\r{IDEOGRAPHIC_SPACE}", "v"), (f"v{NBSP}", "v"),
+        (f"v{NEL} #c", "v"), ("v\v\f", "v"), ("a b\tc", "a b\tc"), ("", ""),
+    ]
+
+    @pytest.mark.parametrize("locale", LOCALES)
+    @pytest.mark.parametrize(("raw", "value"), COMPOSE_VALUES)
+    def test_compose_value_returns_through_compose_value(self, tmp_path, raw, value, locale):
+        _require_locale(locale)
+        script = (f"source {shlex.quote(str(INSTALL_DOCKER_SH))}\n"
+                  'COMPOSE_VALUE=stale; compose_value "$1"; printf "\\0%s" "${COMPOSE_VALUE}"')
+        result = subprocess.run(["bash", "-c", script, "bash", raw],
+                                env={"PATH": os.environ["PATH"], "LC_ALL": locale,
+                                     "LANG": locale},
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                                check=False)
+        assert result.returncode == 0, result.stderr
+        printed, returned = result.stdout.decode("utf-8", "surrogateescape").split("\0")
+        assert (printed, returned) == ("", value)
+
+
+SHARED_READER_START = "# Compose's blanks"
+
+
+def _shared_reader(script: Path) -> str:
+    """The reader block both installers share: from its first comment line through
+    env_file_text's closing brace."""
+    lines = script.read_text().splitlines(keepends=True)
+    start = [i for i, line in enumerate(lines) if line.startswith(SHARED_READER_START)]
+    assert len(start) == 1, f"{script.name}: {len(start)} '{SHARED_READER_START}' lines"
+    text_fn = [i for i, line in enumerate(lines) if line.startswith("env_file_text() {")]
+    assert len(text_fn) == 1 and text_fn[0] > start[0], script.name
+    end = next(i for i in range(text_fn[0], len(lines)) if lines[i] == "}\n")
+    return "".join(lines[start[0]:end + 1])
+
+
+def test_the_shared_reader_block_is_the_same_in_both_installers():
+    # setup.sh's wizard must refuse exactly what install-docker.sh refuses: the
+    # same block, byte for byte.
+    setup = _shared_reader(INSTALL_DOCKER_SH.parent / "setup.sh")
+    installer = _shared_reader(INSTALL_DOCKER_SH)
+    assert setup == installer
+    # The control: the block holds the reader, not a stray match.
+    for function in ("env_file_value() {", "env_file_refusal() {", "env_file_text() {"):
+        assert f"\n{function}\n" in installer, function
+
+
+def _env_in_place(deploy_dir: Path, text: str) -> dict[str, bytes]:
+    """A deployment directory with its manifest and a .env of ``text`` (UTF-8, as
+    written, line 1 its first line); its tree."""
+    deploy_dir.mkdir(parents=True)
+    (deploy_dir / "docker-compose.yml").write_text("# the earlier manifest\n")
+    (deploy_dir / ".env").write_bytes(text.encode())
+    return _tree(deploy_dir)
+
+
+class TestDeployedEnvRead:
+    """The deployment in place's .env, read once before any change (C8 rule 5):
+    refused before any docker, systemctl, git or temporary-directory call, its
+    directory byte for byte, exit 1, the exact [ERROR] line; accepted, only the
+    genuine old container stopped by a move to ptp-container."""
+
+    PTP = ("docker-compose.yml", PTP_FILE)
+    TABLE = [("monitoring-service", "running"), ("mon-a", "running"), ("mon-b", "running")]
+    # How a run would otherwise act: a move to ptp-container stopping the old
+    # container and retiring the units in use, --ptp-only, the host stack.
+    HOW = {
+        "default": ([], {}, {}),
+        "ptp-container": (["--ptp", "ptp-container"], {"STOP_HOST_PTP": "1"},
+                          {"active": HOST_UNITS, "enabled": HOST_UNITS}),
+        "ptp-only": (["--ptp-only"], {"STOP_HOST_PTP": "1"},
+                     {"active": HOST_UNITS, "enabled": HOST_UNITS}),
+        "host": (["--ptp", "host"], {}, {"active": HOST_UNITS}),
+    }
+    REFUSALS = [
+        ("unterminated", 'COMPOSE_PROJECT_NAME=monitoring\nMONITORING_PTP_STACK=container\n'
+         "NOTE='it\\'s\nMONITORING_CONTAINER=mon-a\n", f"3: {UNTERMINATED}"),
+        ("invalid-name", "MONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-a\n"
+         "MONITORING CONTAINER=mon-b\n", f"3: {INVALID_NAME}"),
+        ("bom-on-a-later-line", f"MONITORING_PTP_STACK=container\n{BOM}MONITORING_CONTAINER=mon-a\n",
+         f"2: {INVALID_NAME}"),
+        ("nul-in-a-name", "MONITORING_PTP_STACK=container\nMON\0=1\n", f"2: {INVALID_NAME}"),
+        ("em-space-in-a-name", f"MONITORING_PTP_STACK=container\nMONITORING_CONTAINER{EM_SPACE}=a\n",
+         f"2: {INVALID_NAME}"),
+        ("dollar-stack", "MONITORING_PTP_STACK=${STACK:-container}\n",
+         f"1: {_dollar('MONITORING_PTP_STACK')}"),
+        ("dollar-container", 'MONITORING_PTP_STACK=container\nMONITORING_CONTAINER="mon-$X"\n',
+         f"2: {_dollar('MONITORING_CONTAINER')}"),
+        ("dollar-project", "MONITORING_PTP_STACK=container\nCOMPOSE_PROJECT_NAME=$P\n",
+         f"2: {_dollar('COMPOSE_PROJECT_NAME')}"),
+    ]
+
+    def _main(self, tmp_path, *args, env=None, **kwargs):
+        return TestPtpContainer()._main(tmp_path, *args, env=env, **kwargs)
+
+    @staticmethod
+    def _stop(name: str) -> str:
+        return f"docker stop -t {STOP_S} {name} [DRIVERS=ppk2]"
+
+    def _assert_refused(self, tmp_path, result, commands, deploy_dir, before, line):
+        assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
+        # Not even a unit's query or a temporary directory: right after the root check.
+        assert stub_calls(tmp_path) == []
+        assert _errors(result.stderr) == [line]
+        assert "Starting Docker-only installation" not in result.stdout
+        assert _tree(deploy_dir) == before
+        assert not (tmp_path / "at-up").exists()
+        assert _table(tmp_path) == self.TABLE
+
+    @pytest.mark.parametrize("how", list(HOW))
+    @pytest.mark.parametrize(("case", "text", "refusal"), REFUSALS, ids=_ids(REFUSALS))
+    def test_a_refused_file_is_refused_before_any_change(self, tmp_path, case, text, refusal,
+                                                         how):
+        before = _env_in_place(tmp_path / "deploy", text)
+        args, env, units = self.HOW[how]
+        result, commands, _, deploy_dir = self._main(tmp_path, *args, env=env,
+                                                     containers=self.TABLE, **units)
+        line, reason = refusal.split(": ", 1)
+        self._assert_refused(tmp_path, result, commands, deploy_dir, before,
+                             f"[ERROR] {deploy_dir}/.env, line {line}: {reason}: fix or remove it.")
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_an_unreadable_file_is_refused_before_any_change(self, tmp_path, how):
+        deploy_dir = tmp_path / "deploy"
+        before = _env_in_place(deploy_dir, "MONITORING_PTP_STACK=container\n")
+        (deploy_dir / ".env").chmod(0)
+        args, env, units = self.HOW[how]
+        try:
+            result, commands, _, _ = self._main(tmp_path, *args, env=env,
+                                                containers=self.TABLE, **units)
+        finally:
+            (deploy_dir / ".env").chmod(0o644)
+        self._assert_refused(tmp_path, result, commands, deploy_dir, before,
+                             f"[ERROR] Cannot read {deploy_dir}/.env.")
+
+    # (test-hardener) The read comes right AFTER the root check (C8 rule 5):
+    # the refusals made before the root check, and the root check itself, win
+    # over a refused .env; the .env's line never shows.
+
+    @pytest.mark.parametrize(("case", "text", "refusal"), REFUSALS, ids=_ids(REFUSALS))
+    def test_the_root_check_comes_before_the_read(self, tmp_path, case, text, refusal):
+        deploy_dir = tmp_path / "deploy"
+        before = _env_in_place(deploy_dir, text)
+        result, commands, _ = call(
+            tmp_path, _probe_docker(tmp_path, deploy_dir) + NOT_ROOT + "main --ptp ptp-container",
+            {"MONITORING_DOCKER_DIR": str(deploy_dir)}, containers=self.TABLE)
+        assert (result.returncode, commands) == (17, []), result.stdout + result.stderr
+        assert _errors(result.stderr) == []
+        assert stub_calls(tmp_path) == []
+        assert _tree(deploy_dir) == before
+        assert _table(tmp_path) == self.TABLE
+
+    @pytest.mark.parametrize("root", [True, False], ids=["root", "not-root"])
+    def test_a_refusal_before_the_root_check_comes_before_the_read(self, tmp_path, root):
+        deploy_dir = tmp_path / "deploy"
+        before = _env_in_place(deploy_dir, "MONITORING_PTP_STACK=container\nA B=1\n")
+        result, commands, _ = call(
+            tmp_path, _probe_docker(tmp_path, deploy_dir) + ("" if root else NOT_ROOT) + "main",
+            {"MONITORING_DOCKER_DIR": str(deploy_dir), "DRIVERS": "ppk3"}, containers=self.TABLE)
+        assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
+        errors = _errors(result.stderr)
+        assert len(errors) == 1, errors
+        assert errors[0].startswith("[ERROR] Unknown driver 'ppk3' in DRIVERS=ppk3 (known: "), errors
+        assert stub_calls(tmp_path) == []
+        assert _tree(deploy_dir) == before
+
+    @pytest.mark.parametrize("text", [None, "MONITORING_PTP_STACK=host\nMONITORING_CONTAINER=mon-b\n"],
+                             ids=["no-env", "host-stack"])
+    def test_the_callers_environment_is_not_the_early_read(self, tmp_path, text):
+        # (test-hardener) Only the .env's own reading decides: OLD_* names the
+        # caller exports (as a stale run's would be) record nothing.
+        if text is not None:
+            _env_in_place(tmp_path / "deploy", text)
+        env = {"OLD_ENV": "1", "OLD_STACK": "container", "OLD_CONTAINER": "mon-a"}
+        result, commands, src, deploy_dir = self._main(tmp_path, "--ptp", "ptp-container", env=env,
+                                                       containers=self.TABLE)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP, stop=None)
+        assert _table(tmp_path) == self.TABLE
+
+    @pytest.mark.parametrize(("text", "stopped"), [
+        # A '$' Compose would not replace, or in a value the installer does not read.
+        ("MONITORING_PTP_STACK='$x'\n", None),
+        ("MONITORING_PTP_STACK=container\nMONITORING_CONTAINER='mon$a'\n", None),
+        ("COMPOSE_PROJECT_NAME='p$x'\nMONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-a\n",
+         "mon-a"),
+        ('MONITORING_PTP_STACK=container\nNOTE=$HOME\nOTHER="${X:-y}"\n', "monitoring-service"),
+        ("MONITORING_PTP_STACK=$x\nMONITORING_PTP_STACK=container\n", "monitoring-service"),
+        ("MONITORING_CONTAINER=$x\nMONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-b\n",
+         "mon-b"),
+    ], ids=["single-quoted-stack", "single-quoted-container", "single-quoted-project",
+            "other-keys", "superseded-stack", "superseded-container"])
+    def test_an_accepted_dollar_deploys(self, tmp_path, text, stopped):
+        _env_in_place(tmp_path / "deploy", text)
+        result, commands, src, deploy_dir = self._main(tmp_path, "--ptp", "ptp-container",
+                                                       containers=self.TABLE)
+        assert result.returncode == 0, result.stderr
+        assert _errors(result.stderr) == []
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
+                                   stop=self._stop(stopped) if stopped else None)
+        assert _table(tmp_path) == [(name, "exited" if name == stopped else state)
+                                    for name, state in self.TABLE]
+
+    GENUINE = [
+        ("quoted-note-holding-a-container",
+         "MONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-a\nNOTE='\n"
+         "MONITORING_CONTAINER=mon-b\n'\n", "mon-a"),
+        ("quoted-note-holding-a-stack",
+         'MONITORING_PTP_STACK=host\nNOTE="\nMONITORING_PTP_STACK=container\n"\n', None),
+        ("real-assignment-after-a-quoted-note",
+         'NOTE="x\nMONITORING_PTP_STACK=host"\nMONITORING_PTP_STACK=container\n'
+         "MONITORING_CONTAINER=mon-b\n", "mon-b"),
+        ("statement-after-a-closing-quote",
+         'MONITORING_PTP_STACK=container\nMONITORING_CONTAINER="mon-a" MONITORING_CONTAINER=mon-b\n',
+         "mon-b"),
+        ("comment-after-a-closing-quote",
+         "MONITORING_PTP_STACK=container\nMONITORING_CONTAINER='mon-a' #c MONITORING_CONTAINER=mon-b\n",
+         "mon-a"),
+        ("statement-glued-after-a-quoted-stack",
+         'MONITORING_PTP_STACK="container"MONITORING_CONTAINER=mon-a\n', "mon-a"),
+        ("ideographic-space-and-em-space",
+         f"MONITORING_PTP_STACK=container\n{IDEOGRAPHIC_SPACE}MONITORING_CONTAINER=mon-b{EM_SPACE}\n",
+         "mon-b"),
+        ("nbsp-and-nel-ending",
+         f"MONITORING_PTP_STACK=container{NBSP}\nMONITORING_CONTAINER=mon-a{NEL}\n", "mon-a"),
+        ("vt-opening-blanks-around", "\vMONITORING_PTP_STACK \f= container\n",
+         "monitoring-service"),
+        ("tab-comment-kept", "MONITORING_PTP_STACK=container\t#c\n", None),
+        ("comment-cut", "MONITORING_PTP_STACK=container #c\nMONITORING_CONTAINER=mon-a  # b\n",
+         "mon-a"),
+        ("crlf", "MONITORING_PTP_STACK=container\r\nMONITORING_CONTAINER=mon-a\r\n", "mon-a"),
+        ("export-nbsp-is-another-name",
+         f"MONITORING_PTP_STACK=container\nexport{NBSP}MONITORING_PTP_STACK=host\n"
+         "MONITORING_CONTAINER=mon-a\n", "mon-a"),
+        ("export-ff", "MONITORING_PTP_STACK=container\nexport\fMONITORING_PTP_STACK=host\n", None),
+        ("quoted-container-with-a-final-newline",
+         'MONITORING_PTP_STACK=container\nMONITORING_CONTAINER="mon-a\n"\n', None),
+        ("quotes-in-a-comment-line",
+         "MONITORING_PTP_STACK='container'\n# it's \"quoted\nMONITORING_CONTAINER=mon-a\n", "mon-a"),
+        ("no-final-newline", "MONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-b", "mon-b"),
+        ("bare-name-after", "MONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-a\n"
+         "MONITORING_CONTAINER\n", "mon-a"),
+        ("stack-is-a-hash", "MONITORING_CONTAINER=mon-a\nMONITORING_PTP_STACK= #c\n", None),
+    ]
+
+    @pytest.mark.parametrize("locale", LOCALES)
+    @pytest.mark.parametrize(("case", "text", "stopped"), GENUINE, ids=_ids(GENUINE))
+    def test_only_the_genuine_old_container_is_stopped(self, tmp_path, case, text, stopped,
+                                                       locale):
+        _require_locale(locale)
+        before = _env_in_place(tmp_path / "deploy", text)
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container", env={"LC_ALL": locale, "LANG": locale},
+            containers=self.TABLE)
+        assert result.returncode == 0, result.stderr
+        assert _errors(result.stderr) == []
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
+                                   stop=self._stop(stopped) if stopped else None)
+        assert _table(tmp_path) == [(name, "exited" if name == stopped else state)
+                                    for name, state in self.TABLE]
+        assert _tree(deploy_dir) != before
+
+    # ---- the single early read
+
+    SWAPS = [
+        # (read first, written after the read, what a run stops for each)
+        ("MONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-a\n",
+         "MONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-b\n", "mon-a", "mon-b"),
+        ("MONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-a\n",
+         "MONITORING_PTP_STACK=host\nMONITORING_CONTAINER=mon-a\n", "mon-a", None),
+        ("MONITORING_PTP_STACK=host\n", "MONITORING_PTP_STACK=container\n", None,
+         "monitoring-service"),
+        ("MONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-a\n",
+         "MONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-b\nA B=1\n", "mon-a", "refused"),
+    ]
+
+    @pytest.mark.parametrize("swapped", [True, False], ids=["swapped-after-the-read", "control"])
+    @pytest.mark.parametrize(("first", "later", "stopped_first", "stopped_later"), SWAPS,
+                             ids=["container-renamed", "stack-changed", "stack-set",
+                                  "made-refused"])
+    def test_a_change_after_the_early_read_changes_nothing(self, tmp_path, first, later,
+                                                           stopped_first, stopped_later, swapped):
+        # swapped: the .env is rewritten right after check_deployed_env reads it;
+        # the run still acts on what it read. The control: a run reading the
+        # later text from the start acts on it.
+        deploy_dir = tmp_path / "deploy"
+        _env_in_place(deploy_dir, first if swapped else later)
+        replacement = tmp_path / "later.env"
+        replacement.write_bytes(later.encode())
+        seen = tmp_path / "seen.env"
+        wrap = (f'eval "early_$(declare -f check_deployed_env)"; '
+                f"check_deployed_env() {{ early_check_deployed_env; "
+                f'cp -- {shlex.quote(str(replacement))} "${{DEPLOY_DIR}}/.env"; '
+                f'cp -- "${{DEPLOY_DIR}}/.env" {shlex.quote(str(seen))}; }}; ')
+        result, commands, src = call(
+            tmp_path, _probe_docker(tmp_path, deploy_dir) + (wrap if swapped else "")
+            + "main --ptp ptp-container",
+            {"MONITORING_DOCKER_DIR": str(deploy_dir)}, containers=self.TABLE)
+        stopped = stopped_first if swapped else stopped_later
+        if stopped == "refused":
+            assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
+            assert _errors(result.stderr) == [
+                f"[ERROR] {deploy_dir}/.env, line 3: {INVALID_NAME}: fix or remove it."]
+            return
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
+                                   stop=self._stop(stopped) if stopped else None)
+        assert _table(tmp_path) == [(name, "exited" if name == stopped else state)
+                                    for name, state in self.TABLE]
+        # The control of the swap: the later text was in place once the early
+        # read returned, before anything else ran.
+        assert seen.exists() == swapped
+        if swapped:
+            assert seen.read_bytes() == later.encode()
+
+    @pytest.mark.parametrize(("first", "stopped"), [
+        ("MONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-a\n", "mon-a"),
+        ("MONITORING_CONTAINER=mon-b\n", "mon-b"),
+        ("MONITORING_PTP_STACK=host\nMONITORING_CONTAINER=mon-a\n", None),
+        (None, None),
+    ], ids=["container-stack", "default-stack", "host-stack", "control-no-env"])
+    def test_a_deletion_after_the_early_read_changes_nothing(self, tmp_path, first, stopped):
+        # The .env removed right after check_deployed_env reads it: deploy's
+        # decisions are those of that read (the stack and container decoded
+        # there). The control: no .env at all stops nothing.
+        deploy_dir = tmp_path / "deploy"
+        if first is None:
+            deploy_dir.mkdir()
+        else:
+            _env_in_place(deploy_dir, first)
+        gone = tmp_path / "gone"
+        wrap = (f'eval "early_$(declare -f check_deployed_env)"; '
+                f"check_deployed_env() {{ early_check_deployed_env; "
+                f'rm -f -- "${{DEPLOY_DIR}}/.env"; '
+                f'[ -e "${{DEPLOY_DIR}}/.env" ] || : > {shlex.quote(str(gone))}; }}; ')
+        result, commands, src = call(
+            tmp_path, _probe_docker(tmp_path, deploy_dir) + wrap + "main --ptp ptp-container",
+            {"MONITORING_DOCKER_DIR": str(deploy_dir)}, containers=self.TABLE)
+        assert result.returncode == 0, result.stderr
+        assert gone.exists()
+        assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
+                                   stop=self._stop(stopped) if stopped else None)
+        assert _table(tmp_path) == [(name, "exited" if name == stopped else state)
+                                    for name, state in self.TABLE]
+
+    # ---- shell options a caller passes in (SHELLOPTS, BASHOPTS)
+
+    INHERITED = {"SHELLOPTS": "allexport", "BASHOPTS": "nocasematch:xpg_echo"}
+    OPTION_STATES = ('for o in allexport; do [[ -o $o ]] && echo "$o=on" || echo "$o=off"; done; '
+                     'for o in nocasematch xpg_echo; do shopt -q $o && echo "$o=on" '
+                     '|| echo "$o=off"; done')
+
+    def test_inherited_shell_options_are_turned_off(self, tmp_path):
+        # The control: the same environment turns them on in a bare bash.
+        control = subprocess.run(["bash", "-c", self.OPTION_STATES],
+                                 env={"PATH": os.environ["PATH"], **self.INHERITED},
+                                 capture_output=True, text=True, timeout=60, check=False)
+        assert control.stdout.split() == ["allexport=on", "nocasematch=on", "xpg_echo=on"]
+        result, _, _ = call(tmp_path, self.OPTION_STATES, self.INHERITED)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split() == ["allexport=off", "nocasematch=off", "xpg_echo=off"]
+
+    def test_inherited_shell_options_change_nothing_a_run_does(self, tmp_path):
+        # nocasematch would read EXPORT as export (MONITORING_CONTAINER=mon-a),
+        # xpg_echo would turn the deployment directory's "\t" into a tab in the
+        # log, allexport would export the installer's own variables to docker.
+        text = ("MONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-b\n"
+                "EXPORT\fMONITORING_CONTAINER=mon-a\n")
+        # (test-hardener) The installer's own globals, those assigned in its
+        # first lines included: allexport turned off before any of them.
+        record_names = ["OLD_ENV", "OLD_STACK", "OLD_CONTAINER", "ENV_REFUSAL", "PTP_STACK",
+                        "REPO_URL_GIVEN", "REPO_URL", "PTP_ONLY", "STOP_HOST_PTP", "DEPLOY_DIR",
+                        "PROJECT_NAME", "DEFAULT_CONTAINER_NAME"]
+        runs = {}
+        for name, inherited in (("plain", {}), ("inherited", self.INHERITED)):
+            base = tmp_path / name
+            base.mkdir()
+            deploy_dir = base / "dep\\tloy"
+            _env_in_place(deploy_dir, text)
+            probe = base / "probe-bin"
+            probe.mkdir()
+            write_docker_stub(probe, probe, calls=base / CALLS_LOG, containers=base / CONTAINERS,
+                              other="print", env_record=[base / "env.jsonl", record_names])
+            result, commands, src = call(
+                base, f"PATH={shlex.quote(str(probe))}:$PATH; main --ptp ptp-container",
+                {"MONITORING_DOCKER_DIR": str(deploy_dir), **inherited}, containers=self.TABLE)
+            assert result.returncode == 0, result.stderr
+            records = [json.loads(line) for line in (base / "env.jsonl").read_text().splitlines()]
+            runs[name] = (result.stdout.replace(str(base), "<base>"),
+                          [c.replace(str(base), "<base>") for c in commands],
+                          [r["env"] for r in records], _table(base),
+                          (deploy_dir / ".env").read_bytes())
+            # The decisions: mon-b (EXPORT<FF>MONITORING_CONTAINER is another
+            # name), the deployment directory's name as given.
+            assert commands == _deploy(base, src, deploy_dir, files=self.PTP,
+                                       stop=self._stop("mon-b"))
+            assert f"into {deploy_dir}" in result.stdout
+            assert all(r["env"] == {n: None for n in record_names} for r in records), records
+        assert runs["inherited"] == runs["plain"]
+
+    # ---- linear time (C8 rule 8): generous bounds, no flakiness
+
+    @pytest.mark.parametrize(("case", "text"), [
+        ("blank-value", "A=" + " " * 20000 + "x" + " " * 20000 + "\nB=2\n"),
+        ("quoted-lines", "A='" + "line\n" * 2000 + "'\nB=2\n"),
+        ("assignments", "".join(f"K{i}=v{i}\n" for i in range(500)) + "B=2\n"),
+    ], ids=["blank-value", "quoted-lines", "assignments"])
+    def test_the_reader_stays_fast(self, tmp_path, case, text):
+        start = time.monotonic()
+        reading = _read_env(tmp_path, text, ("B",))
+        elapsed = time.monotonic() - start
+        assert (reading.refusal, reading.applied) == ("", {"B": "2"})
+        # Three scans (refusal, value, the sourcing): a quadratic scan of these
+        # texts takes tens of seconds.
+        assert elapsed < 10, f"{case}: {elapsed:.1f} s"
+
+    # (test-hardener, revision 4) Rule 8's other shapes, the value itself read
+    # and applied (compose_value included): the same bound.
+    @pytest.mark.parametrize(("case", "text", "value"), [
+        ("long-unquoted", "A=" + "x" * 240000 + " #c\nB=2\n", "x" * 240000),
+        ("leading-blanks", "A=" + " " * 20000 + "x\nB=2\n", "x"),
+        ("quoted-long-lines", "A='" + ("y" * 511 + "\n") * 1000 + "'\nB=2\n",
+         ("y" * 511 + "\n") * 1000),
+    ], ids=["long-unquoted", "leading-blanks", "quoted-long-lines"])
+    def test_the_reader_stays_fast_on_long_values(self, tmp_path, case, text, value):
+        start = time.monotonic()
+        reading = _read_env(tmp_path, text, ("A", "B"))
+        elapsed = time.monotonic() - start
+        assert reading.refusal == ""
+        assert reading.applied == {"A": value, "B": "2"}
+        assert elapsed < 10, f"{case}: {elapsed:.1f} s"
