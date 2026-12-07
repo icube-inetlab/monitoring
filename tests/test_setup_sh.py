@@ -19,6 +19,7 @@ Every run is bounded (TIMEOUT); the wizard runs in its own session so that a
 screen the queue did not expect kills it at once.
 """
 
+import functools
 import json
 import os
 import platform
@@ -30,11 +31,13 @@ import signal
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
+from ci_support import skip_unless_ci
 from docker_stub_support import write_docker_stub
 from shellcheck_support import shellcheck_at_error_level
 
@@ -497,18 +500,41 @@ def _valid(function: str, value: str, env: dict | None = None) -> bool:
     return result.stdout == "yes\n"
 
 
-def _locales() -> list:
-    """UTF-8 locales to run the checks under: C.UTF-8 and fr_FR.UTF-8, each skipped
-    where this host lacks it."""
-    # Read at collection: a PATH without locale (a child pytest's) lists none.
+# The UTF-8 locales the locale cases run under; the CI pytest job provides both
+# (C.UTF-8 built in, fr_FR.UTF-8 generated).
+UTF8_LOCALES = ("C.UTF-8", "fr_FR.UTF-8")
+
+
+def _locales() -> list[str]:
+    """UTF-8 locales to run the checks under: C.UTF-8 and fr_FR.UTF-8. Each case
+    calls ``_require_locale`` first: its locale missing, it fails in CI and
+    skips elsewhere (``ci_support``'s rule)."""
+    return list(UTF8_LOCALES)
+
+
+def _locale_key(name: str) -> str:
+    """A locale name as ``locale -a`` lists it, whatever the spelling: ``c.utf8``."""
+    return name.lower().replace("-", "")
+
+
+@functools.cache
+def _installed_locales() -> frozenset[str]:
+    """The locales ``locale -a`` lists (``_locale_key``'s form); none when it cannot
+    run (a PATH without ``locale``). Read when a case first needs it, not at
+    collection: a child pytest with a minimal PATH collects this file too."""
     try:
-        found = subprocess.run(["locale", "-a"], capture_output=True, text=True,
-                               timeout=TIMEOUT).stdout.lower().replace("-", "").split()
+        listed = subprocess.run(["locale", "-a"], capture_output=True, text=True,
+                                timeout=TIMEOUT).stdout
     except (OSError, subprocess.SubprocessError):
-        found = []
-    return [pytest.param(name, marks=pytest.mark.skipif(
-        name.lower().replace("-", "") not in found, reason=f"no {name} locale"))
-        for name in ("C.UTF-8", "fr_FR.UTF-8")]
+        return frozenset()
+    return frozenset(_locale_key(name) for name in listed.split())
+
+
+def _require_locale(name: str) -> None:
+    """``ci_support``'s rule for a locale case: return when ``locale -a`` lists
+    ``name``; otherwise fail in CI and skip elsewhere, naming it."""
+    if _locale_key(name) not in _installed_locales():
+        skip_unless_ci(f"no {name} locale")
 
 
 E_ACUTE = chr(0xE9)
@@ -592,11 +618,250 @@ class TestValidation:
         ("valid_image", f"a:{E_ACUTE}x"), ("valid_image", f"a:v{E_ACUTE}"),
         ("valid_addr", f"{E_ACUTE}a:9000"), ("valid_dir", f"/{E_ACUTE}")])
     def test_an_accented_letter_is_refused_in_a_utf8_locale(self, function, value, locale):
+        _require_locale(locale)
         environment = {"LC_ALL": locale, "LANG": locale}
         assert not _valid(function, value, environment)
         # The control: the same check takes an ASCII value there.
         ascii_value = value.replace(E_ACUTE, "e")
         assert _valid(function, ascii_value, environment)
+
+
+CI_LOCALE_FAILURE = ("no {} locale: required in CI (CI is set), the pytest job of "
+                     ".github/workflows/ci.yml provides it")
+# Every locale case of this file (each parametrized by _locales()), as a node id.
+LOCALE_CASES = (
+    "tests/test_setup_sh.py::TestValidation::test_an_accented_letter_is_refused_in_a_utf8_locale",
+    "tests/test_setup_sh.py::TestEnvReadAsCompose::test_an_em_space_is_no_blank_in_a_utf8_locale",
+    "tests/test_setup_sh.py::TestEnvReadAsCompose::"
+    "test_an_em_space_before_the_separator_names_no_setting",
+    "tests/test_setup_sh.py::TestTomlTheUnitWouldLose::test_an_em_space_at_the_end_is_no_blank",
+)
+LOCALE_CHILD_TIMEOUT_S = 300
+
+
+def _set_ci(monkeypatch, ci: str | None) -> None:
+    if ci is None:
+        monkeypatch.delenv("CI", raising=False)
+    else:
+        monkeypatch.setenv("CI", ci)
+
+
+def _locale_failure(name: str) -> str:
+    """What ``_require_locale(name)`` fails with; a skip or an xfail there fails this
+    test (pytest.xfail.Exception subclasses pytest.fail.Exception since pytest 9)."""
+    try:
+        _require_locale(name)
+    except pytest.skip.Exception as skipped:
+        pytest.fail(f"skipped instead of failing in CI: {skipped}")
+    except pytest.xfail.Exception as xfailed:
+        pytest.fail(f"xfailed instead of failing in CI: {xfailed}")
+    except pytest.fail.Exception as failed:
+        assert failed.pytrace is False
+        return str(failed)
+    pytest.fail("returned instead of failing in CI")
+
+
+def _locale_skip(name: str) -> str:
+    """What ``_require_locale(name)`` skips with outside CI; an xfail (else reported
+    xfailed, not failed), a failure or a return there fails this test."""
+    try:
+        _require_locale(name)
+    except pytest.skip.Exception as skipped:
+        return str(skipped)
+    except pytest.xfail.Exception as xfailed:
+        pytest.fail(f"xfailed instead of skipping outside CI: {xfailed}")
+    except pytest.fail.Exception as failed:
+        pytest.fail(f"failed instead of skipping outside CI: {failed}")
+    pytest.fail("returned instead of skipping outside CI")
+
+
+def _locale_case_outcomes(tmp_path: Path, path: Path, ci: str | None) -> dict[str, tuple[str, str]]:
+    """LOCALE_CASES run by a child pytest with PATH=``path``: each case's node id
+    mapped to its outcome (passed, skipped, failed, error) and junit message."""
+    report = tmp_path / "locale-report.xml"
+    # Neither the outer run's CI nor its PYTEST_ADDOPTS (a -k would deselect them).
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("CI", "PYTEST_ADDOPTS")}
+    env["PATH"] = str(path)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if ci is not None:
+        env["CI"] = ci
+    child = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q",
+         f"--junitxml={report}", *LOCALE_CASES],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+        timeout=LOCALE_CHILD_TIMEOUT_S)
+    assert report.exists(), child.stdout + child.stderr
+    outcomes = {}
+    for case in ET.parse(report).iter("testcase"):
+        node = f"{case.get('classname').split('.')[-1]}::{case.get('name')}"
+        result, message = "passed", ""
+        for tag in ("skipped", "failure", "error"):
+            element = case.find(tag)
+            if element is not None:
+                result = {"failure": "failed"}.get(tag, tag)
+                # junit writes an xfail as <skipped type="pytest.xfail">: not a skip.
+                if tag == "skipped" and element.get("type") != "pytest.skip":
+                    result = f"skipped as {element.get('type')}"
+                message = element.get("message", "")
+        outcomes[node] = (result, message)
+    return outcomes
+
+
+def _case_locale(node: str) -> str | None:
+    """The UTF-8 locale a case's id names; None for the C locale's cases."""
+    return next((name for name in reversed(UTF8_LOCALES) if name in node.split("[", 1)[1]), None)
+
+
+@pytest.fixture
+def without_locale(tmp_path) -> Path:
+    """A PATH directory linking every command of this PATH but ``locale``."""
+    bin_dir = tmp_path / "no-locale-bin"
+    bin_dir.mkdir()
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory or not os.path.isdir(directory):
+            continue
+        for entry in os.scandir(directory):
+            target = bin_dir / entry.name
+            if (entry.name == "locale" or os.path.lexists(target) or entry.is_dir()
+                    or not os.access(entry.path, os.X_OK)):
+                continue
+            target.symlink_to(entry.path)
+    assert shutil.which("locale", path=str(bin_dir)) is None
+    assert shutil.which("bash", path=str(bin_dir)) is not None
+    return bin_dir
+
+
+class TestLocaleRule:
+    """The locale cases follow ``ci_support``'s rule: a UTF-8 locale ``locale -a``
+    does not list fails each of its cases in CI (``CI`` not empty), naming it,
+    and skips them elsewhere, the reason ``no <locale> locale``; a listed one
+    runs them. Checked on the helper, then on the cases themselves by a child
+    pytest whose PATH holds no ``locale`` (so ``locale -a`` lists nothing)."""
+
+    @pytest.mark.parametrize("ci", [None, "", "true"], ids=["unset", "empty", "ci"])
+    @pytest.mark.parametrize("listed", ["C.utf8", "C.UTF-8", "c.utf-8"])
+    def test_a_listed_locale_runs_its_cases(self, monkeypatch, tmp_path, ci, listed):
+        # `locale -a` as glibc prints it (C.utf8), or in another spelling.
+        _set_ci(monkeypatch, ci)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "locale"
+        fake.write_text(f"#!/bin/sh\nprintf '%s\\n' POSIX C {listed}\n")
+        fake.chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir))
+        installed = _installed_locales.__wrapped__()
+        assert installed == frozenset({"posix", "c", "c.utf8"})
+        monkeypatch.setattr(sys.modules[__name__], "_installed_locales", lambda: installed)
+        assert _require_locale("C.UTF-8") is None
+
+    @pytest.mark.parametrize("ci", ["true", None], ids=["ci", "unset"])
+    def test_a_look_alike_is_not_the_locale(self, monkeypatch, tmp_path, ci):
+        # Another codeset, no codeset, a modifier, another language: neither
+        # UTF-8 locale is listed, so both are missing.
+        _set_ci(monkeypatch, ci)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "locale"
+        fake.write_text("#!/bin/sh\nprintf '%s\\n' POSIX C C.utf16 en_US.utf8 fr_FR "
+                        "fr_FR.iso88591 fr_FR@euro fr_FR.utf8@euro xfr_FR.utf8\n")
+        fake.chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir))
+        installed = _installed_locales.__wrapped__()
+        assert installed == frozenset({"posix", "c", "c.utf16", "en_us.utf8", "fr_fr",
+                                       "fr_fr.iso88591", "fr_fr@euro", "fr_fr.utf8@euro",
+                                       "xfr_fr.utf8"})
+        monkeypatch.setattr(sys.modules[__name__], "_installed_locales", lambda: installed)
+        for name in UTF8_LOCALES:
+            if ci:
+                assert _locale_failure(name) == CI_LOCALE_FAILURE.format(name)
+            else:
+                assert _locale_skip(name) == f"no {name} locale"
+
+    def test_without_locale_on_path_none_is_listed(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PATH", str(tmp_path))
+        assert _installed_locales.__wrapped__() == frozenset()
+
+    @pytest.mark.parametrize("ci", ["true", "false", "1"])
+    @pytest.mark.parametrize("name", UTF8_LOCALES)
+    def test_in_ci_a_missing_locale_fails_naming_it(self, monkeypatch, ci, name):
+        _set_ci(monkeypatch, ci)
+        monkeypatch.setattr(sys.modules[__name__], "_installed_locales", frozenset)
+        assert _locale_failure(name) == CI_LOCALE_FAILURE.format(name)
+
+    @pytest.mark.parametrize("ci", [None, ""], ids=["unset", "empty"])
+    @pytest.mark.parametrize("name", UTF8_LOCALES)
+    def test_elsewhere_a_missing_locale_skips_naming_it(self, monkeypatch, ci, name):
+        _set_ci(monkeypatch, ci)
+        monkeypatch.setattr(sys.modules[__name__], "_installed_locales", frozenset)
+        assert _locale_skip(name) == f"no {name} locale"
+
+    @pytest.mark.parametrize("ci", ["true", None], ids=["ci", "unset"])
+    @pytest.mark.parametrize(("listed", "present", "missing"), [
+        ("fr_fr.utf8", "fr_FR.UTF-8", "C.UTF-8"),
+        ("c.utf8", "C.UTF-8", "fr_FR.UTF-8"),
+    ], ids=["fr-listed", "c-listed"])
+    def test_each_locale_on_its_own(self, monkeypatch, ci, listed, present, missing):
+        # One UTF-8 locale listed, the other not: only the latter's cases miss it.
+        _set_ci(monkeypatch, ci)
+        monkeypatch.setattr(sys.modules[__name__], "_installed_locales",
+                            lambda: frozenset({listed, "c", "posix"}))
+        assert _require_locale(present) is None
+        if ci:
+            assert _locale_failure(missing) == CI_LOCALE_FAILURE.format(missing)
+        else:
+            assert _locale_skip(missing) == f"no {missing} locale"
+
+    @pytest.mark.parametrize("ci", ["true", None], ids=["ci", "unset"])
+    def test_a_name_this_host_lacks_follows_the_rule(self, monkeypatch, ci):
+        # The real `locale -a`, a locale no host has.
+        _set_ci(monkeypatch, ci)
+        fake = "xx_XX.UTF-8"
+        if ci:
+            assert _locale_failure(fake) == CI_LOCALE_FAILURE.format(fake)
+        else:
+            assert _locale_skip(fake) == f"no {fake} locale"
+
+    def test_every_case_runs_under_both_locales(self):
+        assert _locales() == ["C.UTF-8", "fr_FR.UTF-8"]
+
+    def test_without_locale_in_ci_every_utf8_case_fails_naming_its_locale(self, tmp_path,
+                                                                          without_locale):
+        outcomes = _locale_case_outcomes(tmp_path, without_locale, ci="true")
+        self._assert_cases(outcomes)
+        for node, (result, message) in outcomes.items():
+            locale = _case_locale(node)
+            if locale is None:
+                # The C locale's cases need no UTF-8 locale: they run.
+                assert (result, message) == ("passed", ""), node
+            else:
+                # junit's message: pytest's "Failed: " then the test's own text.
+                assert (result, message) == (
+                    "failed", f"Failed: {CI_LOCALE_FAILURE.format(locale)}"), node
+
+    def test_without_locale_elsewhere_every_utf8_case_skips_naming_its_locale(self, tmp_path,
+                                                                             without_locale):
+        outcomes = _locale_case_outcomes(tmp_path, without_locale, ci=None)
+        self._assert_cases(outcomes)
+        for node, (result, message) in outcomes.items():
+            locale = _case_locale(node)
+            if locale is None:
+                assert (result, message) == ("passed", ""), node
+            else:
+                assert (result, message) == ("skipped", f"no {locale} locale"), node
+
+    @staticmethod
+    def _assert_cases(outcomes: dict[str, tuple[str, str]]) -> None:
+        """Every locale case ran in the child, under both UTF-8 locales alike."""
+        functions = {node.split("[", 1)[0] for node in outcomes}
+        assert functions == {case.split("::", 1)[1] for case in LOCALE_CASES}
+        for function in functions:
+            mine = [node for node in outcomes if node.split("[", 1)[0] == function]
+            counts = {name: sum(_case_locale(node) == name for node in mine)
+                      for name in UTF8_LOCALES}
+            assert counts["C.UTF-8"] == counts["fr_FR.UTF-8"] > 0, (function, counts)
+        # The C locale's cases: one per driver of the em space at a TOML's end.
+        assert sum(_case_locale(node) is None for node in outcomes) == len(TOML_DRIVERS)
 
 
 class TestParseArgs:
@@ -11119,6 +11384,7 @@ class TestEnvReadAsCompose:
     def test_an_em_space_is_no_blank_in_a_utf8_locale(self, host, locale, value):
         # Blanks are exactly space and tab in every locale (a UTF-8 one's
         # [[:blank:]] and [[:space:]] hold U+2003): the value keeps it, marked.
+        _require_locale(locale)
         host.model(PI4B)
         host.extra.update({"LC_ALL": locale, "LANG": locale})
         before = recorded_env(host, env_body([f"MONITORING_CONTAINER = {value}"]))
@@ -11129,6 +11395,7 @@ class TestEnvReadAsCompose:
     def test_an_em_space_before_the_separator_names_no_setting(self, host, locale, separator):
         # Only spaces and tabs stand between the name and its separator, in a
         # UTF-8 locale too: after the real lines, U+2003 ones are look-alikes.
+        _require_locale(locale)
         host.model(PI4B)
         host.extra.update({"LC_ALL": locale, "LANG": locale})
         lookalikes = env_lines(STALE, "{}" + EM_SPACE + separator + " {}")
@@ -11355,6 +11622,7 @@ class TestTomlTheUnitWouldLose:
         # Exactly space or tab: a name ending with U+2003 is taken, in every
         # locale (a UTF-8 one's [[:blank:]] and [[:space:]] hold U+2003).
         if locale:
+            _require_locale(locale)
             host.extra.update({"LC_ALL": locale, "LANG": locale})
         host.model(PI4B)
         write = TOML_DRIVERS[driver][0]
