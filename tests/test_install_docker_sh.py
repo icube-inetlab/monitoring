@@ -1814,6 +1814,181 @@ class TestPtpContainer:
             assert bool(monitoring.get("privileged", False)) == (drivers is None)
 
 
+# The verbs that stop, kill or remove a container, docker's or compose's.
+CONTAINER_ENDING_VERBS = {"stop", "kill", "rm", "down", "restart", "pause"}
+OLD_STACKS = ["ptp-container", "container", "host"]
+
+
+def _earlier_deployment(deploy_dir: Path, old: str, name: str = "monitoring-service",
+                        project: str = "monitoring", extra: tuple[str, ...] = (),
+                        files: tuple[str, ...] = ()) -> list[tuple[str, str]]:
+    """A deployment an earlier run left with the stack ``old``, its container
+    ``name`` and ``project``: its manifest, ``files`` (each holding a line
+    naming it) and .env (``extra`` lines after its own); ptp-container's also
+    docker-compose.ptp.yml, in its COMPOSE_FILE. The containers it left
+    running: its own, and the PTP container (``<name>-ptp``) for ptp-container."""
+    ptp = old == "ptp-container"
+    names = ("docker-compose.yml", *files, *((PTP_FILE,) if ptp else ()))
+    compose_file = ((f"COMPOSE_FILE={':'.join(names)}",) if len(names) > 1 else ())
+    _old_deployment(deploy_dir, old, container=name, project=project,
+                    extra=(*compose_file, *extra))
+    for file in names[1:]:
+        (deploy_dir / file).write_text(f"# the earlier {file}\n")
+    return [(name, "running"), *([(f"{name}-ptp", "running")] if ptp else [])]
+
+
+class TestNoStackOverADeployment:
+    """--ptp none over a deployment in place (docker/README.md, stack ``none``).
+
+    The container runs none of the three; install-docker.sh neither checks nor
+    retires the host's units (no ``systemctl`` call at all, even with the
+    three active and enabled and STOP_HOST_PTP=1) and stops no container
+    itself (no ``docker stop``/``kill``/``rm``, no compose ``down``/``stop``):
+    its one ``docker compose up -d --remove-orphans -t 35`` on the same
+    project and the deployment's ``docker-compose.yml`` (and the selected
+    records override), never the PTP manifest, recreates the monitoring
+    container and removes the former PTP container. The .env records
+    ``MONITORING_PTP_STACK=none``, with no COMPOSE_FILE for the manifest
+    alone. From a ptp-container deployment (its docker-compose.ptp.yml in
+    the directory, its two containers running), a container one and a host
+    one. Whether the old docker-compose.ptp.yml stays is not pinned (open).
+    """
+
+    def _main(self, tmp_path, *args, env=None, **kwargs):
+        return TestPtpContainer()._main(tmp_path, *args, env=env, **kwargs)
+
+    @staticmethod
+    def _systemctl(tmp_path) -> list[str]:
+        return [command for command in stub_calls(tmp_path) if command.split()[0] == "systemctl"]
+
+    @staticmethod
+    def _container_endings(tmp_path) -> list[str]:
+        """docker calls (compose's included) that stop, kill or remove a container."""
+        return [command for command in stub_calls(tmp_path)
+                if command.split()[0] == "docker"
+                and CONTAINER_ENDING_VERBS & set(command.split()[1:])]
+
+    @staticmethod
+    def _ups(tmp_path) -> list[str]:
+        """Every docker call holding an ``up`` word, from the stubs' argv log: one
+        whose output is redirected, or for another project, counts too."""
+        return [command for command in stub_calls(tmp_path)
+                if command.split()[0] == "docker" and "up" in command.split()]
+
+    @pytest.mark.parametrize("stop", [None, "1"], ids=["stop-unset", "stop-host-ptp"])
+    @pytest.mark.parametrize("old", OLD_STACKS)
+    def test_no_unit_is_queried_or_retired(self, tmp_path, old, stop):
+        deploy_dir = tmp_path / "deploy"
+        containers = _earlier_deployment(deploy_dir, old)
+        result, _, _, _ = self._main(
+            tmp_path, "--ptp", "none", env={} if stop is None else {"STOP_HOST_PTP": stop},
+            active=HOST_UNITS, enabled=HOST_UNITS, containers=containers)
+        assert result.returncode == 0, result.stderr
+        assert self._systemctl(tmp_path) == []
+        assert self._ups(tmp_path) == [
+            f"docker compose -p monitoring -f {deploy_dir}/docker-compose.yml {UP}"]
+
+    def test_the_container_stack_on_the_same_host_does_query_them(self, tmp_path):
+        # The control: the stub logs systemctl's queries and the retirement.
+        containers = _earlier_deployment(tmp_path / "deploy", "ptp-container")
+        result, _, _, _ = self._main(tmp_path, "--ptp", "container", env={"STOP_HOST_PTP": "1"},
+                                     active=HOST_UNITS, enabled=HOST_UNITS, containers=containers)
+        assert result.returncode == 0, result.stderr
+        calls = self._systemctl(tmp_path)
+        assert {f"systemctl is-active {unit}" for unit in HOST_UNITS} <= set(calls), calls
+        assert calls[-1] == "systemctl disable --now " + " ".join(HOST_UNITS)
+
+    @pytest.mark.parametrize("stop", [None, "1"], ids=["stop-unset", "stop-host-ptp"])
+    @pytest.mark.parametrize("old", OLD_STACKS)
+    def test_no_container_is_stopped_or_removed(self, tmp_path, old, stop):
+        deploy_dir = tmp_path / "deploy"
+        containers = _earlier_deployment(deploy_dir, old)
+        result, _, _, _ = self._main(
+            tmp_path, "--ptp", "none", env={} if stop is None else {"STOP_HOST_PTP": stop},
+            active=HOST_UNITS, enabled=HOST_UNITS, containers=containers)
+        assert result.returncode == 0, result.stderr
+        # From the argv log, not the stub's table after up: up --remove-orphans
+        # removes the former PTP container, which the stub does not act out.
+        assert self._container_endings(tmp_path) == []
+        assert self._ups(tmp_path) == [
+            f"docker compose -p monitoring -f {deploy_dir}/docker-compose.yml {UP}"]
+
+    @pytest.mark.parametrize("old", OLD_STACKS)
+    def test_one_up_on_the_manifest_alone_removing_the_orphans(self, tmp_path, old):
+        deploy_dir = tmp_path / "deploy"
+        containers = _earlier_deployment(deploy_dir, old)
+        result, commands, src, _ = self._main(tmp_path, "--ptp", "none", containers=containers)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir)
+        assert self._ups(tmp_path) == [
+            f"docker compose -p monitoring -f {deploy_dir}/docker-compose.yml {UP}"]
+        assert not [command for command in stub_calls(tmp_path)
+                    if f"{deploy_dir}/{PTP_FILE}" in command.split()]
+        assert _down_hints(result.stdout) == [
+            ["[INFO]", "docker", "compose", "-p", "monitoring", "-f",
+             f"{deploy_dir}/docker-compose.yml", "down"]]
+
+    @pytest.mark.parametrize("old", OLD_STACKS)
+    def test_the_env_records_none_without_compose_file(self, tmp_path, old):
+        deploy_dir = tmp_path / "deploy"
+        containers = _earlier_deployment(deploy_dir, old)
+        result, _, _, _ = self._main(tmp_path, "--ptp", "none", containers=containers)
+        assert result.returncode == 0, result.stderr
+        lines = (deploy_dir / ".env").read_text().splitlines()
+        assert lines[0] == ENV_COMMENT
+        assert sorted(lines[1:]) == sorted([*TestPtpContainer.DEFAULT_ENV,
+                                            "MONITORING_PTP_STACK=none"])
+        # Written before up -d: Compose read that one.
+        assert _tree(tmp_path / "at-up")[".env"] == (deploy_dir / ".env").read_bytes()
+
+    def test_the_deployment_s_own_project_and_names(self, tmp_path):
+        # A test deployment beside the default one, both running theirs.
+        deploy_dir = tmp_path / "deploy"
+        containers = [*_earlier_deployment(deploy_dir, "ptp-container", name="mon-test",
+                                           project="mon-test"),
+                      ("monitoring-service", "running"), ("monitoring-service-ptp", "running")]
+        result, commands, src, _ = self._main(
+            tmp_path, "--ptp", "none", env={"MONITORING_PROJECT": "mon-test",
+                                            "MONITORING_CONTAINER": "mon-test",
+                                            "STOP_HOST_PTP": "1"},
+            active=HOST_UNITS, enabled=HOST_UNITS, containers=containers)
+        assert result.returncode == 0, result.stderr
+        assert commands == _deploy(tmp_path, src, deploy_dir, project="mon-test")
+        assert self._systemctl(tmp_path) == []
+        assert self._container_endings(tmp_path) == []
+        assert self._ups(tmp_path) == [
+            f"docker compose -p mon-test -f {deploy_dir}/docker-compose.yml {UP}"]
+        assert _env_file(deploy_dir) == {
+            "COMPOSE_PROJECT_NAME": "mon-test", "MONITORING_IMAGE_NAME": "monitoring-service",
+            "MONITORING_CONTAINER": "mon-test", "MONITORING_PTP_STACK": "none"}
+
+    # The MV2 alone's earlier stacks (container is refused with it).
+    @pytest.mark.parametrize("old", ["ptp-container", "host"])
+    def test_with_the_mv2_alone_its_override_but_not_the_ptp_file(self, tmp_path, mv2, old):
+        # The selected records override stays in up -d and COMPOSE_FILE; the
+        # PTP manifest the earlier COMPOSE_FILE named does not.
+        deploy_dir = tmp_path / "deploy"
+        containers = _earlier_deployment(deploy_dir, old, files=(MV2_ALONE,),
+                                         extra=(f"ADECWATTS_PORT={mv2.port}",))
+        env = {**mv2.env("adecwatts"), "STOP_HOST_PTP": "1"}
+        result, commands, _, _ = self._main(tmp_path, "--ptp", "none", env=env,
+                                            active=HOST_UNITS, enabled=HOST_UNITS,
+                                            containers=containers)
+        assert result.returncode == 0, result.stderr
+        compose = (f"docker compose -p monitoring -f {deploy_dir}/docker-compose.yml "
+                   f"-f {deploy_dir}/{MV2_ALONE}")
+        assert [command for command in commands if command.startswith("docker compose -p")] == [
+            f"{compose} {UP} [DRIVERS=adecwatts]", f"{compose} ps [DRIVERS=adecwatts]"]
+        assert self._ups(tmp_path) == [f"{compose} {UP}"]
+        assert self._systemctl(tmp_path) == []
+        assert self._container_endings(tmp_path) == []
+        lines = (deploy_dir / ".env").read_text().splitlines()
+        assert lines[0] == ENV_COMMENT
+        assert sorted(lines[1:]) == sorted([
+            *TestPtpContainer.DEFAULT_ENV, "MONITORING_PTP_STACK=none",
+            f"COMPOSE_FILE=docker-compose.yml:{MV2_ALONE}", f"ADECWATTS_PORT={mv2.port}"])
+
+
 # A root check that cannot pass: a refusal made after it exits 17, not 1.
 NOT_ROOT = "require_root() { exit 17; }; "
 # The MV2's refusals, today's texts (ADR 0023 keeps every MV2 installer behavior).
