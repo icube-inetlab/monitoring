@@ -720,10 +720,11 @@ valid_container() {
 }
 
 # An absolute directory path, without spaces, shell characters, or '.' and
-# '..' components.
+# '..' components, other than the root directory ('/', '//'...).
 valid_dir() {
     local re="^/[${ALNUM}._/-]+\$"
     [[ "$1" =~ ${re} ]] || return 1
+    [[ "$1" == *[!/]* ]] || return 1
     [[ "/$1/" != */./* && "/$1/" != */../* ]]
 }
 
@@ -1155,7 +1156,7 @@ ask_dir() {
             printf -v "$2" '%s' "${value}"
             return 0
         fi
-        ui_msg "${value}: expected an absolute path (letters, digits, '.', '_', '-', '/') without '.' or '..' components." || true
+        ui_msg "${value}: expected an absolute path (letters, digits, '.', '_', '-', '/') without '.' or '..' components, other than the root directory." || true
     done
 }
 

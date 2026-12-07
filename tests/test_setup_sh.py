@@ -597,16 +597,31 @@ class TestValidation:
 
     @pytest.mark.parametrize("value", ["/opt/monitoring-docker", "/srv/mon_test.2/deploy",
                                        "/A/b-C", "/opt/.hidden", "/opt/x..y", "/opt/..x",
-                                       "/opt/x."])
+                                       "/opt/x.",
+                                       # Trailing and doubled slashes in a valid path
+                                       # (amendment 5, C6), one character directories.
+                                       "/opt/site/", "/opt//site///", "//opt", "/a", "/_", "/-",
+                                       "/..."])
     def test_a_directory_is_accepted(self, value):
         assert _valid("valid_dir", value)
 
     @pytest.mark.parametrize("value", ["opt/monitoring-docker", "./deploy", "", "/",
                                        "/srv/mon test", "/srv/mon;rm", "/srv/$HOME", "/srv/`id`",
                                        "~/deploy", "/opt/./x", "/opt/../x", "/opt/x/..", "/.",
-                                       "/..", "/opt/x/.", f"/opt/{E_ACUTE}"])
+                                       "/..", "/opt/x/.", f"/opt/{E_ACUTE}",
+                                       # The root directory however spelled (amendment 5, C6).
+                                       "//", "///", "////", "/./", "/x/../", "//./", "/../"])
     def test_a_directory_is_refused(self, value):
         assert not _valid("valid_dir", value)
+
+    @pytest.mark.parametrize("locale", _locales())
+    @pytest.mark.parametrize("value", ["//", "///"])
+    def test_the_root_directory_is_refused_in_a_utf8_locale(self, value, locale):
+        _require_locale(locale)
+        environment = {"LC_ALL": locale, "LANG": locale}
+        assert not _valid("valid_dir", value, environment)
+        # The control: one more character makes it a directory.
+        assert _valid("valid_dir", value + "x", environment)
 
     @pytest.mark.parametrize("locale", _locales())
     @pytest.mark.parametrize(("function", "value"), [
@@ -635,6 +650,7 @@ LOCALE_CASES = (
     "tests/test_setup_sh.py::TestEnvReadAsCompose::"
     "test_an_em_space_before_the_separator_names_no_setting",
     "tests/test_setup_sh.py::TestTomlTheUnitWouldLose::test_an_em_space_at_the_end_is_no_blank",
+    "tests/test_setup_sh.py::TestValidation::test_the_root_directory_is_refused_in_a_utf8_locale",
 )
 LOCALE_CHILD_TIMEOUT_S = 300
 
@@ -7132,7 +7148,7 @@ CONTAINER_REFUSAL = ("{}: lowercase letters, digits, '_', '.', '-', starting wit
 ADDR_REFUSAL = ("{}: expected HOST:PORT (HOST: letters, digits, '.', '-', ':', '[', ']', not "
                 "starting with '-'), the port within 1..65535.")
 DIR_REFUSAL = ("{}: expected an absolute path (letters, digits, '.', '_', '-', '/') without '.' "
-               "or '..' components.")
+               "or '..' components, other than the root directory.")
 TOML_COPY_REFUSAL = ("{}: this is the deployment's copy ({}/adecwatts.toml), which the install "
                      "replaces: give the original or a copy elsewhere.")
 # A Pi 4B (no PPS/PTP screen) on Docker with the PPK2, up to the Change/Keep screen.
@@ -11510,6 +11526,108 @@ class TestDockerNamesChecks:
         assert (STACK_RUNS_NOTE in paragraphs) == noted, ptp["text"]
         assert ("it must be this deployment's container" in ptp["text"]) == noted
         assert_nothing_changed(host)
+
+
+class TestRootDirectoryRefused:
+    """ADR 0019 amendment 5, C6: a deployment directory typed under Change holds a
+    character other than '/'; the root however spelled refused by its exact box, then
+    the input again holding it; valid trailing and doubled slashes passed as typed;
+    Cancel or Esc after a refusal keeping the earlier directory. A Pi 4B."""
+
+    @staticmethod
+    def _change(directory: list, endpoints: bool = True) -> list:
+        """Change, the names kept, then ``directory``'s answers (and the endpoints kept)."""
+        return [yes(), text(DEFAULT_SETTINGS["Image"]), text(DEFAULT_SETTINGS["Container"]),
+                text(DEFAULT_SETTINGS["Compose project"]), *directory,
+                *([text(DEFAULT_SETTINGS["Control endpoint"]),
+                   text(DEFAULT_SETTINGS["Data endpoint"])] if endpoints else [])]
+
+    @pytest.mark.parametrize("msgbox", ["0", "255"], ids=["ok", "esc"])
+    @pytest.mark.parametrize("bad", ["/", "//", "///", "/./", "/x/../"])
+    def test_the_root_is_refused_by_its_box(self, host, bad, msgbox):
+        host.model(PI4B)
+        host.extra["STUB_MSGBOX_STATUS"] = msgbox
+        good = str(host.root / "srv" / "deploy")
+        run = run_setup(host, [*TO_NAMES, *self._change([text(bad), text(good)]), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "names", "input", "input", "input", "input", "msgbox",
+                              "input", "input", "input", "summary"]
+        assert [screen["text"] for screen in screens_named(run, "msgbox")] == [
+            DIR_REFUSAL.format(bad)]
+        assert [screen["init"] for screen in screens_named(run, "input")][3:5] == [
+            str(host.docker_dir), bad]
+        assert printed_command(run.stdout) == (
+            sorted(["DRIVERS=ppk2", *passed_settings(good, DEFAULT_SETTINGS)]),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert_nothing_changed(host)
+
+    @pytest.mark.parametrize("spelling", ["{}/site/", "{}//site///"],
+                             ids=["trailing-slash", "doubled-slashes"])
+    def test_valid_slashes_are_passed_as_typed(self, host, spelling):
+        host.model(PI4B)
+        typed = spelling.format(host.root)
+        run = run_setup(host, [*TO_NAMES, *self._change([text(typed)]), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "names", *["input"] * 6, "summary"]
+        assert printed_command(run.stdout) == (
+            sorted(["DRIVERS=ppk2", *passed_settings(typed, DEFAULT_SETTINGS)]),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        (summary,) = screens_named(run, "summary")
+        assert f"Directory:    {typed}" in summary["text"].split("\n")
+        assert_nothing_changed(host)
+
+    @pytest.mark.parametrize("how", ["cancel", "esc"])
+    def test_cancel_or_esc_after_a_refusal_keeps_the_earlier_directory(self, host, how):
+        # Back to the drivers, then the screen again: the launch directory, which
+        # Keep passes; the refused root nowhere.
+        host.model(PI4B)
+        back = cancel("inputbox") if how == "cancel" else esc("inputbox")
+        run = run_setup(host, [*TO_NAMES, *self._change([text("//"), back], endpoints=False),
+                               checklist("ppk2"), no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "names", "input", "input", "input", "input", "msgbox",
+                              "input", "drivers", "names", "summary"]
+        assert screens_named(run, "names")[1]["text"] == names_text(host.docker_dir,
+                                                                    DEFAULT_SETTINGS)
+        assert printed_command(run.stdout) == (
+            docker_env(host, "DRIVERS=ppk2", *passed_settings(host.docker_dir, DEFAULT_SETTINGS)),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert "MONITORING_DOCKER_DIR=//" not in run.stdout
+        assert_nothing_changed(host)
+
+    def test_esc_after_a_refusal_keeps_a_directory_changed_before(self, host):
+        # The earlier directory is the one a first Change chose, not the launch
+        # one: Back from the summary, Change again, // refused, then Esc.
+        host.model(PI4B)
+        earlier = str(host.root / "srv" / "earlier")
+        run = run_setup(host, [*TO_NAMES, *self._change([text(earlier)]), no(),
+                               *self._change([text("//"), esc("inputbox")], endpoints=False),
+                               checklist("ppk2"), no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "names", *["input"] * 6, "summary", "names",
+                              *["input"] * 4, "msgbox", "input", "drivers", "names", "summary"]
+        assert [screen["init"] for screen in screens_named(run, "input")][9:11] == [earlier, "//"]
+        assert [screen["text"] for screen in screens_named(run, "msgbox")] == [
+            DIR_REFUSAL.format("//")]
+        assert screens_named(run, "names")[2]["text"] == names_text(earlier, DEFAULT_SETTINGS)
+        assert printed_command(run.stdout) == (
+            sorted(["DRIVERS=ppk2", *passed_settings(earlier, DEFAULT_SETTINGS)]),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert_nothing_changed(host)
+
+    def test_a_launch_directory_is_taken_as_given(self, host):
+        # MONITORING_DOCKER_DIR at launch is not checked: Keep passes it, even //.
+        host.model(PI4B)
+        host.docker_dir = Path("//")
+        run = run_setup(host, [*TO_NAMES, no(), yes()])
+        assert run.returncode == 0, run.stderr
+        (shown,) = screens_named(run, "names")
+        assert shown["text"] == names_text("//", DEFAULT_SETTINGS)
+        assert printed_command(run.stdout) == (
+            docker_env(host, "DRIVERS=ppk2", *passed_settings("//", DEFAULT_SETTINGS)),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert not host.record.exists()
+        assert not [call for call in host.calls() if call.split()[0] in ("apt-get", "installer")]
 
 
 class TestEnvReadAsCompose:
