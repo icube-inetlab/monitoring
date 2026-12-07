@@ -2021,11 +2021,12 @@ def _drain(leader: int, proc: subprocess.Popen) -> bytes:
 
 
 def run_setup(host: Host, answers: list, *args: str, stdin_tty: bool = True,
-              stdout_tty: bool = True, as_root: bool = False) -> Run:
+              stdout_tty: bool = True, as_root: bool = False, cwd: Path | None = None) -> Run:
     """Run the copy of setup.sh ``args`` on a terminal, whiptail answering ``answers``.
 
     ``args`` default to --dry-run. ``as_root``: sourced, with its root check
-    stubbed, after checking that its commands name the stub installers.
+    stubbed, after checking that its commands name the stub installers. ``cwd``:
+    the working directory it starts in (the host's root by default).
     """
     if not args and not as_root:
         args = ("--dry-run",)
@@ -2061,7 +2062,8 @@ def run_setup(host: Host, answers: list, *args: str, stdin_tty: bool = True,
             proc = subprocess.Popen(argv,
                                     stdin=follower if stdin_tty else subprocess.DEVNULL,
                                     stdout=follower if stdout_tty else out, stderr=err,
-                                    env=host.env(), cwd=host.root, start_new_session=True)
+                                    env=host.env(), cwd=cwd or host.root,
+                                    start_new_session=True)
         os.close(follower)
         follower = -1
         output = _drain(leader, proc)
@@ -12058,3 +12060,180 @@ class TestTomlTheUnitWouldLose:
         env, _ = printed_command(run.stdout)
         key = "ADECWATTS_CONFIG" if driver == "adecwatts" else "MCP39F_CONFIG"
         assert f"{key}={value}" in env
+
+
+# install.sh's own diagnostic per rule (resolve_records_config), told apart by its
+# rule's words after "[ERROR] <var>".
+INSTALL_SH_RULES = {"characters": " cannot hold a newline or a backslash (",
+                    "blank-end": " cannot end with a space or a tab (",
+                    "readable": ": not a readable file ("}
+
+
+class TestTomlCheckOrder:
+    """ADR 0019 amendment 5, C7: a TOML path is checked in install.sh's order, the
+    first rule broken named by its existing box: on bare metal with the TCP unit a
+    newline or a backslash, then a final space or tab, then a readable file (then,
+    with --archive, inside the install tree); on Docker no character rule. Paired
+    with install.sh's own diagnostic on the same value. A Pi 4B."""
+
+    # A MISSING file's name under the host's root: (the name, the rule broken first).
+    CASES = {
+        "backslash": ("mis\\sing.toml", "characters"),
+        "newline": ("mis\nsing.toml", "characters"),
+        "space-end": ("missing.toml ", "blank-end"),
+        "tab-end": ("missing.toml\t", "blank-end"),
+        "backslash-and-space-end": ("mis\\sing.toml ", "characters"),
+        "newline-and-tab-end": ("mis\nsing.toml\t", "characters"),
+        "plain": ("missing.toml", "readable"),
+    }
+
+    @staticmethod
+    def _box(rule: str, value: str) -> str:
+        return {"characters": BACKSLASH_REFUSAL, "blank-end": BLANK_END_REFUSAL,
+                "readable": NOT_READABLE + " {}"}[rule].format(value)
+
+    @classmethod
+    def _run(cls, host: Host, driver: str, bad: str, good: Path, rule: str, *args: str,
+             target="bare-metal", cwd: Path | None = None):
+        """``bad`` typed on ``driver``'s TOML screen, refused by ``rule``'s exact box (OK or
+        Esc per STUB_MSGBOX_STATUS), then ``good``; the dry run's screens checked. ``cwd``:
+        the working directory the wizard starts in."""
+        _, action, config, _ = TOML_DRIVERS[driver]
+        docker = target == "docker"
+        port = []
+        if docker:
+            port = [menu(LINK_1)] if driver == "adecwatts" else [menu(MCP_1)]
+            if driver == "adecwatts":
+                host.serial(LINK_1, target="/dev/null")
+            else:
+                mcp_port(host, MCP_1, target="/dev/zero")
+        box = "not_readable" if rule == "readable" else "msgbox"
+        run = run_setup(host, [*to_mv2(target, driver), menu("existing"), text(bad),
+                               text(str(good)), *port, yes()], "--dry-run", *args, cwd=cwd)
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*TO_MV2_NAMES[target], action, config, box, config,
+                              *([f"{driver.replace('adecwatts', 'mv2')}_port"] if docker else []),
+                              "summary"]
+        assert [screen["text"] for screen in screens_named(run, box)] == [cls._box(rule, bad)]
+        assert screens_named(run, config)[1]["init"] == bad
+        return run
+
+    @staticmethod
+    def _install_sh_names(host: Host, driver: str, env: list[str], cmd: list[str], value: str,
+                          rule: str) -> None:
+        """install.sh, given ``value`` in place of the wizard's TOML, refuses it by ``rule``;
+        the wizard's own command (the control) is accepted."""
+        var = TOML_DRIVERS[driver][3]
+        accepted = install_sh_checks(host, env, cmd[2:])
+        assert (accepted.returncode, accepted.stdout.splitlines()[-1]) == (0, "accepted"), (
+            accepted.stderr)
+        refused = install_sh_checks(host, [f"{var}={value}" if word.startswith(f"{var}=") else word
+                                           for word in env], cmd[2:])
+        assert refused.returncode == 1, refused.stdout
+        assert not [line for line in refused.stdout.splitlines() if line.startswith("accepted")]
+        errors = [line for line in refused.stderr.split("\n") if line.startswith("[ERROR] ")]
+        assert len(errors) == 1, refused.stderr
+        assert errors[0].startswith(f"[ERROR] {var}"), errors
+        assert [name for name, words in INSTALL_SH_RULES.items() if words in errors[0]] == [rule], (
+            errors)
+
+    @pytest.mark.parametrize("msgbox", ["0", "255"], ids=["ok", "esc"])
+    @pytest.mark.parametrize("case", list(CASES))
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_bare_metal_names_the_first_rule_install_sh_names(self, host, driver, case, msgbox):
+        host.model(PI4B)
+        host.extra["STUB_MSGBOX_STATUS"] = msgbox
+        name, rule = self.CASES[case]
+        value = str(host.root / "keep" / name)
+        assert not Path(value).exists()
+        good = TOML_DRIVERS[driver][0](host, "keep/good.toml")
+        run = self._run(host, driver, value, good, rule)
+        env, cmd = printed_command(run.stdout)
+        assert f"{TOML_DRIVERS[driver][3]}={good}" in env
+        self._install_sh_names(host, driver, env, cmd, value, rule)
+        assert_nothing_changed(host)
+
+    @pytest.mark.parametrize(("name", "rule"), [("mis\\sing.toml", "characters"),
+                                                ("missing.toml ", "blank-end"),
+                                                ("missing.toml", "readable")],
+                             ids=["backslash", "space-end", "plain"])
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_with_an_archive_a_missing_path_inside_names_its_first_rule(self, host, driver, name,
+                                                                        rule):
+        # Inside the install tree, missing: the character rules, then the
+        # readable file, before the tree's own rule.
+        host.model(PI4B)
+        host.install_dir.mkdir(parents=True)
+        value = str(host.install_dir / name)
+        good = TOML_DRIVERS[driver][0](host, "keep/good.toml")
+        run = self._run(host, driver, value, good, rule, "--archive", "/srv/m.tar.gz")
+        env, cmd = printed_command(run.stdout)
+        assert f"{TOML_DRIVERS[driver][3]}={good}" in env
+
+    @pytest.mark.parametrize("name", ["mis\\sing.toml", "missing.toml ", "mis\nsing.toml"],
+                             ids=["backslash", "space-end", "newline"])
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_docker_names_only_the_readable_file(self, host, driver, name):
+        # No character rule on Docker: a missing path is not a readable file.
+        host.model(PI4B)
+        value = str(host.root / "keep" / name)
+        good = TOML_DRIVERS[driver][0](host, "keep/good.toml")
+        run = self._run(host, driver, value, good, "readable", target="docker")
+        env, _ = printed_command(run.stdout)
+        key = "ADECWATTS_CONFIG" if driver == "adecwatts" else "MCP39F_CONFIG"
+        assert f"{key}={good}" in env
+
+    @pytest.mark.parametrize("cwd", ["plain", "backslash", "newline", "space-end"])
+    @pytest.mark.parametrize("target", ["bare-metal", "docker"])
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_an_empty_value_is_not_a_readable_file(self, host, driver, target, cwd):
+        # Never a character message, whatever the working directory holds:
+        # exactly "Not a readable file: " (C7).
+        host.model(PI4B)
+        launch = host.root / {"plain": "work", "backslash": "wo\\rk", "newline": "wo\nrk",
+                              "space-end": "work "}[cwd]
+        launch.mkdir()
+        good = TOML_DRIVERS[driver][0](host, "keep/good.toml")
+        run = self._run(host, driver, "", good, "readable", target=target, cwd=launch)
+        assert screens_named(run, "not_readable")[0]["text"] == "Not a readable file: "
+        env, _ = printed_command(run.stdout)
+        key = (TOML_DRIVERS[driver][3] if target == "bare-metal"
+               else "ADECWATTS_CONFIG" if driver == "adecwatts" else "MCP39F_CONFIG")
+        assert f"{key}={good}" in env
+        assert_nothing_changed(host)
+
+    @pytest.mark.parametrize("readable", [False, True], ids=["missing", "readable"])
+    @pytest.mark.parametrize("cwd", ["backslash", "newline"])
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_a_relative_name_is_checked_as_the_path_install_sh_gets(self, host, driver, cwd,
+                                                                    readable):
+        # Started in a directory whose path holds a backslash or a newline: a
+        # relative name is that directory's, the absolute path install.sh gets
+        # and refuses by its character rule; the wizard names that rule first,
+        # the file there or not (the box quoting the name as typed).
+        host.model(PI4B)
+        launch = host.root / {"backslash": "wo\\rk", "newline": "wo\nrk"}[cwd]
+        launch.mkdir()
+        if readable:
+            TOML_DRIVERS[driver][0](host, f"{launch.name}/meter.toml")
+        good = TOML_DRIVERS[driver][0](host, "keep/good.toml")
+        run = self._run(host, driver, "meter.toml", good, "characters", cwd=launch)
+        env, cmd = printed_command(run.stdout)
+        assert f"{TOML_DRIVERS[driver][3]}={good}" in env
+        self._install_sh_names(host, driver, env, cmd, str(launch / "meter.toml"), "characters")
+        assert_nothing_changed(host)
+
+    @pytest.mark.parametrize("name", ["my meter.toml", f"meter.toml{EM_SPACE}",
+                                      f"my meter.toml{EM_SPACE}"],
+                             ids=["inner-space", "em-space-end", "both"])
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_bare_metal_takes_a_readable_name_no_rule_refuses(self, host, driver, name):
+        host.model(PI4B)
+        toml = TOML_DRIVERS[driver][0](host, f"keep/{name}")
+        run = TestTomlTheUnitWouldLose._run(host, driver, str(toml), toml)
+        env, cmd = printed_command(run.stdout)
+        assert f"{TOML_DRIVERS[driver][3]}={toml}" in env
+        accepted = install_sh_checks(host, env, cmd[2:])
+        assert (accepted.returncode, accepted.stdout.splitlines()[-1]) == (0, "accepted"), (
+            accepted.stderr)
+        assert_nothing_changed(host)

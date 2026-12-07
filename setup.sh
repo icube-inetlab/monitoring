@@ -1377,14 +1377,19 @@ ask_records_toml() {
                 copy="${DOCKER_DIR}/mcp39f.toml"
             fi
         fi
-        if [ ! -f "${path}" ] || [ ! -r "${path}" ]; then
-            ui_msg "Not a readable file: ${value}" || true
-        elif [ "${TARGET}" = "bare-metal" ] && [[ "${path}" == *\\* || "${path}" == *$'\n'* ]]; then
+        # The first rule broken is the one install.sh would name: the characters
+        # the TCP unit's settings file cannot hold, then the file itself (an
+        # empty value: the file).
+        if [ -n "${value}" ] && [ "${TARGET}" = "bare-metal" ] \
+                && [[ "${path}" == *\\* || "${path}" == *$'\n'* ]]; then
             # install.sh refuses it: /etc/default/monitoring-service would alter it.
             ui_msg "${value}: a newline or a backslash cannot go into ${TCP_SERVICE_ENV}, which the TCP unit reads." || true
-        elif [ "${TARGET}" = "bare-metal" ] && [[ "${path}" == *" " || "${path}" == *$'\t' ]]; then
+        elif [ -n "${value}" ] && [ "${TARGET}" = "bare-metal" ] \
+                && [[ "${path}" == *" " || "${path}" == *$'\t' ]]; then
             # install.sh refuses it too: systemd strips the blanks ending a value.
             ui_msg "${value}: a path ending with a space or a tab cannot go into ${TCP_SERVICE_ENV}, which the TCP unit reads." || true
+        elif [ ! -f "${path}" ] || [ ! -r "${path}" ]; then
+            ui_msg "Not a readable file: ${value}" || true
         elif [ "${TARGET}" = "bare-metal" ] && [ -n "${ARCHIVE}" ] && inside_install_dir "${path}"; then
             # install.sh refuses it too: the archive install deletes it.
             ui_msg "${value}: inside ${INSTALL_DIR}, which the archive install replaces: keep the TOML outside it." || true
