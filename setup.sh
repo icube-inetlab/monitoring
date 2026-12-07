@@ -1695,7 +1695,8 @@ preflight() {
         exit 1
     fi
     if ! command -v "${WHIPTAIL}" >/dev/null 2>&1; then
-        if ! is_root; then
+        # A dry run changes nothing, whiptail included.
+        if [ "${DRY_RUN}" = "1" ] || ! is_root; then
             err "whiptail is missing: sudo apt-get install whiptail"
             exit 1
         fi

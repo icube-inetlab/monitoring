@@ -2220,6 +2220,214 @@ class TestPreflight:
         assert_nothing_changed(host)
 
 
+WHIPTAIL_MISSING = "[ERROR] whiptail is missing: sudo apt-get install whiptail\n"
+WHIPTAIL_QUESTION = ("[INFO] whiptail, which this wizard needs, is missing. Install it with "
+                     "apt-get? [y/N] ")
+NO_TERMINAL = ("[ERROR] No terminal: run install.sh or install-docker.sh with their flags instead "
+               "(README).\n")
+NO_APT_GET = "[ERROR] apt-get not found: the installers support Debian and Raspberry Pi OS.\n"
+
+
+@pytest.fixture(scope="session")
+def tools_without_apt_get(tmp_path_factory) -> Path:
+    """A directory linking every command on PATH but apt-get."""
+    tools = tmp_path_factory.mktemp("tools-without-apt-get")
+    for directory in os.environ["PATH"].split(os.pathsep):
+        try:
+            entries = list(Path(directory).iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            link = tools / entry.name
+            if entry.name == "apt-get" or link.is_symlink():
+                continue
+            if entry.is_file() and os.access(entry, os.X_OK):
+                link.symlink_to(entry)
+    assert not (tools / "apt-get").exists()
+    return tools
+
+
+@dataclass
+class TypedRun:
+    returncode: int
+    stderr: str
+    screens: list[dict]
+    unread: bytes
+
+
+def run_typed(host: Host, answers: list, typed: bytes, *args: str, as_root: bool = False
+              ) -> TypedRun:
+    """The copy of setup.sh ``args`` on a terminal whose input already holds ``typed``,
+    whiptail answering ``answers``; also the typed input left unread once it ended.
+
+    The test keeps the terminal's own side open, so what setup.sh did not read
+    is still there to read. ``as_root``: sourced, its root check stubbed.
+    """
+    host.queue.write_text(json.dumps(answers))
+    host.index.write_text("0")
+    host.screens_log.unlink(missing_ok=True)
+    if as_root:
+        script = "\n".join([f"source {shlex.quote(str(host.setup_sh))}",
+                            "is_root() { return 0; }", 'main "$@"'])
+        argv = ["bash", "-c", script, "setup-test", *args]
+    else:
+        argv = [str(host.setup_sh), *args]
+    err_file = host.root / "stderr.txt"
+    leader, follower = os.openpty()
+    try:
+        os.write(leader, typed)
+        with open(err_file, "wb") as err:
+            proc = subprocess.Popen(argv, stdin=follower, stdout=follower, stderr=err,
+                                    env=host.env(), cwd=host.root, start_new_session=True)
+        deadline = time.monotonic() + TIMEOUT
+        while proc.poll() is None:
+            if time.monotonic() > deadline:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                pytest.fail(f"setup.sh did not finish within {TIMEOUT} s")
+            ready, _, _ = select.select([leader], [], [], 0.1)
+            if ready:
+                os.read(leader, 65536)
+        os.set_blocking(follower, False)
+        try:
+            unread = os.read(follower, 65536)
+        except BlockingIOError:
+            unread = b""
+    finally:
+        os.close(follower)
+        os.close(leader)
+    screens = ([json.loads(line) for line in host.screens_log.read_text().splitlines()]
+               if host.screens_log.exists() else [])
+    assert not [screen for screen in screens if screen["kind"] == "UNEXPECTED"], screens
+    assert int(host.index.read_text() or 0) == len(answers), screens
+    return TypedRun(proc.returncode, err_file.read_text(), screens, unread)
+
+
+def apt_calls(host: Host) -> list[str]:
+    return [call for call in host.calls() if call.split()[0] == "apt-get"]
+
+
+class TestWhiptailMissing:
+    """A dry run never installs whiptail (ADR 0019, amendment 5, C5): missing, it ends
+    in preflight with the diagnostic, root or not: no question, nothing read from the
+    terminal, no apt-get, no screen, exit 1. A real run as root keeps asking first."""
+
+    @staticmethod
+    def _missing(host: Host) -> None:
+        """WHIPTAIL a path where none is (the dev PC's own whiptail not taken); apt-get
+        installs it there, as the real one would."""
+        target = host.root / "later" / "whiptail"
+        target.parent.mkdir()
+        host.extra["WHIPTAIL"] = str(target)
+        (host.bin / "apt-get").write_text(
+            '#!/bin/sh\necho "apt-get $*" >> "$STUB_CALLS"\n'
+            f'[ "$1" != install ] || cp {shlex.quote(str(host.whiptail))} {shlex.quote(str(target))}\n')
+
+    @pytest.mark.parametrize("root", [
+        True, pytest.param(False, marks=pytest.mark.skipif(os.geteuid() == 0,
+                                                           reason="needs a user other than root"))],
+        ids=["as-root", "not-root"])
+    def test_a_dry_run_ends_with_the_diagnostic(self, host, root):
+        self._missing(host)
+        run = run_typed(host, [], b"y\n", "--dry-run", as_root=root)
+        assert run.returncode == 1
+        assert run.stderr == WHIPTAIL_MISSING
+        assert run.screens == []
+        assert apt_calls(host) == []
+        # The y queued before the start is still there: nothing read it.
+        assert run.unread == b"y\n"
+        assert_nothing_changed(host)
+
+    @pytest.mark.parametrize("answer", [b"n\n", b"\n", b"no\n", b"x\n"],
+                             ids=["n", "enter", "no", "other"])
+    def test_a_real_run_as_root_asks_and_any_other_answer_exits(self, host, answer):
+        self._missing(host)
+        run = run_typed(host, [], answer, as_root=True)
+        assert run.returncode == 1
+        assert run.stderr == WHIPTAIL_QUESTION
+        assert run.screens == []
+        assert apt_calls(host) == []
+        # The control of the dry run's unread input: the question read it.
+        assert run.unread == b""
+        assert_nothing_changed(host)
+
+    def test_a_real_run_as_root_installs_it_on_y(self, host):
+        self._missing(host)
+        run = run_typed(host, [cancel("yesno"), yes()], b"y\n", as_root=True)
+        assert run.returncode == 1
+        assert run.stderr == WHIPTAIL_QUESTION
+        assert apt_calls(host) == ["apt-get update", "apt-get install -y whiptail"]
+        assert names(Run(run.returncode, "", run.stderr, run.screens)) == [
+            "infobox", "welcome", "abort"]
+        assert run.unread == b""
+
+    @pytest.mark.parametrize("root", [
+        True, pytest.param(False, marks=pytest.mark.skipif(os.geteuid() == 0,
+                                                           reason="needs a user other than root"))],
+        ids=["as-root", "not-root"])
+    def test_with_whiptail_a_dry_run_proceeds(self, host, root):
+        run = run_typed(host, [cancel("yesno"), yes()], b"y\n", "--dry-run", as_root=root)
+        assert run.returncode == 1
+        assert run.stderr == ""
+        assert names(Run(run.returncode, "", run.stderr, run.screens)) == [
+            "infobox", "welcome", "abort"]
+        assert apt_calls(host) == []
+        assert run.unread == b"y\n"
+        assert_nothing_changed(host)
+
+    # The checks before whiptail's keep their order (C5): root for a real run, a
+    # terminal, apt-get; a run failing one ends with that one's message alone.
+    @staticmethod
+    def _without_apt_get(host: Host, tools: Path) -> None:
+        (host.bin / "apt-get").unlink()
+        host.path = str(tools)
+
+    @pytest.mark.parametrize("apt", ["with-apt-get", "without-apt-get"])
+    @pytest.mark.parametrize("root", [
+        True, pytest.param(False, marks=pytest.mark.skipif(os.geteuid() == 0,
+                                                           reason="needs a user other than root"))],
+        ids=["as-root", "not-root"])
+    def test_a_dry_run_without_a_terminal_ends_with_its_message(self, host, tools_without_apt_get,
+                                                                root, apt):
+        self._missing(host)
+        if apt == "without-apt-get":
+            self._without_apt_get(host, tools_without_apt_get)
+        run = run_setup(host, [], "--dry-run", stdin_tty=False, as_root=root)
+        assert run.returncode == 1
+        assert run.stderr == NO_TERMINAL
+        assert run.screens == []
+        assert apt_calls(host) == []
+        assert_nothing_changed(host)
+
+    # (A real run not as root ends at the root check: the next test.)
+    @pytest.mark.parametrize(("root", "args"), [
+        (True, ("--dry-run",)), (True, ()),
+        pytest.param(False, ("--dry-run",), marks=pytest.mark.skipif(
+            os.geteuid() == 0, reason="needs a user other than root"))],
+        ids=["as-root-dry-run", "as-root-real-run", "not-root-dry-run"])
+    def test_without_apt_get_a_run_ends_with_its_message(self, host, tools_without_apt_get, root,
+                                                         args):
+        self._missing(host)
+        self._without_apt_get(host, tools_without_apt_get)
+        run = run_typed(host, [], b"y\n", *args, as_root=root)
+        assert run.returncode == 1
+        assert run.stderr == NO_APT_GET
+        assert run.screens == []
+        # No question: the y queued before the start is still there.
+        assert run.unread == b"y\n"
+        assert_nothing_changed(host)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="needs a user other than root")
+    def test_a_real_run_not_as_root_ends_at_the_root_check_first(self, host, tools_without_apt_get):
+        self._missing(host)
+        self._without_apt_get(host, tools_without_apt_get)
+        run = run_setup(host, [], "--archive", "/srv/m.tar.gz", stdin_tty=False)
+        assert run.returncode == 1
+        assert run.stderr == f"[ERROR] Run it as root: sudo {host.setup_sh}\n"
+        assert run.screens == []
+        assert_nothing_changed(host)
+
+
 class TestDryRun:
     """--dry-run: probe, ask, print the summary with the command, change nothing."""
 
