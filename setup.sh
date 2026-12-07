@@ -110,6 +110,10 @@ RECORDED_DOCKER=0
 RECORDED_ENV=""
 RECORDED_STACK=""
 RECORDED_REFUSAL=""
+# A recorded stack or port Compose reads otherwise than written, until replaced.
+PTP_REFUSED=""
+MV2_PORT_REFUSED=""
+MCP39F_PORT_REFUSED=""
 SHIPPED_VERSION=""
 USB_PPK2=0
 USB_PICO=0
@@ -492,6 +496,9 @@ probe_recorded_docker() {
     RECORDED_ENV=""
     RECORDED_STACK=""
     RECORDED_REFUSAL=""
+    PTP_REFUSED=""
+    MV2_PORT_REFUSED=""
+    MCP39F_PORT_REFUSED=""
     [ -f "${env}" ] && [ -r "${env}" ] || return 0
     text="$(env_file_text "${env}" 2>/dev/null)" || return 0
     RECORDED_ENV="${env}"
@@ -522,6 +529,17 @@ probe_recorded_docker() {
     MCP39F_PORT="${ENV_VALUE}"
     env_value MONITORING_PTP_STACK
     RECORDED_STACK="${ENV_VALUE}"
+    ! recorded_refused "${MV2_PORT}" || MV2_PORT_REFUSED="${MV2_PORT}"
+    ! recorded_refused "${MCP39F_PORT}" || MCP39F_PORT_REFUSED="${MCP39F_PORT}"
+    ! recorded_refused "${RECORDED_STACK}" || PTP_REFUSED="${RECORDED_STACK}"
+}
+
+# Whether a recorded value ($1, raw) is one Compose reads otherwise than it is
+# written: quoted, holding a CR or a newline, a comment (" #") or a '$'. The
+# menu that owns it asks for a replacement (ADR 0019, amendment 5).
+recorded_refused() {
+    [[ "$1" == \"* || "$1" == \'* || "$1" == *$'\r'* || "$1" == *$'\n'* \
+        || "$1" == *" #"* || "$1" == *'$'* ]]
 }
 
 # DOCKER_STATE: absent, unknown (no access to the daemon) or up; the
@@ -794,8 +812,11 @@ records_only() {
 
 # The PPS/PTP stack the Docker deployment in place records in its .env, if
 # any: the launch directory's, as its other settings (ADR 0019, amendment 3).
+# A refused one preselects nothing: its menu asks for a replacement
+# (amendment 5).
 recorded_ptp_stack() {
     [ "${RECORDED_DOCKER}" = "1" ] || return 0
+    ! recorded_refused "${RECORDED_STACK}" || return 0
     printf '%s\n' "${RECORDED_STACK}"
 }
 
@@ -1259,24 +1280,38 @@ step_ptp() {
     for choice in "${choices[@]}"; do
         [ "${choice}" != "${PTP_STACK}" ] || focus="${PTP_STACK}"
     done
+    # A refused recorded stack: a first item that does not advance, focused,
+    # until a stack is chosen, its consent included (ADR 0019, amendment 5).
+    if [ "${TARGET}" = "docker" ] && [ -n "${PTP_REFUSED}" ]; then
+        text+=$'\n\n'"Recorded MONITORING_PTP_STACK=$(shown "${PTP_REFUSED}") is not accepted: choose a replacement."
+        items=("(replace)" "Choose a replacement" "${items[@]}")
+        focus="(replace)"
+    fi
     while true; do
         if ! answer="$(ui_menu "${text}" "${focus:-$(ptp_default)}" "${items[@]}")"; then
             PTP_STACK="${entry_stack}"
             STOP_HOST_PTP="${entry_stop}"
             return 1
         fi
+        if [ "${answer}" = "(replace)" ] && [ "${TARGET}" = "docker" ] && [ -n "${PTP_REFUSED}" ]; then
+            continue
+        fi
         PTP_STACK="${answer}"
         focus="${PTP_STACK}"
         STOP_HOST_PTP=0
         case "${PTP_STACK}" in
             container|ptp-container) ;;
-            *) return 0 ;;
+            *)
+                [ "${TARGET}" != "docker" ] || PTP_REFUSED=""
+                return 0 ;;
         esac
         if [ "${#HOST_UNITS_IN_USE[@]}" -eq 0 ]; then
+            [ "${TARGET}" != "docker" ] || PTP_REFUSED=""
             return 0
         fi
         if ui_yesno "The host's PPS/PTP units are in use: ${HOST_UNITS_IN_USE[*]}."$'\n\n'"With the container's stack they must be stopped and disabled (two ptp4l on one NIC, two phc2sys on one clock). Stop and disable them?" "Yes" "Back" no; then
             STOP_HOST_PTP=1
+            [ "${TARGET}" != "docker" ] || PTP_REFUSED=""
             return 0
         fi
     done
@@ -1402,6 +1437,9 @@ step_service() {
         fi
         text+=$'\n'"${line}"
     done
+    if [ "${PPS_OK}" != "1" ] && [ -n "${PTP_REFUSED}" ]; then
+        text+=$'\n\n'"Recorded MONITORING_PTP_STACK=$(shown "${PTP_REFUSED}") is not accepted; PPS/PTP is unavailable here: none."
+    fi
     if [ -n "${RECORDED_REFUSAL}" ]; then
         line="${RECORDED_ENV}, line ${RECORDED_REFUSAL%%: *}: ${RECORDED_REFUSAL#*: }: install-docker.sh refuses the file. Fix or remove it, or Change the deployment directory."
         text+=$'\n\n'"${line}"
@@ -1617,9 +1655,12 @@ step_mv2_config() {
 # container at the same path (the TOML names it so): one of the
 # /dev/serial/by-id links its lister gives. $1 the variable that takes it (its
 # value, the earlier answer or the .env's, is preselected when offered), $2 the
-# lister, $3 the question when there is none, $4 the menu's text. 1 on Back.
+# lister, $3 the question when there is none, $4 the menu's text, $5 the .env
+# name it is recorded as. A recorded value Compose reads otherwise than
+# written (<var>_REFUSED) is refused: a first item that does not advance,
+# focused, until a port is chosen (ADR 0019, amendment 5). 1 on Back.
 ask_records_port() {
-    local var="$1" lister="$2"
+    local var="$1" lister="$2" text="$4" refused="$1_REFUSED"
     local -a ports items=()
     local name default answer
     while true; do
@@ -1628,12 +1669,23 @@ ask_records_port() {
         ui_yesno "$3" "Rescan" "Back" || return 1
     done
     default="${ports[0]}"
+    if [ -n "${!refused}" ]; then
+        text+=$'\n\n'"Recorded $5=$(shown "${!refused}") is not accepted: choose a replacement."
+        items+=("(replace)" "Choose a replacement")
+        default="(replace)"
+    fi
     for name in "${ports[@]}"; do
         items+=("${name}" "($(by_id_tty "${name}"))")
-        [ "${DEV_ROOT}/serial/by-id/${name}" != "${!var}" ] || default="${name}"
+        [ -n "${!refused}" ] || [ "${DEV_ROOT}/serial/by-id/${name}" != "${!var}" ] || default="${name}"
     done
-    answer="$(ui_menu "$4" "${default}" "${items[@]}")" || return 1
+    while true; do
+        answer="$(ui_menu "${text}" "${default}" "${items[@]}")" || return 1
+        if [ -z "${!refused}" ] || [ "${answer}" != "(replace)" ]; then
+            break
+        fi
+    done
     printf -v "${var}" '%s' "${DEV_ROOT}/serial/by-id/${answer}"
+    printf -v "${refused}" '%s' ""
 }
 
 # The MV2's port: a CP2102 link. Asked with adecwatts on Docker only.
@@ -1643,7 +1695,8 @@ step_mv2_port() {
     fi
     ask_records_port MV2_PORT cp2102_ports \
         "Adecwatts MV2: no CP2102 serial port in ${DEV_ROOT}/serial/by-id. Plug the MV2's USB cable in, then Rescan." \
-        "Adecwatts MV2: its serial port (a CP2102). The TOML must name it as ${DEV_ROOT}/serial/by-id/<name>: the container sees it at that path."
+        "Adecwatts MV2: its serial port (a CP2102). The TOML must name it as ${DEV_ROOT}/serial/by-id/<name>: the container sees it at that path." \
+        ADECWATTS_PORT
 }
 
 # The MCP39F511N's TOML (ADR 0023). Asked with mcp39f on Docker, and on bare
@@ -1665,7 +1718,8 @@ step_mcp39f_port() {
     fi
     ask_records_port MCP39F_PORT mcp2221_ports \
         "MCP39F511N: no MCP2221 serial port in ${DEV_ROOT}/serial/by-id. Plug the meter's USB cable in, then Rescan." \
-        "MCP39F511N: its serial port (an MCP2221). The TOML must name it as ${DEV_ROOT}/serial/by-id/<name>: the container sees it at that path."
+        "MCP39F511N: its serial port (an MCP2221). The TOML must name it as ${DEV_ROOT}/serial/by-id/<name>: the container sees it at that path." \
+        MCP39F_PORT
 }
 
 step_groups() {

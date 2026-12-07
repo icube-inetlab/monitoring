@@ -2821,8 +2821,9 @@ def screen_name(screen: dict) -> str:
             return "mv2_port"
         if question.startswith(MCP_PORT_PREFIX):
             return "mcp39f_port"
+        # (replace): a refused recorded stack's first item (amendment 5, C9).
         return "ptp" if set(screen["items"]) <= {"host", "container", "ptp-container",
-                                                 "none"} else "target"
+                                                 "none", "(replace)"} else "target"
     if kind == "checklist":
         return "drivers"
     if kind == "inputbox":
@@ -12851,3 +12852,500 @@ class TestTomlCheckOrder:
             accepted.stderr)
         assert_nothing_changed(host)
 
+
+# A recorded value Compose reads otherwise than written (ADR 0019 amendment 5, C9):
+# (its .env lines for KEY and VALUE, as the screens show it). Each from a file
+# install-docker.sh takes (a '$' single-quoted for the stack, which it reads).
+REFUSED_RECORDS = {
+    "single-quotes": (lambda key, value: [f"{key}='{value}'"], lambda value: f"'{value}'"),
+    "double-quotes": (lambda key, value: [f'{key}="{value}"'], lambda value: f'"{value}"'),
+    "empty-single": (lambda key, value: [f"{key}=''"], lambda value: "''"),
+    "empty-double": (lambda key, value: [f'{key}=""'], lambda value: '""'),
+    "cr": (lambda key, value: [f"{key}={value}\r"], lambda value: f"{value}\r"),
+    "comment": (lambda key, value: [f"{key}={value} #c"], lambda value: f"{value} #c"),
+    "dollar": (lambda key, value: [f"{key}={value}$X" if key != "MONITORING_PTP_STACK"
+                                   else f"{key}='{value}$X'"],
+               lambda value: f"{value}$X"),
+    "multi-line": (lambda key, value: [f'{key}="{value}', '"'], lambda value: f'"{value}<LF>"'),
+    # Shown as on the settings screen (C8 rule 7): a backslash named, 200 characters.
+    "backslash": (lambda key, value: [f"{key}='{value}\\x'"],
+                  lambda value: f"'{value}<backslash>x'"),
+    "long": (lambda key, value: [f"{key}='{value}{'x' * 250}'"],
+             lambda value: f"'{value}{'x' * 250}"[:200] + "..."),
+}
+REPLACE = "(replace)"
+MV2_PORT_TEXT = ("Adecwatts MV2: its serial port (a CP2102). The TOML must name it as "
+                 "{}/serial/by-id/<name>: the container sees it at that path.")
+
+
+def replacement_line(key: str, shown_value: str) -> str:
+    return f"Recorded {key}={shown_value} is not accepted: choose a replacement."
+
+
+def stack_shown(kind: str) -> str:
+    """How a ``kind`` refused stack recording none is shown (a '$' single-quoted)."""
+    return {"dollar": "'none$X'"}.get(kind, REFUSED_RECORDS[kind][1]("none"))
+
+
+# Per records driver: its port key, screens, menu text, links and the Docker command.
+PORT_DRIVERS = {
+    "adecwatts": ("ADECWATTS_PORT", "mv2_port", MV2_PORT_TEXT, (LINK_1, LINK_2),
+                  ("ttyUSB0", "ttyUSB1")),
+    "mcp39f": ("MCP39F_PORT", "mcp39f_port", MCP_PORT_TEXT, (MCP_1, MCP_2),
+               ("ttyACM0", "ttyACM1")),
+}
+
+
+class TestRefusedRecordedValues:
+    """ADR 0019 amendment 5, C9: a recorded ADECWATTS_PORT, MCP39F_PORT or
+    MONITORING_PTP_STACK Compose reads otherwise than written (quoted, empty quoted,
+    a CR, a ' #comment', a '$', multi-line) is refused by the menu that owns it: its
+    line added to the menu's text, a first item (replace) focused that shows the
+    menu again; a real choice clears the refusal for the run (a stack's consent
+    given; not a bare-metal choice); Esc changes nothing. Without PPS/PTP the
+    settings screen names a refused stack."""
+
+    @staticmethod
+    def _plug(host: Host, driver: str) -> tuple[Path, list[str]]:
+        """``driver``'s TOML and its two ports (by-id paths)."""
+        _, _, _, links, ttys = PORT_DRIVERS[driver]
+        if driver == "adecwatts":
+            return host.toml(), [host.serial(link, tty) for link, tty in zip(links, ttys)]
+        return mcp_toml(host), [mcp_port(host, link, tty) for link, tty in zip(links, ttys)]
+
+    @staticmethod
+    def _assert_refusing(screen: dict, host: Host, driver: str, shown_value: str) -> None:
+        key, _, text_, links, ttys = PORT_DRIVERS[driver]
+        assert screen["text"] == "\n\n".join([text_.format(host.probes["DEV_ROOT"]),
+                                              replacement_line(key, shown_value)])
+        assert (screen["items"], screen["descriptions"], highlighted(screen)) == (
+            [REPLACE, *links], ["Choose a replacement", *(f"({tty})" for tty in ttys)], REPLACE)
+
+    @staticmethod
+    def _assert_plain(screen: dict, host: Host, driver: str, focus: str) -> None:
+        _, _, text_, links, _ = PORT_DRIVERS[driver]
+        assert screen["text"] == text_.format(host.probes["DEV_ROOT"])
+        assert (screen["items"], highlighted(screen)) == (list(links), focus)
+
+    @pytest.mark.parametrize("kind", list(REFUSED_RECORDS))
+    @pytest.mark.parametrize("driver", list(PORT_DRIVERS))
+    def test_a_refused_port_asks_for_a_replacement(self, host, driver, kind):
+        # The value names the second link: refused, it preselects nothing;
+        # Enter on (replace) shows the menu again; the second link chosen.
+        host.model(PI4B)
+        key, port_menu, _, links, _ = PORT_DRIVERS[driver]
+        toml, ports = self._plug(host, driver)
+        lines_, shown_ = REFUSED_RECORDS[kind]
+        before = recorded_deployment(host, extra=tuple(lines_(key, ports[1])))
+        run = run_setup(host, [*to_mv2("docker", driver), menu("existing"), text(str(toml)),
+                               enter_menu(), menu(links[1]), yes()])
+        assert run.returncode == 0, run.stderr
+        prefix = "mv2" if driver == "adecwatts" else "mcp39f"
+        assert names(run) == [*TO_MV2_NAMES["docker"], f"{prefix}_action", f"{prefix}_config",
+                              port_menu, port_menu, "summary"]
+        first, again = screens_named(run, port_menu)
+        self._assert_refusing(first, host, driver, shown_(ports[1]))
+        assert again == first
+        env, cmd = printed_command(run.stdout)
+        config = "ADECWATTS_CONFIG" if driver == "adecwatts" else "MCP39F_CONFIG"
+        assert (env, cmd) == (sorted([f"DRIVERS={driver}", f"{config}={toml}", f"{key}={ports[1]}",
+                                      *passed_settings(host.docker_dir, RECORDED)]),
+                              ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("driver", list(PORT_DRIVERS))
+    def test_the_first_link_ends_it_too(self, host, driver):
+        # The control of a preselection: the first link chosen, its path passed.
+        host.model(PI4B)
+        key, port_menu, _, links, _ = PORT_DRIVERS[driver]
+        toml, ports = self._plug(host, driver)
+        before = recorded_deployment(host, extra=(f"{key}='{ports[1]}'",))
+        run = run_setup(host, [*to_mv2("docker", driver), menu("existing"), text(str(toml)),
+                               menu(links[0]), no(), enter_menu(), yes()])
+        assert run.returncode == 0, run.stderr
+        first, back = screens_named(run, port_menu)
+        self._assert_refusing(first, host, driver, f"'{ports[1]}'")
+        self._assert_plain(back, host, driver, links[0])
+        assert f"{key}={ports[0]}" in printed_command(run.stdout)[0]
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("how", ["esc", "cancel"])
+    @pytest.mark.parametrize("driver", list(PORT_DRIVERS))
+    def test_back_and_esc_keep_or_end_it(self, host, driver, how):
+        # Esc or Cancel on the menu: back to the TOML, the refusal kept. A
+        # choice, then Back from the summary: the chosen link focused, no
+        # replacement item, no line.
+        host.model(PI4B)
+        key, port_menu, _, links, _ = PORT_DRIVERS[driver]
+        toml, ports = self._plug(host, driver)
+        before = recorded_deployment(host, extra=(f'{key}="{ports[1]}"',))
+        back = esc("menu") if how == "esc" else cancel("menu")
+        to_toml = [menu("existing"), text(str(toml))]
+        run = run_setup(host, [*to_mv2("docker", driver), *to_toml, back, *to_toml,
+                               menu(links[1]), no(), esc("menu"), *to_toml, enter_menu(), yes()])
+        assert run.returncode == 0, run.stderr
+        prefix = "mv2" if driver == "adecwatts" else "mcp39f"
+        toml_names = [f"{prefix}_action", f"{prefix}_config"]
+        assert names(run) == [*TO_MV2_NAMES["docker"], *toml_names, port_menu, *toml_names,
+                              port_menu, "summary", port_menu, *toml_names, port_menu, "summary"]
+        menus = screens_named(run, port_menu)
+        for screen in menus[:2]:
+            self._assert_refusing(screen, host, driver, f'"{ports[1]}"')
+        for screen in menus[2:]:
+            self._assert_plain(screen, host, driver, links[1])
+        assert f"{key}={ports[1]}" in printed_command(run.stdout)[0]
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("driver", list(PORT_DRIVERS))
+    def test_only_the_selected_driver_s_menu_refuses(self, host, driver):
+        # The other driver's refused port has no effect: the menu plain, the
+        # first link highlighted, its key in no command.
+        host.model(PI4B)
+        key, port_menu, _, links, _ = PORT_DRIVERS[driver]
+        other = [name for name in PORT_DRIVERS if name != driver][0]
+        other_key = PORT_DRIVERS[other][0]
+        toml, ports = self._plug(host, driver)
+        before = recorded_deployment(host, extra=(f"{other_key}='{ports[1]}'",))
+        run = run_setup(host, [*to_mv2("docker", driver), menu("existing"), text(str(toml)),
+                               enter_menu(), yes()])
+        assert run.returncode == 0, run.stderr
+        (screen,) = screens_named(run, port_menu)
+        self._assert_plain(screen, host, driver, links[0])
+        env, _ = printed_command(run.stdout)
+        assert f"{key}={ports[0]}" in env
+        assert not [word for word in env if word.startswith(f"{other_key}=")]
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("driver", list(PORT_DRIVERS))
+    def test_bare_metal_has_no_port_menu(self, host, driver):
+        host.model(PI4B)
+        key, _, _, _, _ = PORT_DRIVERS[driver]
+        toml, ports = self._plug(host, driver)
+        before = recorded_deployment(host, extra=(f"{key}='{ports[1]}'",))
+        run = run_setup(host, [*to_mv2("bare-metal", driver), menu("existing"), text(str(toml)),
+                               yes()])
+        assert run.returncode == 0, run.stderr
+        prefix = "mv2" if driver == "adecwatts" else "mcp39f"
+        assert names(run) == [*TO_MV2_NAMES["bare-metal"], f"{prefix}_action",
+                              f"{prefix}_config", "summary"]
+        assert not [screen for screen in run.screens if REPLACE in screen.get("items", [])]
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("driver", list(PORT_DRIVERS))
+    def test_a_port_given_at_launch_is_not_recorded(self, host, driver):
+        # The environment is no source: nothing refused, nothing preselected.
+        host.model(PI4B)
+        key, port_menu, _, links, _ = PORT_DRIVERS[driver]
+        toml, ports = self._plug(host, driver)
+        host.extra[key] = f"'{ports[1]}'"
+        run = run_setup(host, [*to_mv2("docker", driver), menu("existing"), text(str(toml)),
+                               enter_menu(), yes()])
+        assert run.returncode == 0, run.stderr
+        (screen,) = screens_named(run, port_menu)
+        self._assert_plain(screen, host, driver, links[0])
+        assert f"{key}={ports[0]}" in printed_command(run.stdout)[0]
+        assert_nothing_changed(host)
+
+    def test_a_refused_value_naming_a_link_exactly_preselects_nothing(self, host):
+        # A link whose name holds a '$': the recorded path, unquoted, is that
+        # link's by-id path as written, yet Compose would replace the '$'.
+        host.model(PI4B)
+        toml = host.toml()
+        host.serial(LINK_1, "ttyUSB0")
+        odd = "usb-Silicon_Labs_CP2102_$X-if00-port0"
+        odd_port = host.serial(odd, "ttyUSB1")
+        before = recorded_deployment(host, extra=(f"ADECWATTS_PORT={odd_port}",))
+        run = run_setup(host, [*to_mv2("docker", "adecwatts"), menu("existing"), text(str(toml)),
+                               enter_menu(), menu(LINK_1), yes()])
+        assert run.returncode == 0, run.stderr
+        first, again = screens_named(run, "mv2_port")
+        assert (first["items"][0], sorted(first["items"][1:]), highlighted(first)) == (
+            REPLACE, sorted([LINK_1, odd]), REPLACE)
+        assert first["text"].split("\n\n")[-1] == replacement_line("ADECWATTS_PORT", odd_port)
+        assert again == first
+        assert f"ADECWATTS_PORT={host.port(LINK_1)}" in printed_command(run.stdout)[0]
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("kind", ["plain", "empty"])
+    def test_a_clean_recorded_port_is_unchanged(self, host, kind):
+        # The controls: a clean value names a link (preselected) or is empty
+        # (the first link), no replacement item.
+        host.model(PI4B)
+        toml, ports = self._plug(host, "adecwatts")
+        value = ports[1] if kind == "plain" else ""
+        before = recorded_deployment(host, extra=(f"ADECWATTS_PORT={value}",))
+        run = run_setup(host, [*to_mv2("docker", "adecwatts"), menu("existing"), text(str(toml)),
+                               enter_menu(), yes()])
+        assert run.returncode == 0, run.stderr
+        (screen,) = screens_named(run, "mv2_port")
+        self._assert_plain(screen, host, "adecwatts", LINK_2 if kind == "plain" else LINK_1)
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("kind", ["glued", "after-a-tab"])
+    def test_a_hash_without_a_space_before_it_is_no_comment(self, host, kind):
+        # Compose keeps a '#' no space precedes (C8's comment cut): the value
+        # reads as written, so it is not refused. Glued inside a link's name:
+        # that link preselected; after a tab: a value naming no link (the first).
+        host.model(PI4B)
+        toml = host.toml()
+        host.serial(LINK_1, "ttyUSB0")
+        odd = cp2102_link("0002#")
+        odd_port = host.serial(odd, "ttyUSB1")
+        value = odd_port if kind == "glued" else f"{odd_port}\t#c"
+        before = recorded_deployment(host, extra=(f"ADECWATTS_PORT={value}",))
+        run = run_setup(host, [*to_mv2("docker", "adecwatts"), menu("existing"), text(str(toml)),
+                               enter_menu(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*TO_MV2_NAMES["docker"], "mv2_action", "mv2_config", "mv2_port",
+                              "summary"]
+        (screen,) = screens_named(run, "mv2_port")
+        assert screen["text"] == MV2_PORT_TEXT.format(host.probes["DEV_ROOT"])
+        # The odd link listed second: its focus is a preselection.
+        assert screen["items"] == [LINK_1, odd]
+        focus = odd if kind == "glued" else LINK_1
+        assert highlighted(screen) == focus
+        assert f"ADECWATTS_PORT={host.port(focus)}" in printed_command(run.stdout)[0]
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("recorded", ["clean", "none"])
+    @pytest.mark.parametrize("driver", list(PORT_DRIVERS))
+    def test_without_a_refusal_the_menu_never_loops(self, host, driver, recorded):
+        # The item and its loop exist only while refused (rule 1): a link
+        # named (replace) is a port like any other, chosen once, passed.
+        host.model(PI4B)
+        key, port_menu, _, links, _ = PORT_DRIVERS[driver]
+        if driver == "adecwatts":
+            toml = host.toml()
+            first = host.serial(links[0], "ttyUSB0")
+            odd = host.serial(REPLACE, "ttyUSB1")
+        else:
+            toml = mcp_toml(host)
+            first = mcp_port(host, links[0], "ttyACM0")
+            odd = mcp_port(host, REPLACE, "ttyACM1")
+        assert odd == f"{host.probes['DEV_ROOT']}/serial/by-id/{REPLACE}"
+        before = (recorded_deployment(host, extra=(f"{key}={first}",)) if recorded == "clean"
+                  else None)
+        run = run_setup(host, [*to_mv2("docker", driver), menu("existing"), text(str(toml)),
+                               menu(REPLACE), yes()])
+        assert run.returncode == 0, run.stderr
+        prefix = "mv2" if driver == "adecwatts" else "mcp39f"
+        assert names(run) == [*TO_MV2_NAMES["docker"], f"{prefix}_action", f"{prefix}_config",
+                              port_menu, "summary"]
+        (screen,) = screens_named(run, port_menu)
+        assert sorted(screen["items"]) == sorted([links[0], REPLACE])
+        # The recorded link preselected; none recorded, the first listed.
+        assert highlighted(screen) == (links[0] if recorded == "clean" else screen["items"][0])
+        assert f"{key}={odd}" in printed_command(run.stdout)[0]
+        assert_nothing_changed(host, before)
+
+    # The stack (a CM4, nothing in place: a new install's preselection is
+    # container; the stack recorded is none).
+    @staticmethod
+    def _assert_stack_refusing(screen: dict, choices: list[str], shown_value: str,
+                               focus: str = REPLACE) -> None:
+        assert screen["text"] == "\n\n".join([PTP_QUESTION,
+                                              replacement_line("MONITORING_PTP_STACK",
+                                                               shown_value)])
+        assert (screen["items"], screen["descriptions"][0], highlighted(screen)) == (
+            [REPLACE, *choices], "Choose a replacement", focus)
+
+    @staticmethod
+    def _assert_stack_plain(screen: dict, choices: list[str], focus: str) -> None:
+        assert (screen["text"], screen["items"], highlighted(screen)) == (PTP_QUESTION, choices,
+                                                                         focus)
+
+    @staticmethod
+    def _stack_recorded(host: Host, kind: str) -> tuple[dict, list[str]]:
+        """A deployment recording a ``kind`` refused stack; its files, and the stacks
+        offered on Docker with the PPK2 (probed before)."""
+        choices, _ = probed_stacks(host, "docker", "ppk2")
+        lines_, _ = REFUSED_RECORDS[kind]
+        return recorded_deployment(host, stack=None,
+                                   extra=tuple(lines_("MONITORING_PTP_STACK", "none"))), choices
+
+    @pytest.mark.parametrize("kind", list(REFUSED_RECORDS))
+    def test_a_refused_stack_asks_for_a_replacement(self, host, kind):
+        before, choices = self._stack_recorded(host, kind)
+        assert choices[0] == "container" and choices[-1] == "none"
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), enter_menu(),
+                               menu("none"), esc("yesno"),   # names: Esc, to the menu
+                               enter_menu(), no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "ptp", "names", "ptp", "names", "summary"]
+        first, again, back = screens_named(run, "ptp")
+        self._assert_stack_refusing(first, choices, stack_shown(kind))
+        assert again == first
+        # A choice clears it: Back focuses it, no replacement item.
+        self._assert_stack_plain(back, choices, "none")
+        # PPS/PTP available: the settings screen names no stack (rule 6 is
+        # for its absence), before and after the choice.
+        assert [screen["text"] for screen in screens_named(run, "names")] == [
+            names_text(host.docker_dir, RECORDED)] * 2
+        assert printed_command(run.stdout) == (
+            sorted(["DRIVERS=ppk2", *passed_settings(host.docker_dir, RECORDED)]),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert_nothing_changed(host, before)
+
+    def test_each_menu_ends_only_its_own_refusal(self, host):
+        # A CM4 with both records drivers, the stack and both ports refused:
+        # the stack chosen leaves both ports refused, the MV2's port chosen
+        # leaves the MCP39F's (rule 2: a choice on THAT menu clears it).
+        mv2_toml, mv2_ports = self._plug(host, "adecwatts")
+        mcp39f_toml, mcp39f_ports = self._plug(host, "mcp39f")
+        before = recorded_deployment(host, stack=None, extra=(
+            "MONITORING_PTP_STACK='none'", f"ADECWATTS_PORT='{mv2_ports[1]}'",
+            f'MCP39F_PORT="{mcp39f_ports[1]}"'))
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2", "adecwatts", "mcp39f"),
+                               menu("none"), no(),
+                               menu("existing"), text(str(mv2_toml)), enter_menu(), menu(LINK_2),
+                               menu("existing"), text(str(mcp39f_toml)), enter_menu(), menu(MCP_2),
+                               yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "names", "mv2_action", "mv2_config", "mv2_port",
+                              "mv2_port", "mcp39f_action", "mcp39f_config", "mcp39f_port",
+                              "mcp39f_port", "summary"]
+        (ptp,) = screens_named(run, "ptp")
+        assert ptp["text"].split("\n\n")[-1] == replacement_line("MONITORING_PTP_STACK", "'none'")
+        assert (ptp["items"][0], highlighted(ptp)) == (REPLACE, REPLACE)
+        assert screens_named(run, "names")[0]["text"] == names_text(host.docker_dir, RECORDED)
+        first, again = screens_named(run, "mv2_port")
+        self._assert_refusing(first, host, "adecwatts", f"'{mv2_ports[1]}'")
+        assert again == first
+        first, again = screens_named(run, "mcp39f_port")
+        self._assert_refusing(first, host, "mcp39f", f'"{mcp39f_ports[1]}"')
+        assert again == first
+        assert printed_command(run.stdout) == (
+            sorted(["DRIVERS=ppk2,adecwatts,mcp39f", f"ADECWATTS_CONFIG={mv2_toml}",
+                    f"ADECWATTS_PORT={mv2_ports[1]}", f"MCP39F_CONFIG={mcp39f_toml}",
+                    f"MCP39F_PORT={mcp39f_ports[1]}",
+                    *passed_settings(host.docker_dir, RECORDED)]),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("how", ["esc", "cancel"])
+    def test_esc_on_the_stack_menu_keeps_it(self, host, how):
+        before, choices = self._stack_recorded(host, "single-quotes")
+        back = esc("menu") if how == "esc" else cancel("menu")
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), back,
+                               checklist("ppk2"), menu("ptp-container"), no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "drivers", "ptp", "names", "summary"]
+        for screen in screens_named(run, "ptp"):
+            self._assert_stack_refusing(screen, choices, "'none'")
+        assert printed_command(run.stdout)[1][-2:] == ["--ptp", "ptp-container"]
+        assert_nothing_changed(host, before)
+
+    def test_back_from_the_stop_consent_keeps_it(self, host):
+        # The host's units in use: container asks the consent; Back from it
+        # returns to the menu, the refusal still shown, container focused;
+        # none then chosen (no consent) clears it.
+        host.extra["STUB_ACTIVE"] = ALL_UNITS
+        before, choices = self._stack_recorded(host, "comment")
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), menu("container"),
+                               no(),                         # consent: Back
+                               menu("none"), esc("yesno"), enter_menu(), no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "consent", "ptp", "names", "ptp", "names",
+                              "summary"]
+        first, after_consent, back = screens_named(run, "ptp")
+        self._assert_stack_refusing(first, choices, "none #c")
+        self._assert_stack_refusing(after_consent, choices, "none #c", focus="container")
+        self._assert_stack_plain(back, choices, "none")
+        env, cmd = printed_command(run.stdout)
+        assert cmd[-2:] == ["--ptp", "none"]
+        assert not [word for word in env if word.startswith("STOP_HOST_PTP")]
+        assert_nothing_changed(host, before)
+
+    def test_a_consent_not_given_leaves_it_for_the_next_visit(self, host):
+        # Back from the consent, then Esc on the menu: the refusal outlives the
+        # step (no stack chosen), back from the drivers (replace) focused again.
+        host.extra["STUB_ACTIVE"] = ALL_UNITS
+        before, choices = self._stack_recorded(host, "empty-double")
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), menu("container"),
+                               no(), esc("menu"), checklist("ppk2"), menu("none"), no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "consent", "ptp", "drivers", "ptp", "names",
+                              "summary"]
+        first, after_consent, again = screens_named(run, "ptp")
+        self._assert_stack_refusing(first, choices, '""')
+        self._assert_stack_refusing(after_consent, choices, '""', focus="container")
+        self._assert_stack_refusing(again, choices, '""')
+        env, cmd = printed_command(run.stdout)
+        assert cmd[-2:] == ["--ptp", "none"]
+        assert not [word for word in env if word.startswith("STOP_HOST_PTP")]
+        assert_nothing_changed(host, before)
+
+    def test_the_consent_given_clears_it(self, host):
+        host.extra["STUB_ACTIVE"] = ALL_UNITS
+        before, choices = self._stack_recorded(host, "double-quotes")
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), menu("container"),
+                               yes(), esc("yesno"), menu("none"), no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "consent", "names", "ptp", "names", "summary"]
+        first, back = screens_named(run, "ptp")
+        self._assert_stack_refusing(first, choices, '"none"')
+        self._assert_stack_plain(back, choices, "container")
+        assert printed_command(run.stdout)[1][-2:] == ["--ptp", "none"]
+        assert_nothing_changed(host, before)
+
+    def test_a_bare_metal_choice_does_not_clear_it(self, host):
+        # Bare metal's menu neither shows nor ends it; back on Docker it is
+        # still there, (replace) focused.
+        before, choices = self._stack_recorded(host, "cr")
+        bare, _ = probed_stacks(host, "bare-metal", "ppk2")
+        run = run_setup(host, [yes(), yes(), menu("bare-metal"), checklist("ppk2"), menu("none"),
+                               esc("yesno"),               # the TCP service: Esc
+                               esc("menu"), cancel("checklist"), menu("docker"), checklist("ppk2"),
+                               menu("none"), no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "service", "ptp", "drivers", "target",
+                              "drivers", "ptp", "names", "summary"]
+        menus = screens_named(run, "ptp")
+        assert [screen["items"] for screen in menus[:2]] == [bare, bare]
+        assert [screen["text"] for screen in menus[:2]] == [PTP_QUESTION, PTP_QUESTION]
+        self._assert_stack_refusing(menus[2], choices, "none\r")
+        assert printed_command(run.stdout)[1][-2:] == ["--ptp", "none"]
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("line", [None, "MONITORING_PTP_STACK="], ids=["missing", "empty"])
+    def test_a_missing_or_empty_stack_is_no_recording(self, host, line):
+        # The host's units in use: host preselected, no replacement item.
+        host.extra["STUB_ACTIVE"] = ALL_UNITS
+        before = recorded_deployment(host, stack=None, extra=(line,) if line else ())
+        choices, default = probed_stacks(host, "docker", "ppk2")
+        assert default == "host"
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), enter_menu(),
+                               no(), yes()])
+        assert run.returncode == 0, run.stderr
+        (ptp,) = screens_named(run, "ptp")
+        self._assert_stack_plain(ptp, choices, "host")
+        assert_nothing_changed(host, before)
+
+    @pytest.mark.parametrize("kind", list(REFUSED_RECORDS))
+    def test_without_pps_the_settings_screen_names_it(self, host, kind):
+        # A Pi 4B: no stack menu, none forced; the screen's line after the six.
+        host.model(PI4B)
+        lines_, _ = REFUSED_RECORDS[kind]
+        before = recorded_deployment(host, stack=None,
+                                     extra=tuple(lines_("MONITORING_PTP_STACK", "none")))
+        run = run_setup(host, [*TO_NAMES, no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "names", "summary"]
+        (shown,) = screens_named(run, "names")
+        assert shown["text"] == "\n".join([
+            "Current Docker settings:", *shown_settings(host.docker_dir, RECORDED), "",
+            f"Recorded MONITORING_PTP_STACK={stack_shown(kind)} is not accepted; PPS/PTP is "
+            "unavailable here: none.", "", NAMES_QUESTION])
+        assert printed_command(run.stdout) == (
+            sorted(["DRIVERS=ppk2", *passed_settings(host.docker_dir, RECORDED)]),
+            ["bash", str(host.install_docker_sh), "--ptp", "none"])
+        assert_nothing_changed(host, before)
+
+    def test_without_pps_a_clean_stack_adds_no_line(self, host):
+        host.model(PI4B)
+        before = recorded_deployment(host, stack="ptp-container")
+        run = run_setup(host, [*TO_NAMES, no(), yes()])
+        assert run.returncode == 0, run.stderr
+        (shown,) = screens_named(run, "names")
+        assert shown["text"] == names_text(host.docker_dir, RECORDED)
+        assert_nothing_changed(host, before)
