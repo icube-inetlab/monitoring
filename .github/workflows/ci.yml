@@ -42,13 +42,15 @@ jobs:
       # the image, checkout would download a tarball: no .git, no submodules.
       # ShellCheck is required in CI (ADR 0019, amendment 1); curl exercises
       # the installer's real HTTP retry behavior against the tests' loopback
-      # peer.
+      # peer. The wizard's validators are checked under C.UTF-8 and
+      # fr_FR.UTF-8 (ADR 0019, amendment 4): the image has only the first.
       - name: Prepare the container
         run: |
           echo "RUNNER_OWNER=$(stat -c %u:%g "$(dirname "$RUNNER_TEMP")")" >> "$GITHUB_ENV"
           echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/.uv-cache" >> "$GITHUB_ENV"
           apt-get update
-          apt-get install -y --no-install-recommends git ca-certificates shellcheck curl
+          apt-get install -y --no-install-recommends git ca-certificates shellcheck curl locales
+          localedef -i fr_FR -c -f UTF-8 fr_FR.UTF-8
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
