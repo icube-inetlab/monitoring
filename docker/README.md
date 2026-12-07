@@ -1,7 +1,7 @@
 # Containerized monitoring service
 
-A Docker image that runs the monitoring (the PPK2, and the PicoScope or the
-Adecwatts MV2 when the image is built with them) as a **service**: instead of the
+A Docker image that runs the monitoring (the PPK2, and the PicoScope, the
+Adecwatts MV2 or the MCP39F511N when the image is built with them) as a **service**: instead of the
 `monitor.py` CLI writing a CSV, a small TCP front-end accepts **commands** on a
 control socket and streams the **measurements** in real time on a data socket.
 
@@ -156,11 +156,11 @@ ssh <built-host> 'docker save monitoring-service:latest' | ssh <other-host> 'doc
 ## Architecture
 
 ```
-control client ──JSON──► :9000 ┐
-                                │  service/server.py (asyncio)
-data consumer ──────────► :9001 ┤    start → monitor.py --output-addr 127.0.0.1:<ingest>
-                                │    broker fans the ingest lines out to consumers
-                                └─► monitor.py → reader / unix_time / data_collector
+control client --JSON---> :9000 +
+                                |  service/server.py (asyncio)
+data consumer ----------> :9001 +    start -> monitor.py --output-addr 127.0.0.1:<ingest>
+                                |    broker fans the ingest lines out to consumers
+                                +-> monitor.py -> reader / unix_time / data_collector
 ```
 
 See [../docs/architecture.md](../docs/architecture.md) and the ADRs for the
@@ -323,7 +323,7 @@ Note: `phc2sys` sets the **host** clock (`CLOCK_REALTIME` is not namespaced).
 |--------|---------|---------|
 | `/dev/ptp0` | testptp / ptp4l / phc2sys | PTP clock + PPS output |
 | `/dev/ttyACM0` | PPK2 driver (pyserial) | PPK2 serial link |
-| `/dev/gpiochip0` | gpiozero (lgpio) | GPIO17 → digital D1 (serialized Unix time) |
+| `/dev/gpiochip0` | gpiozero (lgpio) | GPIO17 -> digital D1 (serialized Unix time) |
 | `/dev/bus/usb` (mounted) | PicoScope driver (`libps2000a`, libusb) | the unit's USB device |
 
 If `PPK2_API.list_devices()` does not see the PPK2 with `--device` alone, run with
@@ -355,11 +355,15 @@ chooses:
   `CLOCK_REALTIME` and the host's PPS. The three host units must be active
   (`sudo ./install.sh --ptp host`; the install wizard runs it first when they
   are not); `install-docker.sh --ptp host` refuses otherwise, before building.
-- `none` (ADR 0019): no stack anywhere, on a host without PPS/PTP (a Pi 4B or
-  5, a PC, a CM4 without a grandmaster). The container runs none of the three,
-  and `install-docker.sh --ptp none` checks and stops nothing. Acquisitions use
-  `--no-pps-ptp`: by themselves in an image without the GPIO extra, through
-  `pps_ptp: false` otherwise.
+- `none` (ADR 0019): no stack in the deployment, on a host without PPS/PTP (a
+  Pi 4B or 5, a PC, a CM4 without a grandmaster). The container runs none of
+  the three; `install-docker.sh --ptp none` neither checks nor retires the
+  host's units and stops no container itself, but its `docker compose up -d
+  --remove-orphans` recreates the monitoring container as needed and removes
+  the project's former PTP container, if any. PPK2 and PicoScope
+  acquisitions use `--no-pps-ptp`: by themselves in an image without the GPIO
+  extra, through `pps_ptp: false` otherwise (the MV2 and the MCP39F511N
+  timestamp their own lines and take no PPS/PTP).
 - `ptp-container` (ADR 0022): the three run in a container of their own, the
   PTP container `<container>-ptp`
   ([docker-compose.ptp.yml](docker-compose.ptp.yml), the same image with
@@ -471,7 +475,7 @@ ended by `power_off` ([ADR 0020](../docs/adr/0020-stop-ends-acquisitions-power-o
 ```
 -> {"action":"power_only","params":{}}   <- {"status":"ok","session_id":"...", ...}
 -> {"action":"status"}                   <- {"status":"ok","state":"powering", ...}
-   … flash the DUT from the host (esptool, pio run -t upload, …) …
+   ... flash the DUT from the host (esptool, pio run -t upload, ...) ...
 -> {"action":"power_off"}                <- {"status":"ok","stop":"powered_off"}
 ```
 
@@ -550,7 +554,7 @@ printf '{"action":"start","params":{"time":10,"voltage":3300,"samples":100}}\n' 
 ## Shutting down
 
 `docker stop` sends `SIGTERM` to the service, which stops the active acquisition
-gracefully (the reader gets `SIGALRM` → DUT power off, stop measuring) before
+gracefully (the reader gets `SIGALRM` -> DUT power off, stop measuring) before
 exiting, so the PPK2 is left in a clean state.
 
 That shutdown can take about 30 s: the acquisition's backlog drains for up to

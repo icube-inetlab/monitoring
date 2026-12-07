@@ -210,7 +210,8 @@ Host PPS/PTP installation needs this helper, so a persistent download failure
 still aborts installation; the application environment may already exist.
 
 This behavior answers a reported, not reproduced, download failure: follow-up
-F06 in [ADR 0019](adr/0019-install-wizard-in-a-self-extracting-file.md#wizard-follow-ups-f01-f06-2026-11-02-validation).
+F06 in [ADR 0019](adr/0019-install-wizard-in-a-self-extracting-file.md), section
+"Wizard follow-ups F01-F06".
 
 ### Drivers
 

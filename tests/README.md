@@ -128,7 +128,8 @@ no hardware access.
 The default tier requires curl for the testptp tests' bounded loopback HTTP
 checks. The CI pytest job installs curl and ShellCheck before running tests.
 
-[The wizard follow-ups F01-F05](../docs/adr/0019-install-wizard-in-a-self-extracting-file.md#wizard-follow-ups-f01-f06-2026-11-02-validation) also pin the welcome/hardware wording, endpoint
+The wizard follow-ups F01-F05 (section "Wizard follow-ups F01-F06" of
+[ADR 0019](../docs/adr/0019-install-wizard-in-a-self-extracting-file.md)) also pin the welcome/hardware wording, endpoint
 IP inheritance and independent edits, six current Docker settings, and the
 generic MV2 template's save/select workflow (its default destination offered
 again after Cancel or Esc on it), persistence, ownership and refusal paths. Hardening injects staging failures and destination races, covers sticky

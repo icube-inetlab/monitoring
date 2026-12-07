@@ -133,7 +133,7 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
 
 ### `data_collector/` -- decode, timestamp, average, write
 - `data_collector()` consumes the queue. For each chunk it calls the device's
-  `decode()`, which returns the current samples in µA and channels D0 and D1; for
+  `decode()`, which returns the current samples in uA and channels D0 and D1; for
   the PPK2 that is the driver's `get_samples()` then `digital_channels()`.
 - Both collectors first refuse a device whose declared `sample_rate_hz` is not
   `PPK2_SAMPLE_RATE_HZ` (100 000), exiting with status 1 before opening the
@@ -178,7 +178,7 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
 ### `serialize/serialize.py` -- RS232 codec + GPIO TX
 - Pure RS232 (de)serialization (`rs232_serialize`, `rs232_deserialize`,
   `calculate_parity`) with no hardware dependency.
-- GPIO bit-banging helpers (`rs232_init_gpio`, `rs232_send`, …) import `gpiozero`
+- GPIO bit-banging helpers (`rs232_init_gpio`, `rs232_send`, ...) import `gpiozero`
   **lazily** so the pure functions remain importable and testable without GPIO.
 
 ### `unix_time/unix_time.py` -- per-second time emitter
@@ -490,7 +490,7 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
   kept or removed on its own; `install-docker.sh` takes each one's TOML and
   port (`ADECWATTS_*`, `MCP39F_*`) and deploys its compose override,
   unprivileged with records drivers only, privileged beside the PPK2 or the
-  PicoScope. The wizard offers the MV2 only.
+  PicoScope. The wizard offers both.
 - `setup.sh` is a whiptail wizard over the two installers (ADR 0019): it
   probes the board (`/proc/device-tree/model`: the stack only on a CM4/CM5
   whose `/dev/ptp0` has a periodic output), the stack in place, Docker, the
@@ -606,9 +606,9 @@ environment without the `cm4`/`cm5` extra).
   device holds no handle: the reader opens the unit, loading the SDK, and the
   collector loads numpy, while the parent loads neither (ADR 0013, addendum A1).
 - Shutdown: `SIGALRM` stops `reader` (the PPK2's `reader_session()` stops
-  measuring as it leaves) → DUT power off + stop measuring →
+  measuring as it leaves) -> DUT power off + stop measuring ->
   `q.put(None)` signals `data_collector` to drain and exit (a collector that
-  has already ended gets none) → processes joined → `process.pid` removed.
+  has already ended gets none) -> processes joined -> `process.pid` removed.
 - In `--hold` mode the same workers are forked for each acquisition from the
   long-lived hold, and their shutdown skips the DUT power off: the DUT is
   powered off once, when the hold ends.
@@ -655,11 +655,11 @@ and A3): every call that loads it runs in a short-lived child started with
 The lifecycle is driven by a few POSIX signals plus one in-band queue sentinel.
 The single source of "who signals whom":
 
-| Signal / message | Sender → Receiver | Meaning |
+| Signal / message | Sender -> Receiver | Meaning |
 |---|---|---|
-| `SIGALRM` | internal `signal.alarm(--time)` → `reader` | the requested duration elapsed; `reader` sets `time_elapsed` and leaves its loop |
+| `SIGALRM` | internal `signal.alarm(--time)` -> `reader` | the requested duration elapsed; `reader` sets `time_elapsed` and leaves its loop |
 | `SIGALRM` | `monitor.py --stop` / the service's `stop` -> `reader` (PID from `process.pid`) | external stop; identical teardown to the timer. One that reaches `reader` before it installs its handler kills it (the default disposition): same teardown |
-| `None` (queue) | `monitor.main()` → `data_collector[_noptp]` | end-of-stream: drain the remaining chunks and exit |
+| `None` (queue) | `monitor.main()` -> `data_collector[_noptp]` | end-of-stream: drain the remaining chunks and exit |
 | `SIGINT` / `SIGTERM` / `SIGALRM` | terminal / `--power-off` / the service's `power_off` -> the `--power-only` or `--hold` process | end that mode (a hold first stops its running acquisition), then power the DUT off |
 | JSON lines on stdin / stdout | the service <-> the `--hold` process | commands `start` / `stop`; events `ready` / `started` / `ended` / `rejected` |
 | `SIGUSR2` | the service -> the `--hold` process | abort the acquisition running in the hold: `SIGTERM` to its workers, `SIGKILL` on the next; the DUT stays powered |
@@ -674,9 +674,9 @@ instead. Note that
 `SIGALRM` is **overloaded** -- the `--time` timer *and* the external stop both use
 it -- so `reader` cannot tell them apart; by design, since both mean "stop now".
 
-Normal PPS-mode teardown, in order: `SIGALRM` stops `reader` → `unix_time` is
-`terminate()`d (SIGTERM) → DUT power off + `stop_measuring()` → `reader` joined →
-`q.put(None)` drains `data_collector` → processes joined → `process.pid` removed.
+Normal PPS-mode teardown, in order: `SIGALRM` stops `reader` -> `unix_time` is
+`terminate()`d (SIGTERM) -> DUT power off + `stop_measuring()` -> `reader` joined ->
+`q.put(None)` drains `data_collector` -> processes joined -> `process.pid` removed.
 In service mode the same `SIGALRM` path is tried first. A `stop` before
 `process.pid` exists (the session still starting) has no PID to signal: the
 service sends `SIGTERM` to the group at once and, for an acquisition, reports
@@ -724,12 +724,12 @@ answer. One process owns the device at a time, which is what keeps the
 | Constant | Value | Meaning |
 |----------|-------|---------|
 | `PPK2_SAMPLE_RATE_HZ` | 100 000 | PPK2 full sampling rate; the rate every device must declare (ADR 0013) |
-| sample interval | 10 µs | 1 / full rate |
-| serialized-time baud | 110 | RS232 rate on D1 (≈909 digital samples/bit) |
+| sample interval | 10 us | 1 / full rate |
+| serialized-time baud | 110 | RS232 rate on D1 (~909 digital samples/bit) |
 | `TIMESTAMP_FRAME_BITS` | 35 | 32 data + start + parity + stop |
 | `SAMPLE_LOSS_WARNING_RATIO` | 0.98 | warn below this fraction of expected samples/s |
 | `SecondLabeller` `resync_after` | 3 | consecutive on-time frames, off by one same offset, that move the labels (ADR 0015) |
-| `GRACEFUL_STOP_TIMEOUT_S` | 10 s | service: no measurements delivered for this long while stopping ⇒ escalate |
+| `GRACEFUL_STOP_TIMEOUT_S` | 10 s | service: no measurements delivered for this long while stopping => escalate |
 | `GRACEFUL_STOP_MAX_S` | 600 s | service: absolute ceiling on the stop drain |
 | `POWER_ONLY_STOP_TIMEOUT_S` | 5 s | service: a power-only session has no backlog; force it after this |
 | `HOLD_READY_TIMEOUT_S` | 30 s | service: how long a `start` during a power-only session waits for the hold to report the unit it opened |
@@ -740,7 +740,7 @@ answer. One process owns the device at a time, which is what keeps the
 
 ## Dependencies
 
-- Runtime: Python ≥ 3.12, no core dependency. Each driver's dependencies are an
+- Runtime: Python >= 3.12, no core dependency. Each driver's dependencies are an
   extra: `ppk2` = `pyserial`; `picoscope` = `picosdk` 1.1 + `numpy`, plus Pico's
   native `libps2000a`, installed from Pico's packages; `adecwatts` and
   `mcp39f` = `pyserial`. On the Pi target:
@@ -750,8 +750,8 @@ answer. One process owns the device at a time, which is what keeps the
 ## Performance note
 
 The collector must consume a full 100 000 samples/s whatever the requested output
-rate: decimation happens at the end, in `average_second_rows`. Below 1.0× real
-time the `reader` → `data_collector` queue grows without bound, the delivered
+rate: decimation happens at the end, in `average_second_rows`. Below 1.0x real
+time the `reader` -> `data_collector` queue grows without bound, the delivered
 stream falls behind wall clock in proportion to run length, and `stop` has to
 drain that backlog before it can reply.
 
@@ -762,9 +762,9 @@ time, so below 1x means a backlog:
 
 | Output rate | Speed | Dominant cost |
 |-------------|-------|----------------|
-| 1000 S/s | 1.20× | per-sample decode (`get_samples`, 74%) |
-| 10000 S/s | 1.08× | decode, then `average_second_rows` |
-| 100000 S/s | 0.96× | decode, then formatting 100 000 rows/s (~22%) |
+| 1000 S/s | 1.20x | per-sample decode (`get_samples`, 74%) |
+| 10000 S/s | 1.08x | decode, then `average_second_rows` |
+| 100000 S/s | 0.96x | decode, then formatting 100 000 rows/s (~22%) |
 
 Reduced rates now run above real time. **Full rate is still marginally below**,
 where the remaining cost is the output path rather than the decode, so a long
