@@ -477,6 +477,46 @@ check_project() {
     fi
 }
 
+# Refuse, before any change, to run a PPS/PTP stack beside one a running,
+# restarting or paused container of another Compose project runs: a PTP
+# container (MONITORING_ROLE=ptp), or a monitoring service whose stack is
+# container (ADR 0019, amendment 5). The template tests the service label and
+# each whole environment entry itself (m: service monitoring, r: role ptp,
+# s: stack container) and prints the project last, JSON-quoted: no label or
+# environment value can shift a field or a line. A container that left those
+# states between the two queries is not counted.
+check_foreign_stack() {
+    local ids info status name flags project
+    local -a id_list
+    case "${PTP_STACK}" in
+        container|ptp-container) ;;
+        *) return 0 ;;
+    esac
+    if ! ids="$(docker ps -q --no-trunc --filter status=running --filter status=restarting --filter status=paused)"; then
+        err "Cannot list the containers (docker ps)."
+        exit 1
+    fi
+    [ -n "${ids}" ] || return 0
+    mapfile -t id_list <<< "${ids}"
+    if ! info="$(docker container inspect --format '{{.State.Status}}|{{.Name}}|{{if eq (index .Config.Labels "com.docker.compose.service") "monitoring"}}m{{end}}{{range .Config.Env}}{{if eq . "MONITORING_ROLE=ptp"}}r{{end}}{{if eq . "MONITORING_PTP_STACK=container"}}s{{end}}{{end}}|{{json (index .Config.Labels "com.docker.compose.project")}}' "${id_list[@]}")"; then
+        err "Cannot inspect the running containers (docker inspect)."
+        exit 1
+    fi
+    while IFS='|' read -r status name flags project; do
+        case "${status}" in
+            running|restarting|paused) ;;
+            *) continue ;;
+        esac
+        [ "${project}" != "\"${PROJECT_NAME}\"" ] || continue
+        if [[ "${flags}" == *r* ]] || [[ "${flags}" == m*s* ]]; then
+            project="${project#\"}"
+            project="${project%\"}"
+            err "A PPS/PTP stack already runs in ${name#/} (Compose project ${project:-none}): stop it first (two ptp4l/phc2sys would share the NIC and the clock)."
+            exit 1
+        fi
+    done <<< "${info}"
+}
+
 # Refuse, before any change, a container name this deployment needs that a
 # container holds other than a service container of its Compose project (one
 # of another project, of none, or a one-off of docker compose run): Compose
@@ -1117,6 +1157,7 @@ main() {
     ensure_compose
     check_project
     check_container_names
+    check_foreign_stack
     fetch_source
     build_image
     if [ "${#RETIRE_HOST_PTP[@]}" -gt 0 ]; then

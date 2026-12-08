@@ -6614,3 +6614,231 @@ class TestProjectRename:
         assert _acted(tmp_path) == [] and commands == [], stub_calls(tmp_path)
         assert _tree(tmp_path / "deploy") == before
         assert not (tmp_path / "at-up").exists()
+
+
+# ------- ADR 0019 amendment 5 (C14, E1): no stack beside another deployment's ----
+
+FOREIGN_STACK = ("[ERROR] A PPS/PTP stack already runs in {name} (Compose project {project}): "
+                 "stop it first (two ptp4l/phc2sys would share the NIC and the clock).")
+
+
+def _foreign_ptp(name: str = "lab-ptp", state: str = "running", project: str = "lab",
+                 env=("PTP_IFACE=eth0", "MONITORING_ROLE=ptp")) -> dict:
+    """Another deployment's PTP container."""
+    return container(name, state, project=project, service="ptp", env=env)
+
+
+def _foreign_monitoring(name: str = "lab", state: str = "running", project: str = "lab",
+                        stack: str = "container") -> dict:
+    """Another deployment's monitoring container, its stack ``stack``."""
+    return container(name, state, project=project, service="monitoring",
+                     env=["MONITORING_CONTROL_ADDR=0.0.0.0:9000", f"MONITORING_PTP_STACK={stack}"])
+
+
+class TestForeignStack:
+    """No PPS/PTP stack beside the one another Compose project's container runs (C14, E1).
+
+    For container and ptp-container (--ptp-only included): a running,
+    restarting or paused container of another project (label != the project
+    deployed) that is a PTP container (environment entry MONITORING_ROLE=ptp)
+    or a monitoring service (label service=monitoring) whose stack is
+    container (entry MONITORING_PTP_STACK=container) refuses the run before
+    any change; STOP_HOST_PTP=1 does not lift it; host and none are not
+    concerned; the state is that of the inspect; an inspect failure aborts.
+    """
+
+    HOW = {"container": [], "ptp-container": ["--ptp", "ptp-container"],
+           "ptp-only": ["--ptp-only"]}
+    KINDS = {"ptp-container": _foreign_ptp, "container-stack": _foreign_monitoring}
+
+    def _main(self, tmp_path, *args, env=None, **kwargs):
+        return TestPtpContainer()._main(tmp_path, *args, env=env, **kwargs)
+
+    def _refused(self, tmp_path, result, commands, table, error=None):
+        assert result.returncode == 1, result.stdout + result.stderr
+        if error is not None:
+            assert _errors(result.stderr) == [error]
+        assert _acted(tmp_path) == [] and commands == [], stub_calls(tmp_path)
+        assert not (tmp_path / "deploy").exists()
+        assert not (tmp_path / "at-up").exists()
+        assert read_table(tmp_path / CONTAINERS) == table
+
+    def _proceeds(self, tmp_path, result, commands, table):
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _errors(result.stderr) == []
+        assert [c for c in commands if f" {UP} " in f" {c} "], commands
+        assert read_table(tmp_path / CONTAINERS) == table
+
+    @pytest.mark.parametrize("stop_host_ptp", [None, "1"], ids=["plain", "stop-host-ptp"])
+    @pytest.mark.parametrize("state", ["running", "restarting", "paused"])
+    @pytest.mark.parametrize("kind", list(KINDS))
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_a_foreign_stack_refuses_the_run(self, tmp_path, how, kind, state, stop_host_ptp):
+        foreign = self.KINDS[kind](state=state)
+        table = [_own("unrelated", project="other"), foreign]
+        result, commands, _, _ = self._main(
+            tmp_path, *self.HOW[how],
+            env={} if stop_host_ptp is None else {"STOP_HOST_PTP": stop_host_ptp},
+            containers=table)
+        self._refused(tmp_path, result, commands, table,
+                      FOREIGN_STACK.format(name=foreign["name"], project="lab"))
+
+    @pytest.mark.parametrize("state", ["exited", "created", "dead"])
+    @pytest.mark.parametrize("kind", list(KINDS))
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_a_stopped_foreign_stack_is_no_stack(self, tmp_path, how, kind, state):
+        table = [self.KINDS[kind](state=state)]
+        result, commands, _, _ = self._main(tmp_path, *self.HOW[how], containers=table)
+        self._proceeds(tmp_path, result, commands, table)
+
+    @pytest.mark.parametrize("kind", list(KINDS))
+    @pytest.mark.parametrize("stack", ["host", "none"])
+    def test_host_and_none_are_not_concerned(self, tmp_path, kind, stack):
+        table = [self.KINDS[kind]()]
+        result, commands, _, _ = self._main(
+            tmp_path, "--ptp", stack, containers=table,
+            **({"active": HOST_UNITS} if stack == "host" else {}))
+        self._proceeds(tmp_path, result, commands, table)
+        assert not [c for c in stub_calls(tmp_path) if "inspect" in c.split()[:3]]
+
+    ALLOWED = {
+        "monitoring-host": lambda: _foreign_monitoring(stack="host"),
+        "monitoring-none": lambda: _foreign_monitoring(stack="none"),
+        "monitoring-of-a-ptp-container-deployment": lambda: _foreign_monitoring(
+            stack="ptp-container"),
+        "service-named-ptp-without-the-role": lambda: container(
+            "lab-ptp", project="lab", service="ptp", env=["PTP_IFACE=eth0"]),
+        "service-named-monitoring-without-a-stack": lambda: container(
+            "lab", project="lab", service="monitoring", env=["A=1"]),
+        "stack-entry-on-another-service": lambda: container(
+            "lab-x", project="lab", service="worker", env=["MONITORING_PTP_STACK=container"]),
+        "role-inside-another-entry": lambda: container(
+            "lab-ptp", project="lab", service="ptp",
+            env=["NOTE=a|MONITORING_ROLE=ptp|z", "X=MONITORING_ROLE=ptp"]),
+        "role-of-another-value": lambda: container(
+            "lab-ptp", project="lab", service="ptp", env=["MONITORING_ROLE=ptp2",
+                                                          "MONITORING_ROLE=PTP"]),
+        "stack-of-another-value": lambda: _foreign_monitoring(stack="container "),
+        "same-project-ptp": lambda: _foreign_ptp("monitoring-service-ptp", project="monitoring"),
+        "same-project-container-stack": lambda: _foreign_monitoring(
+            "monitoring-service", project="monitoring"),
+        "label-looking-like-a-record": lambda: container(
+            "x", project='x\nrunning|/evil|r|"y"', service="worker"),
+    }
+
+    @pytest.mark.parametrize("allowed", list(ALLOWED))
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_no_foreign_stack_proceeds(self, tmp_path, how, allowed):
+        table = [self.ALLOWED[allowed]()]
+        if how == "ptp-only" or allowed.startswith("same-project"):
+            # A same-project rerun: its directory records the project.
+            _old_deployment(tmp_path / "deploy", "ptp-container" if how != "container"
+                            else "container")
+        result, commands, _, _ = self._main(tmp_path, *self.HOW[how], containers=table)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _errors(result.stderr) == []
+        assert [c for c in commands if f" {UP} " in f" {c} "], commands
+
+    REFUSED_SHAPES = {
+        "only-entry": lambda: container("lab-ptp", project="lab", env=["MONITORING_ROLE=ptp"]),
+        "after-a-multiline-entry": lambda: container(
+            "lab-ptp", project="lab", service="ptp",
+            env=["NOTE=line one\nMONITORING_ROLE=none|", "MONITORING_ROLE=ptp"]),
+        "project-with-a-bar": lambda: _foreign_ptp(project="a|b"),
+        "project-like-the-deployed-one": lambda: _foreign_ptp(project="monitoring-x"),
+        "project-prefix-of-the-deployed-one": lambda: _foreign_ptp(project="monitorin"),
+        "container-stack-with-the-role-unset": lambda: container(
+            "lab", project="lab", service="monitoring",
+            env=["MONITORING_PTP_STACK=container", "MONITORING_ROLE="]),
+        # The role on a container of the service monitoring (another stack in
+        # its environment): a PTP container all the same.
+        "role-on-the-monitoring-service": lambda: container(
+            "lab", project="lab", service="monitoring",
+            env=["MONITORING_PTP_STACK=host", "MONITORING_ROLE=ptp"]),
+    }
+
+    @pytest.mark.parametrize("shape", list(REFUSED_SHAPES))
+    @pytest.mark.parametrize("how", ["container", "ptp-container"])
+    def test_a_foreign_stack_in_any_shape_is_found(self, tmp_path, how, shape):
+        foreign = self.REFUSED_SHAPES[shape]()
+        table = [_own("unrelated", project="other"), foreign]
+        result, commands, _, _ = self._main(tmp_path, *self.HOW[how], containers=table)
+        project = foreign["labels"]["com.docker.compose.project"]
+        self._refused(tmp_path, result, commands, table,
+                      FOREIGN_STACK.format(name=foreign["name"], project=project))
+
+    def test_a_foreign_stack_without_a_project_label_is_found(self, tmp_path):
+        # A container no Compose made (docker run) runs the stack: refused (the
+        # project's spelling in the message is not pinned here).
+        foreign = container("bare-ptp", env=["MONITORING_ROLE=ptp"])
+        result, commands, _, _ = self._main(tmp_path, "--ptp", "ptp-container",
+                                            containers=[foreign])
+        self._refused(tmp_path, result, commands, [foreign])
+        errors = _errors(result.stderr)
+        assert len(errors) == 1 and errors[0].startswith(
+            "[ERROR] A PPS/PTP stack already runs in bare-ptp (Compose project "), errors
+
+    def test_a_stack_that_exited_before_the_inspect_is_not_counted(self, tmp_path):
+        # Listed by ps as running, exited by the time of the inspect: the
+        # inspect's own state decides.
+        running = _foreign_ptp()
+        exited = _foreign_ptp(state="exited")
+        probe = tmp_path / "race-bin"
+        probe.mkdir()
+        write_docker_stub(probe, probe, calls=tmp_path / CALLS_LOG,
+                          containers=tmp_path / CONTAINERS, other="print",
+                          snapshot=[tmp_path / "deploy", tmp_path / "at-up"],
+                          replace_at=[[r"inspect", 1, [table_line(exited)]]])
+        result, commands, _ = call(
+            tmp_path, f"PATH={shlex.quote(str(probe))}:$PATH; main --ptp ptp-container",
+            {"MONITORING_DOCKER_DIR": str(tmp_path / "deploy")}, containers=[running])
+        assert result.returncode == 0, result.stdout + result.stderr
+        # The control: the inspect ran (after the ps that listed it running).
+        assert [c for c in stub_calls(tmp_path) if "inspect" in c.split()[:3]]
+        assert [c for c in commands if f" {UP} " in f" {c} "], commands
+
+    @pytest.mark.parametrize("failing", [r"inspect", r"^ps .*status=paused"],
+                             ids=["inspect", "ps"])
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_a_failing_query_ends_the_run_before_any_change(self, tmp_path, how, failing):
+        table = [_foreign_monitoring(stack="host")]
+        probe = tmp_path / "failing-bin"
+        probe.mkdir()
+        write_docker_stub(probe, probe, calls=tmp_path / CALLS_LOG,
+                          containers=tmp_path / CONTAINERS, other="print",
+                          snapshot=[tmp_path / "deploy", tmp_path / "at-up"],
+                          fail_matching=[failing])
+        result, commands, _ = call(
+            tmp_path, f"PATH={shlex.quote(str(probe))}:$PATH; main {shlex.join(self.HOW[how])}",
+            {"MONITORING_DOCKER_DIR": str(tmp_path / "deploy")}, containers=table)
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert [c for c in stub_calls(tmp_path) if re.search(failing, c[len("docker "):])]
+        assert _acted(tmp_path) == [] and commands == [], stub_calls(tmp_path)
+        assert not (tmp_path / "deploy").exists()
+        assert not (tmp_path / "at-up").exists()
+
+    def test_several_running_containers_are_all_classified(self, tmp_path):
+        # The stack runs in the last of several: found, whatever comes first.
+        table = [_own("a", project="other"), _foreign_monitoring("b", stack="host"),
+                 container("c"), _foreign_ptp("d", project="lab2")]
+        result, commands, _, _ = self._main(tmp_path, containers=table)
+        self._refused(tmp_path, result, commands, table,
+                      FOREIGN_STACK.format(name="d", project="lab2"))
+
+    def test_only_the_up_containers_are_inspected_by_full_id(self, tmp_path):
+        # The ps selection is running, restarting and paused; the inspect is
+        # docker container inspect (never an image or a volume of that name)
+        # given their full IDs (--no-trunc), the stopped ones left out.
+        up = [_foreign_monitoring("a", stack="host"),
+              container("b", "restarting"), container("c", "paused")]
+        down = [_foreign_ptp("d", state="exited"), container("e", "created"),
+                container("f", "dead")]
+        table = [down[0], up[0], down[1], up[1], down[2], up[2]]
+        result, commands, _, _ = self._main(tmp_path, containers=table)
+        self._proceeds(tmp_path, result, commands, table)
+        inspects = [c for c in stub_calls(tmp_path) if "inspect" in c.split()[:3]]
+        assert len(inspects) == 1, stub_calls(tmp_path)
+        assert inspects[0].startswith("docker container inspect "), inspects
+        given = [t for t in inspects[0].split() if re.fullmatch(r"[0-9a-f]{12,64}", t)]
+        assert sorted(given) == sorted(c["id"] for c in up), inspects
+        assert all(len(c["id"]) == 64 for c in up)
