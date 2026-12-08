@@ -443,6 +443,40 @@ check_deploy_outputs() {
     done
 }
 
+# The full IDs of the containers, in any state, that docker ps selects with
+# the filters given ($@), in CONTAINER_IDS. A failed query ends the run: call
+# it in the installer's shell, never in a command substitution.
+container_ids() {
+    if ! CONTAINER_IDS="$(docker ps -a -q --no-trunc "$@")"; then
+        err "Cannot list the containers (docker ps)."
+        exit 1
+    fi
+}
+
+# Refuse, before any change, a Compose project this directory does not
+# record when containers still use the one it records, or when the project
+# deployed already has containers elsewhere: up --remove-orphans would leave
+# the first running and remove or recreate the second's (ADR 0019,
+# amendment 5). down --remove-orphans also removes the one-off containers of
+# docker compose run, which down alone leaves.
+check_project() {
+    local old_project
+    if [ "${OLD_ENV}" = "1" ]; then
+        old_project="${OLD_PROJECT:-${DEFAULT_PROJECT_NAME}}"
+        [ "${old_project}" != "${PROJECT_NAME}" ] || return 0
+        container_ids --filter "label=com.docker.compose.project=${old_project}"
+        if [ -n "${CONTAINER_IDS}" ]; then
+            err "${DEPLOY_DIR}/.env records the Compose project ${old_project}, which still has containers: take it down first (docker compose -p ${old_project} down --remove-orphans), or keep MONITORING_PROJECT=${old_project}."
+            exit 1
+        fi
+    fi
+    container_ids --filter "label=com.docker.compose.project=${PROJECT_NAME}"
+    if [ -n "${CONTAINER_IDS}" ]; then
+        err "The Compose project ${PROJECT_NAME} already has containers of another deployment: choose another MONITORING_PROJECT, or take that one down first."
+        exit 1
+    fi
+}
+
 # Refuse, before any change, a container name this deployment needs that a
 # container holds other than a service container of its Compose project (one
 # of another project, of none, or a one-off of docker compose run): Compose
@@ -1081,6 +1115,7 @@ main() {
     export MONITORING_PTP_STACK="${PTP_STACK}"
     ensure_docker
     ensure_compose
+    check_project
     check_container_names
     fetch_source
     build_image

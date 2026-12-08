@@ -1700,6 +1700,13 @@ class TestPtpContainer:
             _old_deployment(deploy_dir, old)
         result, commands, src, _ = self._main(tmp_path, "--ptp", "ptp-container",
                                               containers=_compose_table(containers))
+        if old in ("no-env", "no-deployment"):
+            # (C13) The project is new to the directory and has a container
+            # elsewhere: refused before any change, nothing stopped.
+            assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
+            assert _errors(result.stderr) == [PROJECT_IN_USE.format(project="monitoring")]
+            assert _table(tmp_path) == containers
+            return
         assert result.returncode == 0, result.stderr
         assert commands == _deploy(tmp_path, src, deploy_dir, files=("docker-compose.yml", PTP_FILE))
 
@@ -3742,9 +3749,11 @@ class TestStopDeadline:
         deploy_dir = tmp_path / "deploy"
         if old is not None:
             _old_deployment(deploy_dir, old)
+        # (C13) A fresh deployment on a host without the project's containers.
         result, commands, _ = call(tmp_path, f"main {shlex.join(args)}",
                                    {"MONITORING_DOCKER_DIR": str(deploy_dir)},
-                                   containers=_compose_table([("monitoring-service", "running")]))
+                                   containers=_compose_table([("monitoring-service", "running")])
+                                   if old is not None else ())
         assert result.returncode == 0, result.stderr
         ups = [c for c in commands if c.startswith("docker compose -p ") and " up " in c]
         docker_stops = [c for c in commands if c.startswith("docker stop ")]
@@ -5215,6 +5224,13 @@ class TestDeployedEnvRead:
         env = {"OLD_ENV": "1", "OLD_STACK": "container", "OLD_CONTAINER": "mon-a"}
         result, commands, src, deploy_dir = self._main(tmp_path, "--ptp", "ptp-container", env=env,
                                                        containers=self.TABLE)
+        if text is None:
+            # (C13 rule 2) No .env: the project monitoring is new to the
+            # directory and has containers elsewhere: refused before any change.
+            assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
+            assert _errors(result.stderr) == [PROJECT_IN_USE.format(project="monitoring")]
+            assert _table(tmp_path) == self.TABLE
+            return
         assert result.returncode == 0, result.stderr
         assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP, stop=None)
         assert _table(tmp_path) == self.TABLE
@@ -5237,6 +5253,13 @@ class TestDeployedEnvRead:
         _env_in_place(tmp_path / "deploy", text)
         result, commands, src, deploy_dir = self._main(tmp_path, "--ptp", "ptp-container",
                                                        containers=self.TABLE)
+        if "COMPOSE_PROJECT_NAME='p$x'" in text:
+            # (C13 rule 2) The .env records the project p$x: monitoring is new
+            # to the directory and has containers: refused before any change.
+            assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
+            assert _errors(result.stderr) == [PROJECT_IN_USE.format(project="monitoring")]
+            assert _table(tmp_path) == self.TABLE
+            return
         assert result.returncode == 0, result.stderr
         assert _errors(result.stderr) == []
         assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
@@ -5379,6 +5402,13 @@ class TestDeployedEnvRead:
         result, commands, src = call(
             tmp_path, _probe_docker(tmp_path, deploy_dir) + wrap + "main --ptp ptp-container",
             {"MONITORING_DOCKER_DIR": str(deploy_dir)}, containers=_compose_table(self.TABLE))
+        if first is None:
+            # (C13 rule 2) No .env: monitoring is new to the directory and has
+            # containers: refused before any change.
+            assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
+            assert _errors(result.stderr) == [PROJECT_IN_USE.format(project="monitoring")]
+            assert _table(tmp_path) == self.TABLE
+            return
         assert result.returncode == 0, result.stderr
         assert gone.exists()
         assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
@@ -5540,6 +5570,13 @@ LAYOUTS = ["link-dot-dot", "link-missing-suffix", "missing-dot-dot-existing", "d
 GIVEN_WITHOUT_M = ("link-missing-suffix", "missing-dot-dot-existing")
 
 
+def _layout_table(layout: Layout) -> list:
+    """The containers of a run: LAYOUT_TABLE beside an earlier deployment; none
+    for a fresh directory (C13: a project new to the directory with containers
+    elsewhere is refused)."""
+    return LAYOUT_TABLE if layout.stopped else []
+
+
 def _files(directory: Path) -> dict[str, bytes]:
     """``directory``'s regular files (not links) and their contents."""
     return {entry.name: entry.read_bytes() for entry in sorted(directory.iterdir())
@@ -5624,7 +5661,7 @@ class TestPhysicalDeployDir:
             prelude += f"cd {shlex.quote(layout.cwd)}; "
         return call(tmp_path, prelude + "main --ptp ptp-container",
                     {"MONITORING_DOCKER_DIR": layout.given, **(layout.env or {})},
-                    containers=LAYOUT_TABLE)
+                    containers=_layout_table(layout))
 
     # Without realpath -m, a missing absolute directory is taken as given (the
     # next test), '..' over a missing one included.
@@ -5662,9 +5699,9 @@ class TestPhysicalDeployDir:
             assert not os.path.lexists(directory), directory
         # The old .env read is the physical one's: its container stopped, the
         # lexical one's left running.
-        assert _table(tmp_path) == [
+        assert _table(tmp_path) == ([
             ("mon-phys", "exited" if layout.stopped == "mon-phys" else "running"),
-            ("mon-lex", "running")]
+            ("mon-lex", "running")] if layout.stopped else [])
 
     def test_without_realpath_m_a_missing_directory_is_taken_as_given(self, tmp_path):
         layout = _layout(tmp_path, "link-missing-suffix")
@@ -6057,16 +6094,18 @@ class TestOwnOldContainer:
                                           stop=_stop_id("mon-old"))
 
     def test_the_project_is_the_old_env_s_not_the_one_deployed(self, tmp_path):
-        # The .env records mon-old, the run deploys monitoring: the old
-        # project's container is the one stopped.
-        _old_deployment(tmp_path / "deploy", "container", container="mon-old", project="mon-old")
-        result, commands, src, deploy_dir = self._main(
+        # The .env records mon-old, the run deploys monitoring: (C13) a rename
+        # while mon-old has a container, refused before any change, so that
+        # container is never stopped.
+        before = _old_deployment(tmp_path / "deploy", "container", container="mon-old",
+                                 project="mon-old")
+        table = [_own("mon-old", project="mon-old")]
+        result, commands, _, deploy_dir = self._main(
             tmp_path, "--ptp", "ptp-container", env={"MONITORING_CONTAINER": "mon-new"},
-            containers=[_own("mon-old", project="mon-old")])
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert commands == self._expected("ptp-container", src, deploy_dir,
-                                          stop=_stop_id("mon-old"))
-        assert _table(tmp_path) == [("mon-old", "exited")]
+            containers=table)
+        self._refused(tmp_path, result, commands, before,
+                      RENAME_REFUSED.format(dir=deploy_dir, old="mon-old"))
+        assert read_table(tmp_path / CONTAINERS) == table
 
     # ---- rule 2
 
@@ -6287,3 +6326,291 @@ class TestOwnOldContainer:
         assert _tree(tmp_path / "deploy") == before
         assert not (tmp_path / "at-up").exists()
 
+
+# ------------- ADR 0019 amendment 5 (C13, E2): no in-place project rename ----
+
+RENAME_REFUSED = ("[ERROR] {dir}/.env records the Compose project {old}, which still has "
+                  "containers: take it down first (docker compose -p {old} down --remove-orphans), "
+                  "or keep MONITORING_PROJECT={old}.")
+PROJECT_IN_USE = ("[ERROR] The Compose project {project} already has containers of another "
+                  "deployment: choose another MONITORING_PROJECT, or take that one down first.")
+
+
+class TestProjectRename:
+    """A deployment directory keeps its Compose project while that project has containers (C13).
+
+    Rule 1: the .env in place records another project than MONITORING_PROJECT
+    (as Compose applies it, ``monitoring`` when none) and that project still
+    has containers, in any state: refused, naming it and the remedy. Rule 2:
+    the project deployed is new to this directory (no .env, or one recording
+    another project) and already has containers, wherever: refused. Rule 3: a
+    same-project rerun, a rename once the old project is down, a new project
+    without containers proceed. Each before any change; a failing query aborts.
+    """
+
+    HOW = {"container": [], "ptp-container": ["--ptp", "ptp-container"],
+           "ptp-only": ["--ptp-only"]}
+    STACK = {"container": "container", "ptp-container": "ptp-container",
+             "ptp-only": "ptp-container"}
+
+    def _main(self, tmp_path, *args, env=None, **kwargs):
+        return TestPtpContainer()._main(tmp_path, *args, env=env, **kwargs)
+
+    def _refused(self, tmp_path, result, commands, before, error, table):
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert _errors(result.stderr) == [error]
+        assert _acted(tmp_path) == [] and commands == [], stub_calls(tmp_path)
+        if before is None:
+            assert not (tmp_path / "deploy").exists()
+        else:
+            assert _tree(tmp_path / "deploy") == before
+        assert not (tmp_path / "at-up").exists()
+        assert read_table(tmp_path / CONTAINERS) == table
+
+    @staticmethod
+    def _project_table(project: str, state: str, name: str = "monitoring-service"):
+        return [_own(name, state, project=project, env=["MONITORING_PTP_STACK=host"])]
+
+    # ---- rule 1
+
+    @pytest.mark.parametrize("state", ["running", "exited", "created", "paused"])
+    @pytest.mark.parametrize("renamed", [False, True], ids=["same-names", "container-renamed"])
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_a_rename_while_the_old_project_has_containers_is_refused(self, tmp_path, how,
+                                                                     renamed, state):
+        before = _old_deployment(tmp_path / "deploy", self.STACK[how], project="mon-old")
+        table = self._project_table("mon-old", state)
+        env = {"MONITORING_PROJECT": "mon-new",
+               **({"MONITORING_CONTAINER": "mon-x"} if renamed else {})}
+        result, commands, _, deploy_dir = self._main(tmp_path, *self.HOW[how], env=env,
+                                                     containers=table)
+        self._refused(tmp_path, result, commands, before,
+                      RENAME_REFUSED.format(dir=deploy_dir, old="mon-old"), table)
+
+    def test_a_one_off_of_the_old_project_counts(self, tmp_path):
+        before = _old_deployment(tmp_path / "deploy", "container", project="mon-old")
+        table = [_own("mon-old-run-1", "exited", project="mon-old", oneoff="True")]
+        result, commands, _, deploy_dir = self._main(
+            tmp_path, env={"MONITORING_PROJECT": "mon-new"}, containers=table)
+        self._refused(tmp_path, result, commands, before,
+                      RENAME_REFUSED.format(dir=deploy_dir, old="mon-old"), table)
+
+    OLD_PROJECT_LINES = [
+        ("COMPOSE_PROJECT_NAME='mon-old'", "mon-old"),
+        ('COMPOSE_PROJECT_NAME="mon-old"', "mon-old"),
+        ("COMPOSE_PROJECT_NAME=mon-old # was mon-x", "mon-old"),
+        ("COMPOSE_PROJECT_NAME=mon-old\r", "mon-old"),
+        ("export COMPOSE_PROJECT_NAME : mon-old", "mon-old"),
+        ("COMPOSE_PROJECT_NAME=mon-x\nCOMPOSE_PROJECT_NAME=mon-old", "mon-old"),
+        ("COMPOSE_PROJECT_NAME=mon-old\n#COMPOSE_PROJECT_NAME=mon-x\nXCOMPOSE_PROJECT_NAME=mon-x",
+         "mon-old"),
+        ("COMPOSE_PROJECT_NAME=", "monitoring"),
+        ("COMPOSE_PROJECT_NAME=mon-x\nCOMPOSE_PROJECT_NAME=''", "monitoring"),
+        ("#COMPOSE_PROJECT_NAME=mon-x", "monitoring"),
+    ]
+    OLD_PROJECT_IDS = ["single-quoted", "double-quoted", "comment", "cr", "export-colon",
+                       "last-wins", "comment-and-lookalike-after", "empty", "last-empty-quotes",
+                       "none"]
+
+    @pytest.mark.parametrize(("line", "old"), OLD_PROJECT_LINES, ids=OLD_PROJECT_IDS)
+    def test_the_old_project_is_read_as_compose_applies_it(self, tmp_path, line, old):
+        # Containers of the applied project and of the raw-reading decoy
+        # mon-x: the refusal names the applied one.
+        before = _env_in_place(tmp_path / "deploy", f"MONITORING_PTP_STACK=container\n{line}\n")
+        table = [*self._project_table(old, "running"), _own("decoy", project="mon-x")]
+        result, commands, _, deploy_dir = self._main(
+            tmp_path, env={"MONITORING_PROJECT": "mon-new"}, containers=table)
+        self._refused(tmp_path, result, commands, before,
+                      RENAME_REFUSED.format(dir=deploy_dir, old=old), table)
+
+    @pytest.mark.parametrize(("line", "old"), OLD_PROJECT_LINES, ids=OLD_PROJECT_IDS)
+    def test_keeping_the_project_as_compose_applies_it_proceeds(self, tmp_path, line, old):
+        # The same .env, MONITORING_PROJECT its applied project: a rerun.
+        _env_in_place(tmp_path / "deploy", f"MONITORING_PTP_STACK=container\n{line}\n")
+        table = self._project_table(old, "running")
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, env={"MONITORING_PROJECT": old}, containers=table)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert commands == _deploy(None, src, deploy_dir, project=old)
+
+    # ---- rule 2
+
+    @pytest.mark.parametrize("state", ["running", "exited", "created"])
+    @pytest.mark.parametrize("place", ["no-env", "no-deployment", "env-of-a-project-taken-down"])
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_a_project_new_here_with_containers_elsewhere_is_refused(self, tmp_path, how, place,
+                                                                     state):
+        deploy_dir = tmp_path / "deploy"
+        before = None
+        if place == "no-env":
+            deploy_dir.mkdir()
+            (deploy_dir / "docker-compose.yml").write_text("# the earlier manifest\n")
+            before = _tree(deploy_dir)
+        elif place == "env-of-a-project-taken-down":
+            before = _old_deployment(deploy_dir, self.STACK[how], project="mon-gone")
+        # Another directory's deployment of the project, its container.
+        table = self._project_table("monitoring", state, name="elsewhere")
+        result, commands, _, _ = self._main(tmp_path, *self.HOW[how], containers=table)
+        self._refused(tmp_path, result, commands, before,
+                      PROJECT_IN_USE.format(project="monitoring"), table)
+
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_the_refusal_names_the_project_deployed(self, tmp_path, how):
+        # A project other than the default one, in use elsewhere (an exited
+        # container): the line names it.
+        table = self._project_table("mon-new", "exited", name="elsewhere")
+        result, commands, _, _ = self._main(
+            tmp_path, *self.HOW[how],
+            env={"MONITORING_PROJECT": "mon-new", "MONITORING_CONTAINER": "mon-x"},
+            containers=table)
+        self._refused(tmp_path, result, commands, None,
+                      PROJECT_IN_USE.format(project="mon-new"), table)
+
+    def test_the_rename_refusal_names_the_physical_directory(self, tmp_path):
+        # (C10) MONITORING_DOCKER_DIR given as <lex>/link/.. (the link to
+        # <phys>/sub): the .env read and named is <phys>'s.
+        lexical, physical = tmp_path / "lex", tmp_path / "phys"
+        _old_deployment(physical, "container", project="mon-old")
+        (physical / "sub").mkdir()
+        lexical.mkdir()
+        (lexical / "link").symlink_to(physical / "sub")
+        before = _kinds(physical)
+        table = self._project_table("mon-old", "running")
+        result, commands, _ = call(tmp_path, _probe_docker(tmp_path, physical) + "main",
+                                   {"MONITORING_DOCKER_DIR": f"{lexical}/link/..",
+                                    "MONITORING_PROJECT": "mon-new"}, containers=table)
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert _errors(result.stderr) == [RENAME_REFUSED.format(dir=physical, old="mon-old")]
+        assert _acted(tmp_path) == [] and commands == [], stub_calls(tmp_path)
+        assert _kinds(physical) == before
+        assert _kinds(lexical) == {"link": "link"}
+        assert read_table(tmp_path / CONTAINERS) == table
+
+    # ---- rule 3
+
+    def _expected(self, how, src, deploy_dir, project="monitoring"):
+        """The run as before Phase 4, nothing to stop: build, up and ps."""
+        if how == "ptp-only":
+            return TestPtpContainer._ptp_only(src, deploy_dir, project=project)
+        files = ("docker-compose.yml", *((PTP_FILE,) if how == "ptp-container" else ()))
+        return _deploy(None, src, deploy_dir, project=project, files=files)
+
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_a_rename_after_the_old_project_was_taken_down_proceeds(self, tmp_path, how):
+        _old_deployment(tmp_path / "deploy", self.STACK[how], project="mon-old")
+        table = [_own("unrelated", project="other")]
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, *self.HOW[how], env={"MONITORING_PROJECT": "mon-new"}, containers=table)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert [c for c in commands if c.startswith("docker compose -p mon-new ")
+                and f" {UP} " in f" {c} "], commands
+        assert commands == self._expected(how, src, deploy_dir, project="mon-new")
+        assert _env_file(deploy_dir)["COMPOSE_PROJECT_NAME"] == "mon-new"
+        assert read_table(tmp_path / CONTAINERS) == table
+
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_a_new_project_without_containers_proceeds(self, tmp_path, how):
+        table = [_own("monitoring-service", project="monitoring")]
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, *self.HOW[how],
+            env={"MONITORING_PROJECT": "mon-new", "MONITORING_CONTAINER": "mon-x"},
+            containers=table)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert [c for c in commands if c.startswith("docker compose -p mon-new ")
+                and f" {UP} " in f" {c} "], commands
+        assert commands == self._expected(how, src, deploy_dir, project="mon-new")
+        assert read_table(tmp_path / CONTAINERS) == table
+
+    @pytest.mark.parametrize("state", ["running", "exited"])
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_a_same_project_rerun_proceeds(self, tmp_path, how, state):
+        _old_deployment(tmp_path / "deploy", self.STACK[how])
+        table = [_own("monitoring-service", state, env=["MONITORING_PTP_STACK=host"])]
+        result, commands, src, deploy_dir = self._main(tmp_path, *self.HOW[how], containers=table)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert [c for c in commands if c.startswith("docker compose -p monitoring ")
+                and f" {UP} " in f" {c} "], commands
+        assert commands == self._expected(how, src, deploy_dir)
+        assert read_table(tmp_path / CONTAINERS) == table
+
+    # ---- the safety controls (spec): the bench nodes, the dev PC
+
+    def test_a_bench_node_s_host_stack_rerun_proceeds(self, tmp_path):
+        # /opt/monitoring-docker's layout on the bench nodes: --ptp host, the
+        # default project and names, its container running.
+        _old_deployment(tmp_path / "deploy", "host")
+        table = [_own("monitoring-service", env=["MONITORING_PTP_STACK=host"])]
+        result, commands, src, deploy_dir = self._main(tmp_path, "--ptp", "host",
+                                                       active=HOST_UNITS, containers=table)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _errors(result.stderr) == []
+        assert commands == _deploy(None, src, deploy_dir)
+        assert not [c for c in stub_calls(tmp_path) if c.split()[:2] == ["docker", "stop"]]
+        assert read_table(tmp_path / CONTAINERS) == table
+
+    @pytest.mark.parametrize("others_running", [False, True],
+                             ids=["containers-removed", "the-other-s-running"])
+    @pytest.mark.parametrize("rerun", ["monitoring", "monitoring-mcp39f"])
+    def test_the_dev_pc_s_two_saved_deployments_side_by_side(self, tmp_path, meter, rerun,
+                                                            others_running):
+        # /opt/monitoring-docker (project monitoring) and
+        # /opt/monitoring-mcp39f-docker (project monitoring-mcp39f), stack none,
+        # their containers removed: each one's rerun proceeds, and so with the
+        # other one's container running.
+        dirs = {"monitoring": tmp_path / "monitoring-docker",
+                "monitoring-mcp39f": tmp_path / "monitoring-mcp39f-docker"}
+        names = {"monitoring": "monitoring-service", "monitoring-mcp39f": "monitoring-mcp39f"}
+        for project, directory in dirs.items():
+            _old_deployment(directory, "none", project=project, container=names[project])
+        other = "monitoring-mcp39f" if rerun == "monitoring" else "monitoring"
+        table = ([_own(names[other], project=other, env=["MONITORING_PTP_STACK=none"])]
+                 if others_running else [])
+        kept = _tree(dirs[other])
+        env = {"MONITORING_PROJECT": rerun, "MONITORING_DOCKER_DIR": str(dirs[rerun]),
+               "MONITORING_CONTAINER": names[rerun]}
+        if rerun == "monitoring-mcp39f":
+            env.update({"DRIVERS": "mcp39f", "MCP39F_CONFIG": str(meter.toml),
+                        "MCP39F_PORT": str(meter.port)})
+        result, commands, src = call(tmp_path, _probe_docker(tmp_path, dirs[rerun])
+                                     + "main --ptp none", env, containers=table)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _errors(result.stderr) == []
+        assert [c for c in commands if c.startswith(f"docker compose -p {rerun} -f {dirs[rerun]}/")
+                and f" {UP} " in f" {c} "], commands
+        # The whole run as before Phase 4: the build, one up and ps of its own
+        # project and files, no stop (nor in the raw call log).
+        assert commands == (
+            _deploy(None, src, dirs[rerun]) if rerun == "monitoring" else
+            _deploy(None, src, dirs[rerun], project=rerun, drivers="mcp39f",
+                    files=("docker-compose.yml", MCP39F_ALONE)))
+        assert not [c for c in stub_calls(tmp_path) if c.split()[:2] == ["docker", "stop"]]
+        assert _tree(dirs[other]) == kept
+        assert read_table(tmp_path / CONTAINERS) == table
+
+    # ---- a failing query
+
+    @pytest.mark.parametrize(("rule", "failing"), [
+        ("rule-1", r"^ps .*label=com\.docker\.compose\.project=mon-old(\s|$)"),
+        ("rule-2", r"^ps .*label=com\.docker\.compose\.project=mon-new(\s|$)"),
+    ])
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_a_failing_project_query_ends_the_run_before_any_change(self, tmp_path, how, rule,
+                                                                    failing):
+        # Rule 1's query (the old project's) and rule 2's (the new one's,
+        # made on a rename once the old project is down).
+        before = _old_deployment(tmp_path / "deploy", self.STACK[how], project="mon-old")
+        probe = tmp_path / "failing-bin"
+        probe.mkdir()
+        write_docker_stub(probe, probe, calls=tmp_path / CALLS_LOG,
+                          containers=tmp_path / CONTAINERS, other="print",
+                          snapshot=[tmp_path / "deploy", tmp_path / "at-up"],
+                          fail_matching=[failing])
+        result, commands, _ = call(
+            tmp_path, f"PATH={shlex.quote(str(probe))}:$PATH; main {shlex.join(self.HOW[how])}",
+            {"MONITORING_DOCKER_DIR": str(tmp_path / "deploy"), "MONITORING_PROJECT": "mon-new"})
+        assert result.returncode != 0, result.stdout + result.stderr
+        # The control: the failing query was made.
+        assert [c for c in stub_calls(tmp_path) if re.search(failing, c[len("docker "):])]
+        assert _acted(tmp_path) == [] and commands == [], stub_calls(tmp_path)
+        assert _tree(tmp_path / "deploy") == before
+        assert not (tmp_path / "at-up").exists()
