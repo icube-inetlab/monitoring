@@ -67,6 +67,21 @@ def stub_calls(tmp_path) -> list[str]:
     return log.read_text().splitlines() if log.exists() else []
 
 
+def _compose_table(pairs, project: str = "monitoring") -> list[dict]:
+    """(name, state) pairs as the service containers Compose made for ``project``
+    (labels project, service, oneoff=False): a ``-ptp`` one its ptp service, any
+    other its monitoring service. (C12: a container without them holds its name
+    outside the project.)"""
+    return [container(name, state, project=project,
+                      service="ptp" if name.endswith("-ptp") else "monitoring")
+            for name, state in pairs]
+
+
+def _stop_by_id(name: str, drivers: str = "ppk2") -> str:
+    """The trace of the installer's stop of the container ``name`` (C12: by its full ID)."""
+    return f"docker stop -t {STOP_S} {container_id(name)} [DRIVERS={drivers}]"
+
+
 def test_install_docker_sh_is_executable():
     # The README documents running it as `./install-docker.sh`.
     assert os.access(INSTALL_DOCKER_SH, os.X_OK), "install-docker.sh is not executable"
@@ -489,8 +504,10 @@ class TestGpioExtra:
     def test_the_build_receives_it(self, tmp_path, model, expected):
         probe = tmp_path / "probe-bin"
         probe.mkdir()
+        # (C12) Its queries (ps, inspect) find no container, as on a fresh host.
         (probe / "docker").write_text(
-            '#!/bin/sh\necho "+ docker $* [GPIO=${MONITORING_GPIO_EXTRA-unset}]"\n')
+            '#!/bin/sh\ncase "$1 $2" in ps*|inspect*|"container inspect"|"container ls") exit 0 ;; '
+            'esac\necho "+ docker $* [GPIO=${MONITORING_GPIO_EXTRA-unset}]"\n')
         (probe / "docker").chmod(0o755)
         result, commands, src = call(tmp_path, f"PATH={probe}:$PATH; "
                                                f"board_model() {{ printf %s {shlex.quote(model)}; }}; main",
@@ -1253,6 +1270,10 @@ class TestDockerStub:
         (["ps", "-a", "--format", '{{.Label "com.docker.compose.project"}}|'
           '{{.Label "com.docker.compose.oneoff"}}'],
          ["p|False", "p|False", "p|True", "q|False", "|"]),
+        # (C12 rule 2's format) json of a label: JSON-quoted, a missing one "".
+        (["ps", "-a", "--format", '{{json (.Label "com.docker.compose.project")}}|'
+          '{{json (.Label "com.docker.compose.oneoff")}}'],
+         ['"p"|"False"', '"p"|"False"', '"p"|"True"', '"q"|"False"', '""|""']),
         (["container", "inspect", "--format",
           '{{.State.Status}}|{{.Name}}|{{json (index .Config.Labels "com.docker.compose.project")}}'
           '|{{range .Config.Env}}{{if eq . "MONITORING_ROLE=ptp"}}r{{end}}{{end}}',
@@ -1263,7 +1284,7 @@ class TestDockerStub:
         (["inspect", "-f", '{{if eq (index .Config.Labels "com.docker.compose.service") "ptp"}}'
           'yes{{else}}no{{end}}', "mon", "mon-ptp", "bare"], ["no", "yes", "no"]),
     ], ids=["up-states", "all-short-ids", "full-id", "label-value", "labels-anded",
-            "label-presence", "label-empty-value", "statuses-ored", "ps-label-function",
+            "label-presence", "label-empty-value", "statuses-ored", "ps-label-function", "ps-json-label",
             "inspect-template", "inspect-states", "inspect-if-else"])
     def test_labeled_queries(self, tmp_path, args, out):
         result = self._docker(tmp_path, *args, containers=self.LABELED)
@@ -1356,7 +1377,13 @@ class TestPtpContainer:
     """
 
     def _main(self, tmp_path, *args, env=None, root=True, **kwargs):
+        """main on tmp_path/deploy. (C12) ``containers`` given as (name, state)
+        pairs are the service containers Compose made for the project
+        monitoring (``_compose_table``); ``container`` rows as they are."""
         deploy_dir = tmp_path / "deploy"
+        if "containers" in kwargs:
+            kwargs["containers"] = [_compose_table([row])[0] if isinstance(row, tuple) else row
+                                    for row in kwargs["containers"]]
         refuse = ('require_root() { echo "[ERROR] This script must be run as root (sudo) on Linux." >&2; '
                   "exit 1; }; ")
         result, commands, src = call(
@@ -1581,7 +1608,8 @@ class TestPtpContainer:
 
     # ---- moving the stack: never two at once
 
-    STOP = f"docker stop -t {STOP_S} monitoring-service [DRIVERS=ppk2]"
+    # (C12) By the full ID of the monitoring service container of the project.
+    STOP = _stop_by_id("monitoring-service")
 
     @pytest.mark.parametrize("extra", [(), ("MONITORING_CONTROL_ADDR=0.0.0.0:9000",)],
                              ids=["names-only", "with-endpoints"])
@@ -1591,7 +1619,7 @@ class TestPtpContainer:
         _old_deployment(tmp_path / "deploy", "container", extra=extra)
         result, commands, src, deploy_dir = self._main(
             tmp_path, "--ptp", "ptp-container",
-            containers=[("monitoring-service", "running")])
+            containers=_compose_table([("monitoring-service", "running")]))
         assert result.returncode == 0, result.stderr
         assert commands == _deploy(tmp_path, src, deploy_dir, stop=self.STOP,
                                    files=("docker-compose.yml", PTP_FILE))
@@ -1601,7 +1629,7 @@ class TestPtpContainer:
         _old_deployment(tmp_path / "deploy", "container")
         result, commands, src, deploy_dir = self._main(
             tmp_path, "--ptp", "ptp-container", env={"STOP_HOST_PTP": "1"},
-            enabled=["pps-enable.service"], containers=[("monitoring-service", "running")])
+            enabled=["pps-enable.service"], containers=_compose_table([("monitoring-service", "running")]))
         assert result.returncode == 0, result.stderr
         assert commands == _deploy(tmp_path, src, deploy_dir,
                                    retire="systemctl disable --now pps-enable.service",
@@ -1612,7 +1640,7 @@ class TestPtpContainer:
         _old_deployment(tmp_path / "deploy", "container")
         result, commands, src, deploy_dir = self._main(
             tmp_path, "--ptp", "ptp-container", env={"MONITORING_IMAGE": "registry.test/mon:1"},
-            containers=[("monitoring-service", "running")])
+            containers=_compose_table([("monitoring-service", "running")]))
         assert result.returncode == 0, result.stderr
         deployed = _deploy(tmp_path, src, deploy_dir, stop=self.STOP,
                            files=("docker-compose.yml", PTP_FILE))
@@ -1625,10 +1653,10 @@ class TestPtpContainer:
             f"COMPOSE_FILE=docker-compose.yml:{MV2_BESIDE}", f"ADECWATTS_PORT={mv2.port}"))
         result, commands, _, deploy_dir = self._main(
             tmp_path, "--ptp", "ptp-container", env=mv2.env("ppk2,adecwatts"),
-            containers=[("monitoring-service", "running")])
+            containers=_compose_table([("monitoring-service", "running")]))
         assert result.returncode == 0, result.stderr
         stops = [command for command in commands if command.startswith("docker stop")]
-        assert stops == [f"docker stop -t {STOP_S} monitoring-service [DRIVERS=ppk2,adecwatts]"]
+        assert stops == [_stop_by_id("monitoring-service", "ppk2,adecwatts")]
         assert commands.index(stops[0]) == len(commands) - 3
 
     def test_the_deployment_s_own_container_by_its_name(self, tmp_path):
@@ -1637,10 +1665,11 @@ class TestPtpContainer:
         result, commands, src, deploy_dir = self._main(
             tmp_path, "--ptp", "ptp-container",
             env={"MONITORING_CONTAINER": "mon-test", "MONITORING_PROJECT": "mon-test"},
-            containers=[("monitoring-service", "running"), ("mon-test", "running")])
+            containers=[*_compose_table([("monitoring-service", "running")]),
+                        *_compose_table([("mon-test", "running")], project="mon-test")])
         assert result.returncode == 0, result.stderr
         assert commands == _deploy(tmp_path, src, deploy_dir, project="mon-test",
-                                   stop=f"docker stop -t {STOP_S} mon-test [DRIVERS=ppk2]",
+                                   stop=_stop_by_id("mon-test"),
                                    files=("docker-compose.yml", PTP_FILE))
 
     @pytest.mark.parametrize(("old", "containers"), [
@@ -1670,7 +1699,7 @@ class TestPtpContainer:
         elif old != "no-deployment":
             _old_deployment(deploy_dir, old)
         result, commands, src, _ = self._main(tmp_path, "--ptp", "ptp-container",
-                                              containers=containers)
+                                              containers=_compose_table(containers))
         assert result.returncode == 0, result.stderr
         assert commands == _deploy(tmp_path, src, deploy_dir, files=("docker-compose.yml", PTP_FILE))
 
@@ -1680,7 +1709,7 @@ class TestPtpContainer:
         # recreate replaces the container's stack, the host's needs none.
         _old_deployment(tmp_path / "deploy", "container")
         result, commands, src, deploy_dir = self._main(
-            tmp_path, "--ptp", stack, containers=[("monitoring-service", "running")],
+            tmp_path, "--ptp", stack, containers=_compose_table([("monitoring-service", "running")]),
             **({"active": HOST_UNITS} if stack == "host" else {}))
         assert result.returncode == 0, result.stderr
         assert commands == _deploy(tmp_path, src, deploy_dir)
@@ -1689,7 +1718,7 @@ class TestPtpContainer:
         before = _old_deployment(tmp_path / "deploy", "container")
         result, commands, _, deploy_dir = self._main(
             tmp_path, "--ptp", "ptp-container", enabled=["pps-enable.service"],
-            containers=[("monitoring-service", "running")])
+            containers=_compose_table([("monitoring-service", "running")]))
         self._refused(tmp_path, result, commands, deploy_dir, before)
 
     @pytest.mark.parametrize(("lines", "stopped"), [
@@ -1710,7 +1739,7 @@ class TestPtpContainer:
     def test_the_env_s_last_own_line_records_the_stack(self, tmp_path, lines, stopped):
         _old_deployment(tmp_path / "deploy", None, extra=lines)
         result, commands, src, deploy_dir = self._main(
-            tmp_path, "--ptp", "ptp-container", containers=[("monitoring-service", "running")])
+            tmp_path, "--ptp", "ptp-container", containers=_compose_table([("monitoring-service", "running")]))
         assert result.returncode == 0, result.stderr
         assert commands == _deploy(tmp_path, src, deploy_dir, stop=self.STOP if stopped else None,
                                    files=("docker-compose.yml", PTP_FILE))
@@ -1838,7 +1867,8 @@ class TestPtpContainer:
         _old_deployment(tmp_path / "deploy", old)
         result, commands, src, deploy_dir = self._main(
             tmp_path, "--ptp-only", env={"STOP_HOST_PTP": "1"} if units else {},
-            containers=[("monitoring-service", "running"), ("monitoring-service-ptp", "running")],
+            containers=_compose_table([("monitoring-service", "running"),
+                                       ("monitoring-service-ptp", "running")]),
             **units)
         assert result.returncode == 0, result.stderr
         assert commands == self._ptp_only(
@@ -1933,12 +1963,14 @@ OLD_STACKS = ["ptp-container", "container", "host"]
 
 def _earlier_deployment(deploy_dir: Path, old: str, name: str = "monitoring-service",
                         project: str = "monitoring", extra: tuple[str, ...] = (),
-                        files: tuple[str, ...] = ()) -> list[tuple[str, str]]:
+                        files: tuple[str, ...] = ()) -> list[dict]:
     """A deployment an earlier run left with the stack ``old``, its container
     ``name`` and ``project``: its manifest, ``files`` (each holding a line
     naming it) and .env (``extra`` lines after its own); ptp-container's also
     docker-compose.ptp.yml, in its COMPOSE_FILE. The containers it left
-    running: its own, and the PTP container (``<name>-ptp``) for ptp-container."""
+    running, Compose's service containers of ``project`` (C12): its own (the
+    stack in its environment), and the PTP container (``<name>-ptp``) for
+    ptp-container."""
     ptp = old == "ptp-container"
     names = ("docker-compose.yml", *files, *((PTP_FILE,) if ptp else ()))
     compose_file = ((f"COMPOSE_FILE={':'.join(names)}",) if len(names) > 1 else ())
@@ -1946,7 +1978,10 @@ def _earlier_deployment(deploy_dir: Path, old: str, name: str = "monitoring-serv
                     extra=(*compose_file, *extra))
     for file in names[1:]:
         (deploy_dir / file).write_text(f"# the earlier {file}\n")
-    return [(name, "running"), *([(f"{name}-ptp", "running")] if ptp else [])]
+    return [container(name, project=project, service="monitoring",
+                      env=[f"MONITORING_PTP_STACK={old}"]),
+            *([container(f"{name}-ptp", project=project, service="ptp",
+                         env=["PTP_IFACE=eth0", "MONITORING_ROLE=ptp"])] if ptp else [])]
 
 
 class TestNoStackOverADeployment:
@@ -2058,7 +2093,8 @@ class TestNoStackOverADeployment:
         deploy_dir = tmp_path / "deploy"
         containers = [*_earlier_deployment(deploy_dir, "ptp-container", name="mon-test",
                                            project="mon-test"),
-                      ("monitoring-service", "running"), ("monitoring-service-ptp", "running")]
+                      *_compose_table([("monitoring-service", "running"),
+                                       ("monitoring-service-ptp", "running")])]
         result, commands, src, _ = self._main(
             tmp_path, "--ptp", "none", env={"MONITORING_PROJECT": "mon-test",
                                             "MONITORING_CONTAINER": "mon-test",
@@ -2233,7 +2269,7 @@ class TestPtpOnlyRecordsSettings:
         deploy_dir = tmp_path / "deploy"
         before = _old_deployment(deploy_dir, "container") if root else None
         result, commands, _, _ = self._main(tmp_path, *args, env=env, root=root,
-                                            containers=[("monitoring-service", "running")])
+                                            containers=_compose_table([("monitoring-service", "running")]))
         TestPtpContainer._refused(tmp_path, result, commands, deploy_dir, before)
         assert _errors(result.stderr) == [PTP_ONLY_MV2]
 
@@ -2351,7 +2387,7 @@ class TestMcp39f:
         deploy_dir = tmp_path / "deploy"
         before = _old_deployment(deploy_dir, "container") if root else None
         result, commands, _, _ = self._main(tmp_path, *args, env=env, root=root,
-                                            containers=[("monitoring-service", "running")])
+                                            containers=_compose_table([("monitoring-service", "running")]))
         TestPtpContainer._refused(tmp_path, result, commands, deploy_dir, before)
         return result
 
@@ -2722,10 +2758,10 @@ class TestMcp39f:
         _old_deployment(tmp_path / "deploy", "container")
         result, commands, src, deploy_dir = self._main(
             tmp_path, "--ptp-only", env={"DRIVERS": drivers},
-            containers=[("monitoring-service", "running")])
+            containers=_compose_table([("monitoring-service", "running")]))
         assert result.returncode == 0, result.stderr
         assert commands == TestPtpContainer._ptp_only(
-            src, deploy_dir, stop=f"docker stop -t {STOP_S} monitoring-service [DRIVERS={drivers}]",
+            src, deploy_dir, stop=_stop_by_id("monitoring-service", drivers),
             drivers=drivers)
         assert _env_file(deploy_dir) == TestPtpContainer.PTP_ONLY_ENV
 
@@ -2963,10 +2999,10 @@ class TestMcp39f:
             f"COMPOSE_FILE=docker-compose.yml:{MCP39F_BESIDE}", f"MCP39F_PORT={meter.port}"))
         result, commands, _, deploy_dir = self._main(
             tmp_path, "--ptp", "ptp-container", env=meter.env("ppk2,mcp39f"),
-            containers=[("monitoring-service", "running")])
+            containers=_compose_table([("monitoring-service", "running")]))
         assert result.returncode == 0, result.stderr
         stops = [command for command in commands if command.startswith("docker stop")]
-        assert stops == [f"docker stop -t {STOP_S} monitoring-service [DRIVERS=ppk2,mcp39f]"]
+        assert stops == [_stop_by_id("monitoring-service", "ppk2,mcp39f")]
         assert commands.index(stops[0]) == len(commands) - 3
 
     @pytest.mark.parametrize("second", ["mcp39f", "mv2"])
@@ -3708,7 +3744,7 @@ class TestStopDeadline:
             _old_deployment(deploy_dir, old)
         result, commands, _ = call(tmp_path, f"main {shlex.join(args)}",
                                    {"MONITORING_DOCKER_DIR": str(deploy_dir)},
-                                   containers=[("monitoring-service", "running")])
+                                   containers=_compose_table([("monitoring-service", "running")]))
         assert result.returncode == 0, result.stderr
         ups = [c for c in commands if c.startswith("docker compose -p ") and " up " in c]
         docker_stops = [c for c in commands if c.startswith("docker stop ")]
@@ -3734,10 +3770,10 @@ class TestStopDeadline:
         result, commands, _ = call(tmp_path, f"main {shlex.join(args)}",
                                    {"MONITORING_DOCKER_DIR": str(deploy_dir),
                                     "STOP_TIMEOUT_S": value},
-                                   containers=[("monitoring-service", "running")])
+                                   containers=_compose_table([("monitoring-service", "running")]))
         assert result.returncode == 0, result.stderr
         assert [c for c in commands if c.startswith("docker stop ")] == [
-            f"docker stop -t {STOP_S} monitoring-service [DRIVERS=ppk2]"]
+            _stop_by_id("monitoring-service")]
         ups = [c for c in commands if c.startswith("docker compose -p ") and " up " in c]
         assert len(ups) == 1 and f" {UP} [DRIVERS=ppk2]" in ups[0], ups
 
@@ -3832,7 +3868,8 @@ class TestOldStack:
 
     @staticmethod
     def _stop(name: str, drivers: str = "ppk2") -> str:
-        return f"docker stop -t {STOP_S} {name} [DRIVERS={drivers}]"
+        # (C12) By the full ID of the project's monitoring service container.
+        return _stop_by_id(name, drivers)
 
     # ---- the old stack, MONITORING_CONTAINER absent (the default name)
 
@@ -4155,9 +4192,12 @@ class TestOldStack:
         else:
             assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
                                        stop=self._stop(old))
-        assert [c for c in stub_calls(tmp_path) if c.startswith("docker ps")] == [
-            f"docker ps -q --filter name=^{old}$ --filter status=running "
-            "--filter status=restarting"]
+        # (C12) One probe of the old name, both status filters (its labels:
+        # TestOwnOldContainer).
+        probes = [c.split() for c in stub_calls(tmp_path)
+                  if c.startswith("docker ps") and f"name=^{old}$" in c.split()]
+        assert len(probes) == 1, stub_calls(tmp_path)
+        assert {"status=running", "status=restarting"} <= set(probes[0]), probes
         assert _table(tmp_path) == [(old, "exited"), *table[1:]]
 
     @pytest.mark.parametrize("state", ["exited", "created", "paused", "dead"])
@@ -4204,10 +4244,16 @@ class TestOldStack:
                           snapshot=[deploy_dir, tmp_path / "at-up"],
                           snapshot_at=[["ps", deploy_dir, tmp_path / "at-ps"],
                                        ["stop", deploy_dir, tmp_path / "at-stop"]],
-                          fail_commands=list(fail))
+                          # (C12) "ps": the old container's probe (the
+                          # service label filter), not the earlier name checks.
+                          fail_commands=[verb for verb in fail if verb != "ps"],
+                          fail_matching=([r"^ps .*label=com\.docker\.compose\.service=monitoring"]
+                                         if "ps" in fail else []))
         result, commands, src = call(
             tmp_path, f"PATH={shlex.quote(str(probe))}:$PATH; main {shlex.join(args)}",
-            {"MONITORING_DOCKER_DIR": str(deploy_dir), **(env or {})}, containers=containers)
+            {"MONITORING_DOCKER_DIR": str(deploy_dir), **(env or {})},
+            containers=[_compose_table([row])[0] if isinstance(row, tuple) else row
+                        for row in containers])
         return result, commands, src, deploy_dir
 
     ORDER_RUNS = {
@@ -4244,7 +4290,7 @@ class TestOldStack:
         before = _old_deployment(tmp_path / "deploy", "container")
         result, commands, _, deploy_dir = self._order_main(
             tmp_path, "--ptp", "ptp-container", env=env, fail=[fail],
-            containers=[("monitoring-service", "running")])
+            containers=_compose_table([("monitoring-service", "running")]))
         assert result.returncode != 0, result.stdout + result.stderr
         # The failing call was made (the control), then nothing: no up, the
         # deployment directory byte for byte, no new file, the container on.
@@ -4425,7 +4471,7 @@ class TestRecordsTomlSelfCopy:
         result, commands, src = call(
             tmp_path, _probe_docker(tmp_path, tmp_path / "deploy") + ("" if root else NOT_ROOT)
             + f"main {shlex.join(args)}", {**env, "MONITORING_DOCKER_DIR": docker_dir},
-            containers=[("monitoring-service", "running")])
+            containers=_compose_table([("monitoring-service", "running")]))
         return result, commands, src
 
     @staticmethod
@@ -5088,7 +5134,8 @@ class TestDeployedEnvRead:
 
     @staticmethod
     def _stop(name: str) -> str:
-        return f"docker stop -t {STOP_S} {name} [DRIVERS=ppk2]"
+        # (C12) By the full ID of the project's monitoring service container.
+        return _stop_by_id(name)
 
     def _assert_refused(self, tmp_path, result, commands, deploy_dir, before, line):
         assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
@@ -5137,7 +5184,7 @@ class TestDeployedEnvRead:
         before = _env_in_place(deploy_dir, text)
         result, commands, _ = call(
             tmp_path, _probe_docker(tmp_path, deploy_dir) + NOT_ROOT + "main --ptp ptp-container",
-            {"MONITORING_DOCKER_DIR": str(deploy_dir)}, containers=self.TABLE)
+            {"MONITORING_DOCKER_DIR": str(deploy_dir)}, containers=_compose_table(self.TABLE))
         assert (result.returncode, commands) == (17, []), result.stdout + result.stderr
         assert _errors(result.stderr) == []
         assert stub_calls(tmp_path) == []
@@ -5176,8 +5223,10 @@ class TestDeployedEnvRead:
         # A '$' Compose would not replace, or in a value the installer does not read.
         ("MONITORING_PTP_STACK='$x'\n", None),
         ("MONITORING_PTP_STACK=container\nMONITORING_CONTAINER='mon$a'\n", None),
+        # (C12) Its project is p$x: mon-a, of the project monitoring, is not
+        # its container and is not stopped.
         ("COMPOSE_PROJECT_NAME='p$x'\nMONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-a\n",
-         "mon-a"),
+         None),
         ('MONITORING_PTP_STACK=container\nNOTE=$HOME\nOTHER="${X:-y}"\n', "monitoring-service"),
         ("MONITORING_PTP_STACK=$x\nMONITORING_PTP_STACK=container\n", "monitoring-service"),
         ("MONITORING_CONTAINER=$x\nMONITORING_PTP_STACK=container\nMONITORING_CONTAINER=mon-b\n",
@@ -5289,7 +5338,7 @@ class TestDeployedEnvRead:
         result, commands, src = call(
             tmp_path, _probe_docker(tmp_path, deploy_dir) + (wrap if swapped else "")
             + "main --ptp ptp-container",
-            {"MONITORING_DOCKER_DIR": str(deploy_dir)}, containers=self.TABLE)
+            {"MONITORING_DOCKER_DIR": str(deploy_dir)}, containers=_compose_table(self.TABLE))
         stopped = stopped_first if swapped else stopped_later
         if stopped == "refused":
             assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
@@ -5329,7 +5378,7 @@ class TestDeployedEnvRead:
                 f'[ -e "${{DEPLOY_DIR}}/.env" ] || : > {shlex.quote(str(gone))}; }}; ')
         result, commands, src = call(
             tmp_path, _probe_docker(tmp_path, deploy_dir) + wrap + "main --ptp ptp-container",
-            {"MONITORING_DOCKER_DIR": str(deploy_dir)}, containers=self.TABLE)
+            {"MONITORING_DOCKER_DIR": str(deploy_dir)}, containers=_compose_table(self.TABLE))
         assert result.returncode == 0, result.stderr
         assert gone.exists()
         assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
@@ -5377,7 +5426,8 @@ class TestDeployedEnvRead:
                               other="print", env_record=[base / "env.jsonl", record_names])
             result, commands, src = call(
                 base, f"PATH={shlex.quote(str(probe))}:$PATH; main --ptp ptp-container",
-                {"MONITORING_DOCKER_DIR": str(deploy_dir), **inherited}, containers=self.TABLE)
+                {"MONITORING_DOCKER_DIR": str(deploy_dir), **inherited},
+                containers=_compose_table(self.TABLE))
             assert result.returncode == 0, result.stderr
             records = [json.loads(line) for line in (base / "env.jsonl").read_text().splitlines()]
             runs[name] = (result.stdout.replace(str(base), "<base>"),
@@ -5563,7 +5613,8 @@ class TestPhysicalDeployDir:
 
     @staticmethod
     def _stop(name: str) -> str:
-        return f"docker stop -t {STOP_S} {name} [DRIVERS=ppk2]"
+        # (C12) By the full ID of the project's monitoring service container.
+        return _stop_by_id(name)
 
     def _main(self, tmp_path, layout: Layout, fallback: bool):
         prelude = _probe_docker(tmp_path, layout.physical)
@@ -5851,3 +5902,388 @@ class TestNonRegularOutputs:
         assert _acted(tmp_path) == [] and commands == [], stub_calls(tmp_path)
         assert _kinds(physical) == before
         assert _kinds(lexical) == {"link": "link"}
+
+
+# ------- ADR 0019 amendment 5 (C12, E3): only the deployment's own old container ----
+
+NAME_TAKEN = ("[ERROR] The container name {name} is taken by a container that is not a service "
+              "container of the Compose project {project}: remove or rename it first.")
+
+
+def _stop_id(name: str, generation: int = 0, drivers: str = "ppk2") -> str:
+    """The trace of the stop of the container ``name`` (``generation``) by its full ID."""
+    return f"docker stop -t {STOP_S} {container_id(name, generation)} [DRIVERS={drivers}]"
+
+
+def _own(name: str, state: str = "running", project: str = "monitoring",
+         service: str = "monitoring", **kwargs) -> dict:
+    """A service container Compose made for ``project`` (no environment)."""
+    return container(name, state, project=project, service=service, **kwargs)
+
+
+def _taken_cases(needs: dict, foreign: dict) -> list[tuple[str, str, str, str]]:
+    """(how, needed name, holder kind, holder state) for every needed name of every run."""
+    return [(how, name, kind, state) for how, (_, _, names) in needs.items()
+            for name in names for kind in foreign for state in ("running", "exited", "created")]
+
+
+class TestOwnOldContainer:
+    """Moving to ptp-container stops only the old deployment's own container, by its ID (C12).
+
+    Rule 1: a running or restarting container with the old .env's exact name
+    AND the labels project = the old .env's project (as Compose applies it,
+    monitoring when none), service = monitoring, oneoff = False; ``docker stop
+    -t 35`` gets the full ID the query returned. Rule 2: a container (any
+    state) holding a name this deployment needs (its container's, and
+    ``<container>-ptp`` with ptp-container) that is not a service container of
+    the project deployed is refused before any change, in one query per name; a
+    name docker cannot hold is not queried; one leading ``/`` dropped.
+    """
+
+    PTP = ("docker-compose.yml", PTP_FILE)
+    HOW = {"ptp-container": ["--ptp", "ptp-container"], "ptp-only": ["--ptp-only"]}
+
+    def _main(self, tmp_path, *args, env=None, **kwargs):
+        return TestPtpContainer()._main(tmp_path, *args, env=env, **kwargs)
+
+    def _expected(self, how, src, deploy_dir, stop=None, project="monitoring"):
+        if how == "ptp-only":
+            return TestPtpContainer._ptp_only(src, deploy_dir, project=project, stop=stop)
+        return _deploy(None, src, deploy_dir, project=project, files=self.PTP, stop=stop)
+
+    # ---- rule 1
+
+    @pytest.mark.parametrize("state", ["running", "restarting"])
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_the_old_container_is_stopped_by_its_full_id(self, tmp_path, how, state):
+        _old_deployment(tmp_path / "deploy", "container", container="mon-old")
+        table = [_own("mon-old", state), _own("mon-new", "exited")]
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, *self.HOW[how], env={"MONITORING_CONTAINER": "mon-new"}, containers=table)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert commands == self._expected(how, src, deploy_dir, stop=_stop_id("mon-old"))
+        assert _table(tmp_path) == [("mon-old", "exited"), ("mon-new", "exited")]
+
+    HOLDERS = {
+        "other-project": _own("mon-old", project="other"),
+        "service-ptp": _own("mon-old", service="ptp"),
+        "no-labels": container("mon-old"),
+        "one-off": _own("mon-old", oneoff="True"),
+        "no-one-off-label": container("mon-old", labels={
+            "com.docker.compose.project": "monitoring", "com.docker.compose.service": "monitoring"}),
+        "project-label-only": container("mon-old", labels={"com.docker.compose.project": "monitoring"}),
+        "paused": _own("mon-old", "paused"),
+        "exited": _own("mon-old", "exited"),
+        "created": _own("mon-old", "created"),
+    }
+
+    @pytest.mark.parametrize("holder", list(HOLDERS))
+    @pytest.mark.parametrize("how", list(HOW))
+    def test_any_other_holder_of_the_old_name_stays_as_it_is(self, tmp_path, how, holder):
+        _old_deployment(tmp_path / "deploy", "container", container="mon-old")
+        table = [self.HOLDERS[holder]]
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, *self.HOW[how], env={"MONITORING_CONTAINER": "mon-new"}, containers=table)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert commands == self._expected(how, src, deploy_dir)
+        assert not [c for c in stub_calls(tmp_path) if c.split()[:2] == ["docker", "stop"]]
+        assert read_table(tmp_path / CONTAINERS) == table
+
+    PROJECT_LINES = [
+        ("COMPOSE_PROJECT_NAME='mon-test'", "mon-test"),
+        ('COMPOSE_PROJECT_NAME="mon-test"', "mon-test"),
+        ("COMPOSE_PROJECT_NAME=mon-test # renamed later", "mon-test"),
+        ("COMPOSE_PROJECT_NAME=mon-test\r", "mon-test"),
+        ("COMPOSE_PROJECT_NAME = mon-test \t", "mon-test"),
+        ("COMPOSE_PROJECT_NAME=other\nCOMPOSE_PROJECT_NAME=mon-test", "mon-test"),
+        ("COMPOSE_PROJECT_NAME=mon-test\n#COMPOSE_PROJECT_NAME=other\nXCOMPOSE_PROJECT_NAME=other",
+         "mon-test"),
+        ("COMPOSE_PROJECT_NAME=", "monitoring"),
+        ("COMPOSE_PROJECT_NAME=other\nCOMPOSE_PROJECT_NAME=''", "monitoring"),
+        ("#COMPOSE_PROJECT_NAME=other", "monitoring"),
+    ]
+
+    @pytest.mark.parametrize(("line", "project"), PROJECT_LINES,
+                             ids=["single-quoted", "double-quoted", "comment", "cr", "blanks",
+                                  "last-wins", "comment-and-lookalike-after", "empty",
+                                  "last-empty-quotes", "none"])
+    def test_the_old_project_is_read_as_compose_applies_it(self, tmp_path, line, project):
+        # The holder of the old name in that project is stopped; one of the
+        # project a raw reading would give is not (a decoy of the same name
+        # cannot coexist: the decoy runs the run before, as its own case).
+        _env_in_place(tmp_path / "deploy", f"MONITORING_PTP_STACK=container\n"
+                                           f"MONITORING_CONTAINER=mon-old\n{line}\n")
+        env = {"MONITORING_CONTAINER": "mon-new", "MONITORING_PROJECT": project}
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container", env=env, containers=[_own("mon-old", project=project)])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert commands == self._expected("ptp-container", src, deploy_dir, project=project,
+                                          stop=_stop_id("mon-old"))
+        assert _table(tmp_path) == [("mon-old", "exited")]
+
+    def test_a_holder_replaced_between_the_query_and_the_stop_survives(self, tmp_path):
+        # Rule 1 and rule 3: the stop names the ID the query returned; the
+        # container made under the name meanwhile is another one, left
+        # running; that stop fails and the run ends before any file.
+        before = _old_deployment(tmp_path / "deploy", "container", container="mon-old")
+        newer = _own("mon-old", generation=1)
+        deploy_dir = tmp_path / "deploy"
+        probe = tmp_path / "replace-bin"
+        probe.mkdir()
+        write_docker_stub(probe, probe, calls=tmp_path / CALLS_LOG,
+                          containers=tmp_path / CONTAINERS, other="print",
+                          snapshot=[deploy_dir, tmp_path / "at-up"],
+                          replace_at=[[r"^stop ", 1, [table_line(newer)]]])
+        result, commands, _ = call(
+            tmp_path, f"PATH={shlex.quote(str(probe))}:$PATH; main --ptp ptp-container",
+            {"MONITORING_DOCKER_DIR": str(deploy_dir), "MONITORING_CONTAINER": "mon-new"},
+            containers=[_own("mon-old")])
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert [c for c in stub_calls(tmp_path) if c.split()[:2] == ["docker", "stop"]] == [
+            f"docker stop -t {STOP_S} {container_id('mon-old')}"]
+        assert read_table(tmp_path / CONTAINERS) == [newer]
+        assert not [c for c in commands if f" {UP} " in f" {c} "], commands
+        assert _tree(deploy_dir) == before
+        assert not (tmp_path / "at-up").exists()
+
+    def test_a_recorded_name_with_a_leading_slash_is_the_name(self, tmp_path):
+        _env_in_place(tmp_path / "deploy", "MONITORING_PTP_STACK=container\n"
+                                           "MONITORING_CONTAINER=/mon-old\n")
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container", env={"MONITORING_CONTAINER": "mon-new"},
+            containers=[_own("mon-old")])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert commands == self._expected("ptp-container", src, deploy_dir,
+                                          stop=_stop_id("mon-old"))
+
+    def test_the_project_is_the_old_env_s_not_the_one_deployed(self, tmp_path):
+        # The .env records mon-old, the run deploys monitoring: the old
+        # project's container is the one stopped.
+        _old_deployment(tmp_path / "deploy", "container", container="mon-old", project="mon-old")
+        result, commands, src, deploy_dir = self._main(
+            tmp_path, "--ptp", "ptp-container", env={"MONITORING_CONTAINER": "mon-new"},
+            containers=[_own("mon-old", project="mon-old")])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert commands == self._expected("ptp-container", src, deploy_dir,
+                                          stop=_stop_id("mon-old"))
+        assert _table(tmp_path) == [("mon-old", "exited")]
+
+    # ---- rule 2
+
+    # (the stack of the deployment in place and of the run, its options, the
+    # names it needs)
+    NEEDS = {
+        "container": ("container", [], ["monitoring-service"]),
+        "ptp-container": ("ptp-container", ["--ptp", "ptp-container"],
+                          ["monitoring-service", "monitoring-service-ptp"]),
+        "ptp-only": ("ptp-container", ["--ptp-only"], ["monitoring-service-ptp"]),
+    }
+    FOREIGN = {
+        "other-project": lambda name, state: _own(name, state, project="other"),
+        "no-labels": lambda name, state: container(name, state),
+        "one-off": lambda name, state: _own(name, state, oneoff="True"),
+        "no-one-off-label": lambda name, state: container(name, state, labels={
+            "com.docker.compose.project": "monitoring",
+            "com.docker.compose.service": "monitoring"}),
+    }
+    TAKEN_CASES = _taken_cases(NEEDS, FOREIGN)
+
+    def _in_place(self, tmp_path, how, container_name="monitoring-service"):
+        """The same project's deployment in place, its stack the run's (nothing to stop)."""
+        return _old_deployment(tmp_path / "deploy", self.NEEDS[how][0], container=container_name)
+
+    def _refused(self, tmp_path, result, commands, before, error):
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert _errors(result.stderr) == [error]
+        assert _acted(tmp_path) == [] and commands == [], stub_calls(tmp_path)
+        assert _tree(tmp_path / "deploy") == before
+        assert not (tmp_path / "at-up").exists()
+
+    @pytest.mark.parametrize(("how", "name", "kind", "state"), TAKEN_CASES,
+                             ids=[f"{h}-{n}-{k}-{s}" for h, n, k, s in TAKEN_CASES])
+    def test_a_needed_name_held_by_no_service_container_of_the_project_is_refused(
+            self, tmp_path, how, name, kind, state):
+        before = self._in_place(tmp_path, how)
+        table = [self.FOREIGN[kind](name, state)]
+        result, commands, _, _ = self._main(tmp_path, *self.NEEDS[how][1], containers=table)
+        self._refused(tmp_path, result, commands, before,
+                      NAME_TAKEN.format(name=name, project="monitoring"))
+        assert read_table(tmp_path / CONTAINERS) == table
+
+    @pytest.mark.parametrize("how", list(NEEDS))
+    def test_the_project_deployed_is_the_one_named(self, tmp_path, how):
+        # A holder of the default project, the run deploying another (its own
+        # deployment in place records it): refused, naming that project.
+        _old_deployment(tmp_path / "deploy", self.NEEDS[how][0], project="mon-test")
+        before = _tree(tmp_path / "deploy")
+        name = self.NEEDS[how][2][-1]
+        result, commands, _, _ = self._main(tmp_path, *self.NEEDS[how][1],
+                                            env={"MONITORING_PROJECT": "mon-test"},
+                                            containers=[_own(name)])
+        self._refused(tmp_path, result, commands, before,
+                      NAME_TAKEN.format(name=name, project="mon-test"))
+
+    @pytest.mark.parametrize("label", ["project", "oneoff"])
+    def test_a_label_holding_a_newline_hides_no_holder(self, tmp_path, label):
+        # One holder printed over two lines, the first as a service container
+        # of the project would be, the second not: refused all the same.
+        before = self._in_place(tmp_path, "container")
+        if label == "project":
+            holder = container("monitoring-service", project="monitoring|False\nother",
+                               service="monitoring")
+        else:
+            holder = container("monitoring-service", project="monitoring", service="monitoring",
+                               oneoff="False\nother|False")
+        result, commands, _, _ = self._main(tmp_path, containers=[holder])
+        self._refused(tmp_path, result, commands, before,
+                      NAME_TAKEN.format(name="monitoring-service", project="monitoring"))
+        assert read_table(tmp_path / CONTAINERS) == [holder]
+
+    @pytest.mark.parametrize("label", ["project", "oneoff"])
+    def test_a_label_whose_every_line_reads_as_the_project_s_hides_no_holder(self, tmp_path,
+                                                                            label):
+        # (C12 rule 2) A holder of another project (or a one-off) whose label
+        # holds a newline such that each line it would print as plain text
+        # reads "monitoring|False": still not a service container of the
+        # project, refused before any change.
+        before = self._in_place(tmp_path, "container")
+        if label == "project":
+            holder = container("monitoring-service", project="monitoring|False\nmonitoring",
+                               service="monitoring")
+        else:
+            holder = container("monitoring-service", project="monitoring", service="monitoring",
+                               oneoff="False\nmonitoring|False")
+        result, commands, _, _ = self._main(tmp_path, containers=[holder])
+        self._refused(tmp_path, result, commands, before,
+                      NAME_TAKEN.format(name="monitoring-service", project="monitoring"))
+        assert read_table(tmp_path / CONTAINERS) == [holder]
+
+    @pytest.mark.parametrize("state", ["running", "exited", "created", "paused"])
+    @pytest.mark.parametrize("how", list(NEEDS))
+    def test_a_holder_inside_the_project_is_allowed(self, tmp_path, how, state):
+        # Compose recreates it: no refusal, nothing stopped by the installer.
+        self._in_place(tmp_path, how)
+        table = [_own(name, state, service="ptp" if name.endswith("-ptp") else "monitoring")
+                 for name in self.NEEDS[how][2]]
+        result, commands, _, _ = self._main(tmp_path, *self.NEEDS[how][1], containers=table)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert [c for c in commands if f" {UP} " in f" {c} "], commands
+        assert not [c for c in stub_calls(tmp_path) if c.split()[:2] == ["docker", "stop"]]
+        assert read_table(tmp_path / CONTAINERS) == table
+
+    @pytest.mark.parametrize(("how", "name"), [("container", "monitoring-service-ptp"),
+                                               ("ptp-only", "monitoring-service")])
+    def test_a_name_the_run_does_not_need_is_not_checked(self, tmp_path, how, name):
+        self._in_place(tmp_path, how)
+        result, commands, _, _ = self._main(tmp_path, *self.NEEDS[how][1],
+                                            containers=[container(name)])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert [c for c in commands if f" {UP} " in f" {c} "], commands
+
+    @pytest.mark.parametrize("how", ["container", "ptp-container"])
+    def test_look_alikes_of_a_dotted_name_hold_nothing(self, tmp_path, how):
+        self._in_place(tmp_path, how, container_name="mon.a")
+        table = [container(n) for n in ("monXa", "monXa-ptp", "mon.a-old", "x-mon.a", "mon.ab")]
+        result, commands, _, _ = self._main(tmp_path, *self.NEEDS[how][1],
+                                            env={"MONITORING_CONTAINER": "mon.a"}, containers=table)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert [c for c in commands if f" {UP} " in f" {c} "], commands
+        # The control: the dotted name itself held outside the project.
+        second = tmp_path / "control"
+        second.mkdir()
+        self._in_place(second, how, container_name="mon.a")
+        result, _, _, _ = self._main(second, *self.NEEDS[how][1],
+                                     env={"MONITORING_CONTAINER": "mon.a"},
+                                     containers=[*table, container("mon.a")])
+        assert _errors(result.stderr) == [NAME_TAKEN.format(name="mon.a", project="monitoring")]
+
+    @pytest.mark.parametrize("locale", LOCALES)
+    @pytest.mark.parametrize(("requested", "holder"), [
+        ("api[12]", "api1"), ("mon+a", "monna"), ("x|mon-a", "mon-a"), ("-mon", "-mon"),
+        ("a", "a"), ("mon" + E_ACUTE, "mon" + E_ACUTE), (E_ACUTE + "mon", E_ACUTE + "mon"),
+    ], ids=["bracket-class", "plus", "alternation", "leading-dash", "one-character",
+            "e-acute-inside", "e-acute-first"])
+    @pytest.mark.parametrize("how", ["container", "ptp-container"])
+    def test_a_name_docker_cannot_hold_is_not_queried(self, tmp_path, how, requested, holder,
+                                                      locale):
+        # No container can bear it: no refusal, even with a container whose
+        # name it matches read as a regular expression; and no query of it.
+        _require_locale(locale)
+        self._in_place(tmp_path, how, container_name=requested)
+        result, commands, _, _ = self._main(
+            tmp_path, *self.NEEDS[how][1],
+            env={"MONITORING_CONTAINER": requested, "LC_ALL": locale, "LANG": locale},
+            containers=[container(holder)])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _errors(result.stderr) == []
+        # The spec's rule, ASCII: [A-Za-z0-9][A-Za-z0-9_.-]+ (a "-ptp" twin of
+        # a one-character name is a valid one, queried).
+        needed = [requested, *([f"{requested}-ptp"] if how == "ptp-container" else [])]
+        invalid = [n for n in needed if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]+", n,
+                                                        re.ASCII)]
+        assert invalid
+        assert not [c for c in stub_calls(tmp_path) if c.split()[:2] == ["docker", "ps"]
+                    and any(f"name=^{n}$" in c for n in invalid)], stub_calls(tmp_path)
+
+    @pytest.mark.parametrize("locale", LOCALES)
+    def test_a_valid_name_is_queried_in_every_locale(self, tmp_path, locale):
+        # The control of the previous test: ASCII letters, digits, '_', '.', '-'.
+        _require_locale(locale)
+        self._in_place(tmp_path, "container", container_name="Mon_9.z-Q")
+        result, _, _, _ = self._main(
+            tmp_path, env={"MONITORING_CONTAINER": "Mon_9.z-Q", "LC_ALL": locale, "LANG": locale},
+            containers=[container("Mon_9.z-Q")])
+        assert _errors(result.stderr) == [NAME_TAKEN.format(name="Mon_9.z-Q", project="monitoring")]
+
+    @pytest.mark.parametrize("how", ["container", "ptp-container"])
+    def test_one_leading_slash_of_the_name_is_dropped(self, tmp_path, how):
+        before = self._in_place(tmp_path, how, container_name="mon-a")
+        result, commands, _, _ = self._main(tmp_path, *self.NEEDS[how][1],
+                                            env={"MONITORING_CONTAINER": "/mon-a"},
+                                            containers=[container("mon-a")])
+        self._refused(tmp_path, result, commands, before,
+                      NAME_TAKEN.format(name="mon-a", project="monitoring"))
+
+    @pytest.mark.parametrize("how", list(NEEDS))
+    def test_a_holder_removed_after_the_name_query_makes_no_refusal(self, tmp_path, how):
+        # One query per name: a second one, finding the name free after
+        # Compose removed its holder to recreate it, cannot refuse it.
+        self._in_place(tmp_path, how)
+        name = self.NEEDS[how][2][0]
+        probe = tmp_path / "recreate-bin"
+        probe.mkdir()
+        write_docker_stub(probe, probe, calls=tmp_path / CALLS_LOG,
+                          containers=tmp_path / CONTAINERS, other="print",
+                          snapshot=[tmp_path / "deploy", tmp_path / "at-up"],
+                          replace_at=[[rf"^ps .*name=\^{re.escape(name)}\$", 2, []]])
+        result, commands, _ = call(
+            tmp_path, f"PATH={shlex.quote(str(probe))}:$PATH; "
+            f"main {shlex.join(self.NEEDS[how][1])}",
+            {"MONITORING_DOCKER_DIR": str(tmp_path / "deploy")},
+            containers=[_own(name, service="ptp" if name.endswith("-ptp") else "monitoring")])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _errors(result.stderr) == []
+        assert [c for c in commands if f" {UP} " in f" {c} "], commands
+
+    @pytest.mark.parametrize("how", list(NEEDS))
+    def test_a_failing_name_query_ends_the_run_before_any_change(self, tmp_path, how):
+        before = self._in_place(tmp_path, how)
+        name = self.NEEDS[how][2][0]
+        probe = tmp_path / "failing-bin"
+        probe.mkdir()
+        write_docker_stub(probe, probe, calls=tmp_path / CALLS_LOG,
+                          containers=tmp_path / CONTAINERS, other="print",
+                          snapshot=[tmp_path / "deploy", tmp_path / "at-up"],
+                          fail_matching=[rf"^ps (?!.*label=).*name=\^{re.escape(name)}\$"])
+        result, commands, _ = call(
+            tmp_path, f"PATH={shlex.quote(str(probe))}:$PATH; "
+            f"main {shlex.join(self.NEEDS[how][1])}",
+            {"MONITORING_DOCKER_DIR": str(tmp_path / "deploy")},
+            containers=[_own(name, service="ptp" if name.endswith("-ptp") else "monitoring")])
+        assert result.returncode != 0, result.stdout + result.stderr
+        # The control: the failing query was made.
+        assert [c for c in stub_calls(tmp_path) if re.search(rf"name=\^{re.escape(name)}\$", c)]
+        assert _acted(tmp_path) == [] and commands == [], stub_calls(tmp_path)
+        assert _tree(tmp_path / "deploy") == before
+        assert not (tmp_path / "at-up").exists()
+

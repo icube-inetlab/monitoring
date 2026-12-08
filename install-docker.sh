@@ -99,10 +99,14 @@ DEPLOY_DIR="${MONITORING_DOCKER_DIR:-/opt/monitoring-docker}"
 IMAGE_NAME="${MONITORING_IMAGE_NAME:-monitoring-service}"
 DEFAULT_PROJECT_NAME="monitoring"
 PROJECT_NAME="${MONITORING_PROJECT:-${DEFAULT_PROJECT_NAME}}"
+# ASCII letters and digits, spelled out: what a range matches depends on the
+# locale.
+ALNUM="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 # The .env of the deployment in place, read once (check_deployed_env).
 OLD_ENV=0
 OLD_STACK=""
 OLD_CONTAINER=""
+OLD_PROJECT=""
 DEFAULT_CONTAINER_NAME="monitoring-service"
 CONTAINER_NAME="${MONITORING_CONTAINER:-${DEFAULT_CONTAINER_NAME}}"
 # docker compose reads them when it builds and starts (the compose files'
@@ -436,6 +440,35 @@ check_deploy_outputs() {
             err "${DEPLOY_DIR}/${name} exists and is not a regular file: remove it first."
             exit 1
         fi
+    done
+}
+
+# Refuse, before any change, a container name this deployment needs that a
+# container holds other than a service container of its Compose project (one
+# of another project, of none, or a one-off of docker compose run): Compose
+# could not create its own (ADR 0019, amendment 5). Holders are read in one
+# query, their labels JSON-quoted: no label value can make or hide a line.
+# docker drops one leading '/' of a name; a name docker cannot hold names no
+# container.
+check_container_names() {
+    local name holders line
+    local -a names=()
+    [ "${PTP_ONLY}" = "1" ] || names+=("${CONTAINER_NAME#/}")
+    [ "${PTP_STACK}" != "ptp-container" ] || names+=("${CONTAINER_NAME#/}-ptp")
+    for name in "${names[@]}"; do
+        [[ "${name}" =~ ^[${ALNUM}][${ALNUM}_.-]+$ ]] || continue
+        if ! holders="$(docker ps -a --filter "name=^${name//./\\.}\$" \
+                --format '{{json (.Label "com.docker.compose.project")}}|{{json (.Label "com.docker.compose.oneoff")}}')"; then
+            err "Cannot list the containers (docker ps)."
+            exit 1
+        fi
+        [ -n "${holders}" ] || continue
+        while IFS= read -r line; do
+            if [ "${line}" != "\"${PROJECT_NAME}\"|\"False\"" ]; then
+                err "The container name ${name} is taken by a container that is not a service container of the Compose project ${PROJECT_NAME}: remove or rename it first."
+                exit 1
+            fi
+        done <<< "${holders}"
     done
 }
 
@@ -888,8 +921,9 @@ compose_value() {
 }
 
 # Read, before any change, the .env of the deployment in place (OLD_ENV=1):
-# the stack and container it records, as Compose applies them (OLD_STACK,
-# OLD_CONTAINER; empty when unset), the one read this run takes them from.
+# the stack, container and project it records, as Compose applies them
+# (OLD_STACK, OLD_CONTAINER, OLD_PROJECT; empty when unset), the one read this
+# run takes them from.
 # Refuse one that is not a regular file (a link included), that cannot be
 # read, that Compose refuses, or whose stack, container or project Compose
 # would replace a '$' in (ADR 0019, amendment 5).
@@ -916,6 +950,9 @@ check_deployed_env() {
     env_value MONITORING_CONTAINER
     compose_value "${ENV_VALUE}"
     OLD_CONTAINER="${COMPOSE_VALUE}"
+    env_value COMPOSE_PROJECT_NAME
+    compose_value "${ENV_VALUE}"
+    OLD_PROJECT="${COMPOSE_VALUE}"
 }
 
 # The settings the deployment compose file interpolates, kept beside it: docker
@@ -951,7 +988,7 @@ write_env_file() {
 
 deploy() {
     local -a names=() files=()
-    local name old_stack="" old_container="" running="" driver override config_var
+    local name old_stack="" old_container="" old_project="" running="" driver override config_var
     mkdir -p "${DEPLOY_DIR}"
     # The stack and container of the deployment in place, as Compose runs them
     # from its .env (the manifest's defaults when unset or empty), as read
@@ -959,24 +996,33 @@ deploy() {
     if [ "${OLD_ENV}" = "1" ]; then
         old_stack="${OLD_STACK:-container}"
         old_container="${OLD_CONTAINER}"
+        old_project="${OLD_PROJECT}"
     fi
     old_container="${old_container:-${DEFAULT_CONTAINER_NAME}}"
+    old_container="${old_container#/}"
+    old_project="${old_project:-${DEFAULT_PROJECT_NAME}}"
 
     # Never two stacks (ADR 0022): Compose may start the PTP container before it
     # recreates the one that ran the stack, so that one stops first: the old
     # .env's container, also when the deployment was renamed, running or
-    # restarting. It stops before this deployment's files are written, so that
-    # a failed stop leaves the old .env for a retry. docker's name filter is a
-    # regular expression: a name docker cannot hold names no container, and a
-    # '.' of a valid one is matched literally.
+    # restarting, and only the old project's monitoring service container by
+    # that name (no one-off of docker compose run), stopped by its full ID
+    # (ADR 0019, amendment 5). It stops before this deployment's files are
+    # written, so that a failed stop leaves the old .env for a retry. docker
+    # drops one leading '/' of a name, and its name filter is a regular
+    # expression: a name docker cannot hold names no container, and a '.' of a
+    # valid one is matched literally.
     if [ "${PTP_STACK}" = "ptp-container" ] && [ "${old_stack}" = "container" ] \
-            && [[ "${old_container}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]+$ ]]; then
-        running="$(docker ps -q --filter "name=^${old_container//./\\.}\$" \
+            && [[ "${old_container}" =~ ^[${ALNUM}][${ALNUM}_.-]+$ ]]; then
+        running="$(docker ps -q --no-trunc --filter "name=^${old_container//./\\.}\$" \
+            --filter "label=com.docker.compose.project=${old_project}" \
+            --filter label=com.docker.compose.service=monitoring \
+            --filter label=com.docker.compose.oneoff=False \
             --filter status=running --filter status=restarting)"
     fi
     if [ -n "${running}" ]; then
         log "Stopping ${old_container}, which runs the PPS/PTP stack, before the PTP container starts..."
-        docker stop -t "${STOP_TIMEOUT_S}" "${old_container}"
+        docker stop -t "${STOP_TIMEOUT_S}" "${running}"
     fi
 
     if [ "${PTP_ONLY}" != "1" ]; then
@@ -1035,6 +1081,7 @@ main() {
     export MONITORING_PTP_STACK="${PTP_STACK}"
     ensure_docker
     ensure_compose
+    check_container_names
     fetch_source
     build_image
     if [ "${#RETIRE_HOST_PTP[@]}" -gt 0 ]; then
