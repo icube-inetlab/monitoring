@@ -97,7 +97,8 @@ PTP_ONLY="${PTP_ONLY:-0}"
 STOP_HOST_PTP="${STOP_HOST_PTP:-0}"
 DEPLOY_DIR="${MONITORING_DOCKER_DIR:-/opt/monitoring-docker}"
 IMAGE_NAME="${MONITORING_IMAGE_NAME:-monitoring-service}"
-PROJECT_NAME="${MONITORING_PROJECT:-monitoring}"
+DEFAULT_PROJECT_NAME="monitoring"
+PROJECT_NAME="${MONITORING_PROJECT:-${DEFAULT_PROJECT_NAME}}"
 # The .env of the deployment in place, read once (check_deployed_env).
 OLD_ENV=0
 OLD_STACK=""
@@ -317,10 +318,10 @@ resolve_records_drivers() {
 # writes in DEPLOY_DIR (cp would then copy a file onto itself, or the manifest
 # over the TOML before the TOML is copied), and a <driver>.toml there that is
 # not a regular file (cp would copy into it, or through it). Same file: by
-# inode, or by path once DEPLOY_DIR's '.', '..' and links are resolved, even
-# before it exists (ADR 0019, amendment 4).
+# inode, or by path (DEPLOY_DIR's '.', '..' and links resolved by
+# resolve_deploy_dir), even before it exists (ADR 0019, amendments 4 and 5).
 check_records_copies() {
-    local driver config_var name dir dir_real toml_real target
+    local driver config_var name dir="${DEPLOY_DIR}" toml_real target
     local -a selected=() names=(docker-compose.yml .env "${PTP_COMPOSE}")
     for driver in "${RECORDS_DRIVERS[@]}"; do
         [ -n "${RECORDS_OVERRIDE[${driver}]:-}" ] || continue
@@ -328,10 +329,6 @@ check_records_copies() {
         names+=("${RECORDS_OVERRIDE[${driver}]}" "${driver}.toml")
     done
     [ "${#selected[@]}" -gt 0 ] || return 0
-    # The directory as the deployment will reach it ('..' over a parent not
-    # created yet included); macOS's realpath knows no -m: the given path.
-    dir_real="$(realpath -m -- "${DEPLOY_DIR}" 2>/dev/null)" || dir_real=""
-    dir="${dir_real:-${DEPLOY_DIR}}"
     for driver in "${selected[@]}"; do
         config_var="${RECORDS_PREFIX[${driver}]}_CONFIG"
         toml_real="$(realpath -e -- "${!config_var}" 2>/dev/null)" || toml_real=""
@@ -350,6 +347,36 @@ check_records_copies() {
             exit 1
         fi
     done
+}
+
+# The deployment directory, resolved once and physically (links before '..',
+# a relative one from the working directory): the files are written where
+# Compose reads them (ADR 0019, amendment 5). Without realpath -m (macOS): an
+# existing directory resolved, a missing one as given, made absolute. The 'x'
+# keeps a final newline that a command substitution would drop.
+resolve_deploy_dir() {
+    local dir
+    if dir="$(realpath -m -- "${DEPLOY_DIR}" 2>/dev/null && printf x)"; then
+        :
+    elif [ -d "${DEPLOY_DIR}" ]; then
+        if ! dir="$(CDPATH='' cd -P -- "${DEPLOY_DIR}" && pwd -P && printf x)"; then
+            err "Cannot resolve the deployment directory ${DEPLOY_DIR}."
+            exit 1
+        fi
+    elif [ "${DEPLOY_DIR:0:1}" != "/" ]; then
+        if ! dir="$(pwd -P && printf x)"; then
+            err "Cannot resolve the deployment directory ${DEPLOY_DIR}."
+            exit 1
+        fi
+        dir="${dir%x}"
+        dir="${dir%$'\n'}"
+        DEPLOY_DIR="${dir%/}/${DEPLOY_DIR}"
+        return 0
+    else
+        return 0
+    fi
+    dir="${dir%x}"
+    DEPLOY_DIR="${dir%$'\n'}"
 }
 
 board_model() {
@@ -964,6 +991,7 @@ deploy() {
 
 main() {
     parse_args "$@"
+    resolve_deploy_dir
     resolve_drivers
     resolve_records_drivers
     resolve_gpio_extra

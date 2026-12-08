@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 from ci_support import skip_unless_ci
-from docker_stub_support import write_docker_stub
+from docker_stub_support import container, container_id, read_table, table_line, write_docker_stub
 from drivers.registry import DRIVERS
 from service_support import service_stop_worst_case_s
 
@@ -85,7 +85,8 @@ def call(tmp_path, statements, env=None, active=(), enabled=(), stdin=subprocess
     docker compose interpolates into the build. ``systemctl is-active`` and
     ``is-enabled`` answer instead, for the units in ``active`` and ``enabled``;
     docker's queries (``ps``, ``inspect``) too, from ``containers``, the
-    host's containers as (name, state) pairs (none by default; ``docker stop``
+    host's containers as (name, state) pairs (no labels, no environment) or
+    ``docker_stub_support.container`` rows (none by default; ``docker stop``
     leaves its container ``exited``). ``mktemp`` hands out ``src``, a
     stand-in for the clone, whose docker/ files hold ``stand_in(name)``. Every
     stub also logs its call (``stub_calls``). Only PATH and ``env`` reach the
@@ -97,7 +98,7 @@ def call(tmp_path, statements, env=None, active=(), enabled=(), stdin=subprocess
     calls = shlex.quote(str(tmp_path / CALLS_LOG))
     for name in STUBBED:
         (bin_dir / name).write_text(f'#!/bin/sh\necho "{name} $*" >> {calls}\necho "+ {name} $*"\n')
-    (tmp_path / CONTAINERS).write_text("".join(f"{name} {state}\n" for name, state in containers))
+    (tmp_path / CONTAINERS).write_text("".join(table_line(row) + "\n" for row in containers))
     write_docker_stub(bin_dir, tmp_path, calls=tmp_path / CALLS_LOG,
                       containers=tmp_path / CONTAINERS, other="print")
     (bin_dir / "systemctl").write_text("\n".join([
@@ -1217,6 +1218,113 @@ class TestDockerStub:
             {"DRIVERS": "ppk2"}, containers=table)
         assert result.returncode == 0, result.stderr
         assert [line for line in result.stdout.splitlines() if not line.startswith("+ ")] == after
+
+    # (Phase 4) Containers with an ID, labels and an environment.
+
+    LABELED = [
+        container("mon", project="p", service="monitoring", env=["MONITORING_PTP_STACK=container"]),
+        container("mon-ptp", "paused", project="p", service="ptp", env=["MONITORING_ROLE=ptp"]),
+        container("run", "restarting", project="p", service="monitoring", oneoff="True"),
+        container("q", "exited", project="q", service="monitoring"),
+        container("bare", "created"),
+    ]
+
+    @pytest.mark.parametrize(("args", "out"), [
+        # Without -a: running, restarting and paused ones.
+        (["ps", "--format", "{{.Names}}"], ["mon", "mon-ptp", "run"]),
+        (["ps", "-a", "-q"], [container_id(n)[:12] for n in ("mon", "mon-ptp", "run", "q", "bare")]),
+        (["ps", "-q", "--no-trunc", "--filter", "name=^mon$"], [container_id("mon")]),
+        (["ps", "-a", "--filter", "label=com.docker.compose.project=p", "--format", "{{.Names}}"],
+         ["mon", "mon-ptp", "run"]),
+        # Several label filters ANDed; a key alone is presence.
+        (["ps", "-a", "--filter", "label=com.docker.compose.project=p",
+          "--filter", "label=com.docker.compose.service=monitoring", "--format", "{{.Names}}"],
+         ["mon", "run"]),
+        (["ps", "-a", "--filter", "label=com.docker.compose.project", "--format", "{{.Names}}"],
+         ["mon", "mon-ptp", "run", "q"]),
+        # A value is exact: p is not a prefix match.
+        (["ps", "-a", "--filter", "label=com.docker.compose.project=", "--format", "{{.Names}}"],
+         []),
+        # Several status filters ORed, ANDed with a label one.
+        (["ps", "--filter", "status=paused", "--filter", "status=exited",
+          "--filter", "label=com.docker.compose.service", "--format", "{{.Names}}"],
+         ["mon-ptp", "q"]),
+        (["ps", "-a", "--format", '{{.Label "com.docker.compose.project"}}|'
+          '{{.Label "com.docker.compose.oneoff"}}'],
+         ["p|False", "p|False", "p|True", "q|False", "|"]),
+        (["container", "inspect", "--format",
+          '{{.State.Status}}|{{.Name}}|{{json (index .Config.Labels "com.docker.compose.project")}}'
+          '|{{range .Config.Env}}{{if eq . "MONITORING_ROLE=ptp"}}r{{end}}{{end}}',
+          "bare", container_id("mon-ptp"), container_id("mon")[:12], "/q"],
+         ['created|/bare|""|', 'paused|/mon-ptp|"p"|r', 'running|/mon|"p"|', 'exited|/q|"q"|']),
+        (["inspect", "-f", "{{.State.Running}} {{.State.Paused}} {{.State.Restarting}}", "mon-ptp",
+          "run", "q"], ["true true false", "true false true", "false false false"]),
+        (["inspect", "-f", '{{if eq (index .Config.Labels "com.docker.compose.service") "ptp"}}'
+          'yes{{else}}no{{end}}', "mon", "mon-ptp", "bare"], ["no", "yes", "no"]),
+    ], ids=["up-states", "all-short-ids", "full-id", "label-value", "labels-anded",
+            "label-presence", "label-empty-value", "statuses-ored", "ps-label-function",
+            "inspect-template", "inspect-states", "inspect-if-else"])
+    def test_labeled_queries(self, tmp_path, args, out):
+        result = self._docker(tmp_path, *args, containers=self.LABELED)
+        assert (result.returncode, result.stdout.splitlines()) == (0, out), result.stderr
+
+    @pytest.mark.parametrize("args", [
+        ["inspect", "-f", "{{.Nope}}", "mon"],
+        ["inspect", "-f", '{{eq .State.Running "true"}}', "mon"],
+        ["inspect", "-f", "{{if .Name}}", "mon"],
+        ["inspect", "-f", "{{.Name | printf}}", "mon"],
+        ["ps", "--filter", "status=up"],
+        ["ps", "--filter", "health=healthy"],
+    ], ids=["missing-field", "eq-across-types", "unclosed-if", "pipe-unsupported",
+            "unknown-status", "unknown-filter"])
+    def test_a_bad_template_or_filter_fails(self, tmp_path, args):
+        result = self._docker(tmp_path, *args, containers=self.LABELED)
+        assert result.returncode == 1, result.stdout
+        assert result.stderr
+
+    def test_a_partly_missing_inspect_prints_the_others_and_fails(self, tmp_path):
+        result = self._docker(tmp_path, "container", "inspect", "-f", "{{.Name}}", "mon", "gone",
+                              "q", containers=self.LABELED)
+        assert (result.returncode, result.stdout.splitlines()) == (1, ["/mon", "/q"])
+        assert "No such container: gone" in result.stderr
+
+    def test_stop_by_id_and_a_missing_one_fails(self, tmp_path):
+        result, _, _ = call(
+            tmp_path, f"docker stop -t 35 {container_id('mon')} && echo status=$?; "
+            "docker stop gone || echo status=$?; docker stop /mon-ptp; "
+            "docker ps -a --format '{{.Names}} {{.State}}'", containers=self.LABELED)
+        assert result.returncode == 0, result.stderr
+        lines = [line for line in result.stdout.splitlines() if not line.startswith("+ ")]
+        assert lines == ["status=0", "status=1", "mon exited", "mon-ptp exited", "run restarting",
+                         "q exited", "bare created"]
+        assert "No such container: gone" in result.stderr
+
+    def test_a_replacement_and_a_failing_query_as_configured(self, tmp_path):
+        bin_dir = tmp_path / "replace-bin"
+        bin_dir.mkdir()
+        table = tmp_path / "replace-table"
+        table.write_text(table_line(self.LABELED[0]) + "\n")
+        newer = container("mon", project="p", service="monitoring", generation=1)
+        write_docker_stub(bin_dir, bin_dir, containers=table, other="print",
+                          replace_at=[[r"^stop ", 1, [table_line(newer)]],
+                                      [r"^ps -a", 2, []]],
+                          fail_matching=[r"^ps .*name=\^x\$"])
+        docker = str(bin_dir / "docker")
+
+        def run(*args):
+            return subprocess.run([docker, *args], env={"PATH": os.environ["PATH"]},
+                                  capture_output=True, text=True, check=False, timeout=60)
+
+        assert run("ps", "-q", "--no-trunc").stdout.split() == [container_id("mon")]
+        assert run("ps", "-q", "--filter", "name=^x$").returncode == 1
+        assert run("ps", "-q", "--filter", "name=^y$").returncode == 0
+        # Replaced before the stop acts: the old ID names no container now.
+        assert run("stop", container_id("mon")).returncode == 1
+        assert run("ps", "-q", "--no-trunc").stdout.split() == [container_id("mon", 1)]
+        assert container_id("mon", 1) != container_id("mon")
+        # The second `ps -a` (not the first) finds the table emptied.
+        assert run("ps", "-a", "-q").stdout.split() == [container_id("mon", 1)[:12]]
+        assert run("ps", "-a", "-q").stdout.split() == []
 
 
 def _old_deployment(deploy_dir: Path, stack: str | None, container: str = "monitoring-service",
@@ -3693,7 +3801,7 @@ class Refused:
 
 def _table(tmp_path) -> list[tuple[str, str]]:
     """docker's stub's container table now: (name, state) pairs, in order."""
-    return [tuple(line.split()) for line in (tmp_path / CONTAINERS).read_text().splitlines()]
+    return [(row["name"], row["state"]) for row in read_table(tmp_path / CONTAINERS)]
 
 
 class TestOldStack:
@@ -4396,9 +4504,10 @@ class TestRecordsTomlSelfCopy:
         env[RECORDS_CONFIG[driver]] = value
         before = self._snapshot(deploy)
         result, commands, _ = self._run(tmp_path, env, docker_dir, root=root)
+        # (C10) The message names the deployment directory physically resolved.
         self._refused(tmp_path, result, commands, before,
-                      SELF_COPY.format(var=RECORDS_CONFIG[driver], value=value, dir=docker_dir,
-                                       file=name), mv2, meter)
+                      SELF_COPY.format(var=RECORDS_CONFIG[driver], value=value,
+                                       dir=os.path.realpath(deploy), file=name), mv2, meter)
 
     @pytest.mark.parametrize("given", ["direct", "via-dot-dot"])
     @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
@@ -4408,7 +4517,7 @@ class TestRecordsTomlSelfCopy:
                                                                        driver, drivers, kind,
                                                                        root, given):
         # via-dot-dot: the directory given as <a>/missing/../deploy, reached
-        # as it will be; the message names it as given.
+        # as it will be; (C10) the message names it physically resolved.
         deploy = tmp_path / "deploy"
         _old_deployment(deploy, "container")
         place = deploy / f"{driver}.toml"
@@ -4428,7 +4537,7 @@ class TestRecordsTomlSelfCopy:
         result, commands, _ = self._run(tmp_path, _records_env(drivers, mv2, meter), docker_dir,
                                         root=root)
         self._refused(tmp_path, result, commands, before,
-                      NOT_REGULAR.format(dir=docker_dir, driver=driver), mv2, meter)
+                      NOT_REGULAR.format(dir=os.path.realpath(deploy), driver=driver), mv2, meter)
 
     @pytest.mark.parametrize(("drivers", "fault", "broken", "expected"), [
         # The faulty TOML's own driver's port missing: its refusal.
@@ -5313,3 +5422,263 @@ class TestDeployedEnvRead:
         assert reading.refusal == ""
         assert reading.applied == {"A": value, "B": "2"}
         assert elapsed < 10, f"{case}: {elapsed:.1f} s"
+
+
+# ------------ ADR 0019 amendment 5 (C10, E5): one physical deployment directory ----
+
+REALPATH = shutil.which("realpath")
+
+
+def _realpath_without_m(bin_dir: Path) -> str:
+    """Statements putting first on PATH a realpath that refuses -m, as macOS's
+    does (``illegal option -- m``, exit 1), and runs the real one otherwise; each
+    call logged in ``bin_dir/realpath.log``."""
+    bin_dir.mkdir()
+    log = shlex.quote(str(bin_dir / "realpath.log"))
+    (bin_dir / "realpath").write_text(
+        "#!/bin/sh\n"
+        f'echo "realpath $*" >> {log}\n'
+        'for arg in "$@"; do\n'
+        '    case "$arg" in\n'
+        '        --) break ;;\n'
+        '        -m|--canonicalize-missing|-[a-z]*m*)\n'
+        '            echo "realpath: illegal option -- m" >&2\n'
+        '            echo "usage: realpath [-q] [path ...]" >&2\n'
+        '            exit 1 ;;\n'
+        '    esac\n'
+        "done\n"
+        f'exec {shlex.quote(REALPATH)} "$@"\n')
+    (bin_dir / "realpath").chmod(0o755)
+    return f"PATH={shlex.quote(str(bin_dir))}:$PATH; "
+
+
+def _stack_container(name: str, state: str = "running", project: str = "monitoring") -> dict:
+    """The monitoring service container an earlier run's Compose made, its stack
+    the container's."""
+    return container(name, state, project=project, service="monitoring",
+                     env=["MONITORING_PTP_STACK=container"])
+
+
+@dataclass
+class Layout:
+    """A MONITORING_DOCKER_DIR as given (``given``), the directory it physically is
+    (``physical``, absent or holding an earlier deployment), the working directory
+    of the run (``cwd``, a path as the shell is given it, maybe through a link),
+    the other directories that must stay byte for byte (``kept``: their trees),
+    those that must never be made (``absent``), the old container the physical
+    .env names (``stopped``, None when there is no .env there) and the run's
+    extra environment."""
+
+    given: str
+    physical: Path
+    cwd: str | None = None
+    kept: dict = None
+    absent: tuple = ()
+    stopped: str | None = None
+    env: dict = None
+
+
+# Every case's containers: the physical .env's (mon-phys) and the lexical one's
+# (mon-lex), both running the container's stack.
+LAYOUT_TABLE = [_stack_container("mon-phys"), _stack_container("mon-lex")]
+LAYOUTS = ["link-dot-dot", "link-missing-suffix", "missing-dot-dot-existing", "directory-link",
+           "relative", "relative-through-a-linked-cwd-missing", "relative-cdpath", "space",
+           "trailing-newline"]
+# The absolute values no directory answers yet (`[ -d ]` false): without
+# realpath -m, taken as given.
+GIVEN_WITHOUT_M = ("link-missing-suffix", "missing-dot-dot-existing")
+
+
+def _files(directory: Path) -> dict[str, bytes]:
+    """``directory``'s regular files (not links) and their contents."""
+    return {entry.name: entry.read_bytes() for entry in sorted(directory.iterdir())
+            if entry.is_file() and not entry.is_symlink()}
+
+
+def _layout(tmp_path: Path, case: str) -> Layout:
+    lexical, physical = tmp_path / "lex", tmp_path / "phys"
+    if case in ("link-dot-dot", "space"):
+        # <lex>/<link> -> <phys>/sub: <link>/.. is <phys>, read physically,
+        # <lex> lexically; both hold a deployment.
+        _old_deployment(lexical, "container", container="mon-lex")
+        _old_deployment(physical, "container", container="mon-phys")
+        (physical / "sub").mkdir()
+        link = lexical / ("my link" if case == "space" else "link")
+        link.symlink_to(physical / "sub")
+        return Layout(f"{link}/..", physical, kept={lexical: _tree(lexical)}, stopped="mon-phys")
+    if case == "link-missing-suffix":
+        lexical.mkdir()
+        physical.mkdir()
+        (lexical / "link").symlink_to(physical)
+        return Layout(f"{lexical}/link/new", physical / "new")
+    if case == "missing-dot-dot-existing":
+        lexical.mkdir()
+        _old_deployment(lexical / "existing", "container", container="mon-phys")
+        return Layout(f"{lexical}/missing/../existing", lexical / "existing",
+                      absent=(lexical / "missing",), stopped="mon-phys")
+    if case == "directory-link":
+        lexical.mkdir()
+        _old_deployment(physical, "container", container="mon-phys")
+        (lexical / "link").symlink_to(physical)
+        return Layout(f"{lexical}/link", physical, stopped="mon-phys")
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / "work-link").symlink_to(work)
+    cwd = str(tmp_path / "work-link")
+    if case == "relative":
+        _old_deployment(work / "rel" / "dep", "container", container="mon-phys")
+        return Layout("rel/dep", work / "rel" / "dep", cwd=cwd, stopped="mon-phys")
+    if case == "relative-through-a-linked-cwd-missing":
+        return Layout("rel/new", work / "rel" / "new", cwd=cwd)
+    if case == "relative-cdpath":
+        # CDPATH names a directory holding another "dep": never that one.
+        other = tmp_path / "other"
+        _old_deployment(other / "dep", "container", container="mon-lex")
+        _old_deployment(work / "dep", "container", container="mon-phys")
+        return Layout("dep", work / "dep", cwd=cwd, kept={other / "dep": _tree(other / "dep")},
+                      stopped="mon-phys", env={"CDPATH": str(other)})
+    assert case == "trailing-newline"
+    # <lex>/dep\n is the directory; <lex>/dep, without the newline, another.
+    lexical.mkdir()
+    _old_deployment(lexical / "dep", "container", container="mon-lex")
+    _old_deployment(lexical / "dep\n", "container", container="mon-phys")
+    return Layout(f"{lexical}/dep\n", lexical / "dep\n",
+                  kept={lexical / "dep": _tree(lexical / "dep")}, stopped="mon-phys")
+
+
+class TestPhysicalDeployDir:
+    """MONITORING_DOCKER_DIR is resolved once, physically, before any check (C10, E5).
+
+    Links resolved before ``..`` (as ``realpath -m``), a relative value made
+    absolute from the working directory (physically): that one path is where
+    the old .env is read, every file written, every Compose ``-f`` and every
+    message points. Without ``realpath -m`` (macOS): an existing directory
+    resolved by ``cd -P``/``pwd -P`` (CDPATH ignored), a missing one taken as
+    given, a relative one made absolute from ``pwd -P`` (no ``//`` from
+    ``/``). A final newline of the value is kept.
+    """
+
+    PTP = ("docker-compose.yml", PTP_FILE)
+
+    @staticmethod
+    def _stop(name: str) -> str:
+        return f"docker stop -t {STOP_S} {name} [DRIVERS=ppk2]"
+
+    def _main(self, tmp_path, layout: Layout, fallback: bool):
+        prelude = _probe_docker(tmp_path, layout.physical)
+        if fallback:
+            prelude += _realpath_without_m(tmp_path / "no-m-bin")
+        if layout.cwd is not None:
+            prelude += f"cd {shlex.quote(layout.cwd)}; "
+        return call(tmp_path, prelude + "main --ptp ptp-container",
+                    {"MONITORING_DOCKER_DIR": layout.given, **(layout.env or {})},
+                    containers=LAYOUT_TABLE)
+
+    # Without realpath -m, a missing absolute directory is taken as given (the
+    # next test), '..' over a missing one included.
+    @pytest.mark.parametrize(("case", "fallback"), [
+        (case, fallback) for case in LAYOUTS for fallback in (False, True)
+        if not (fallback and case in GIVEN_WITHOUT_M)],
+        ids=[f"{case}-{'no-realpath-m' if fallback else 'realpath-m'}" for case in LAYOUTS
+             for fallback in (False, True) if not (fallback and case in GIVEN_WITHOUT_M)])
+    def test_every_read_write_and_compose_file_is_the_physical_directory(self, tmp_path, case,
+                                                                          fallback):
+        layout = _layout(tmp_path, case)
+        result, commands, src = self._main(tmp_path, layout, fallback)
+        assert result.returncode == 0, result.stdout + result.stderr
+        physical = layout.physical
+        if fallback:
+            # The control: realpath -m was tried, and refused.
+            assert (tmp_path / "no-m-bin" / "realpath.log").read_text().startswith("realpath -m ")
+        if case != "trailing-newline":
+            # (A newline in the path splits the trace lines: the tree shows it.)
+            assert commands == _deploy(tmp_path, src, physical, files=self.PTP,
+                                       stop=self._stop(layout.stopped) if layout.stopped else None)
+            assert f"[INFO] Installing the deployment compose file into {physical}..." in (
+                result.stdout.splitlines())
+            assert _down_hints(result.stdout) == [
+                ["[INFO]", "docker", "compose", "-p", "monitoring", "-f",
+                 f"{physical}/docker-compose.yml", "-f", f"{physical}/{PTP_FILE}", "down"]]
+        tree = _files(physical)
+        assert tree["docker-compose.yml"] == stand_in("docker-compose.deploy.yml").encode()
+        assert tree[PTP_FILE] == stand_in(PTP_FILE).encode()
+        assert _env_file(physical)["MONITORING_PTP_STACK"] == "ptp-container"
+        assert _files(tmp_path / "at-up") == tree
+        for directory, before in (layout.kept or {}).items():
+            assert _tree(directory) == before, directory
+        for directory in layout.absent:
+            assert not os.path.lexists(directory), directory
+        # The old .env read is the physical one's: its container stopped, the
+        # lexical one's left running.
+        assert _table(tmp_path) == [
+            ("mon-phys", "exited" if layout.stopped == "mon-phys" else "running"),
+            ("mon-lex", "running")]
+
+    def test_without_realpath_m_a_missing_directory_is_taken_as_given(self, tmp_path):
+        layout = _layout(tmp_path, "link-missing-suffix")
+        result, commands, src = self._main(tmp_path, layout, True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert commands == _deploy(tmp_path, src, layout.given, files=self.PTP)
+        assert _tree(layout.physical)["docker-compose.yml"] == (
+            stand_in("docker-compose.deploy.yml").encode())
+
+    # ---- the resolution itself (sourced: nothing written)
+
+    @staticmethod
+    def _resolved(tmp_path, given: str, cwd: str, fallback: bool, env=None) -> str:
+        prelude = _realpath_without_m(tmp_path / "no-m-bin") if fallback else ""
+        result, _, _ = call(
+            tmp_path, prelude + f"cd {shlex.quote(cwd)}; DEPLOY_DIR={shlex.quote(given)}; "
+            "resolve_deploy_dir; printf '<%s>' \"$DEPLOY_DIR\"", env)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith("<") and result.stdout.endswith(">"), result.stdout
+        return result.stdout[1:-1]
+
+    @pytest.mark.parametrize("fallback", [False, True], ids=["realpath-m", "no-realpath-m"])
+    def test_a_missing_relative_value_from_the_root_has_one_slash(self, tmp_path, fallback):
+        name = f"monitoring-test-absent-{os.getpid()}-{tmp_path.name}"
+        assert not os.path.lexists(f"/{name}")
+        assert self._resolved(tmp_path, name, "/", fallback) == f"/{name}"
+
+    @pytest.mark.parametrize("exists", [True, False], ids=["existing", "missing"])
+    @pytest.mark.parametrize("fallback", [False, True], ids=["realpath-m", "no-realpath-m"])
+    def test_an_option_like_relative_value_is_a_directory(self, tmp_path, fallback, exists):
+        work = tmp_path / "work"
+        (work / "--help" if exists else work).mkdir(parents=True)
+        (tmp_path / "work-link").symlink_to(work)
+        assert self._resolved(tmp_path, "--help", str(tmp_path / "work-link"),
+                              fallback) == f"{work}/--help"
+
+    @pytest.mark.parametrize("fallback", [False, True], ids=["realpath-m", "no-realpath-m"])
+    def test_cdpath_is_ignored(self, tmp_path, fallback):
+        work, other = tmp_path / "work", tmp_path / "other"
+        (work / "dep").mkdir(parents=True)
+        (other / "dep").mkdir(parents=True)
+        assert self._resolved(tmp_path, "dep", str(work), fallback,
+                              {"CDPATH": str(other)}) == f"{work}/dep"
+
+    @pytest.mark.parametrize("exists", [True, False], ids=["existing", "missing"])
+    @pytest.mark.parametrize("fallback", [False, True], ids=["realpath-m", "no-realpath-m"])
+    def test_a_final_newline_is_kept(self, tmp_path, fallback, exists):
+        (tmp_path / "dep").mkdir()
+        if exists:
+            (tmp_path / "dep\n").mkdir()
+        assert self._resolved(tmp_path, "dep\n", str(tmp_path), fallback) == f"{tmp_path}/dep\n"
+
+    def test_the_records_toml_check_uses_the_same_path(self, tmp_path, mv2):
+        # (C10) The TOML self-copy check compares with the one resolved path:
+        # a TOML in <lex>/dep, beside the deployment <lex>/dep\n, is no file
+        # the deployment writes (a second resolution dropping the newline
+        # would read it as one).
+        lexical = tmp_path / "lex"
+        (lexical / "dep").mkdir(parents=True)
+        decoy = lexical / "dep" / "docker-compose.yml"
+        decoy.write_bytes(mv2.content)
+        deploy = lexical / "dep\n"
+        result, _, _ = call(tmp_path, _probe_docker(tmp_path, deploy) + "main",
+                            {**mv2.env("adecwatts"), "ADECWATTS_CONFIG": str(decoy),
+                             "MONITORING_DOCKER_DIR": str(deploy)})
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _errors(result.stderr) == []
+        assert (deploy / "adecwatts.toml").read_bytes() == mv2.content
+        assert decoy.read_bytes() == mv2.content
