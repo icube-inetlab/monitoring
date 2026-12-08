@@ -416,6 +416,29 @@ require_root() {
     fi
 }
 
+# Refuse, before any change, a manifest or TOML this run writes in DEPLOY_DIR
+# that exists and is not a regular file, or is a link: cp would write into
+# it, or through it (ADR 0019, amendment 5; the .env: check_deployed_env).
+check_deploy_outputs() {
+    local name driver
+    local -a names=()
+    if [ "${PTP_ONLY}" != "1" ]; then
+        names+=(docker-compose.yml)
+        for driver in "${RECORDS_DRIVERS[@]}"; do
+            [ -n "${RECORDS_OVERRIDE[${driver}]:-}" ] || continue
+            names+=("${RECORDS_OVERRIDE[${driver}]}" "${driver}.toml")
+        done
+    fi
+    [ "${PTP_STACK}" != "ptp-container" ] || names+=("${PTP_COMPOSE}")
+    for name in "${names[@]}"; do
+        if [ -L "${DEPLOY_DIR}/${name}" ] \
+                || { [ -e "${DEPLOY_DIR}/${name}" ] && [ ! -f "${DEPLOY_DIR}/${name}" ]; }; then
+            err "${DEPLOY_DIR}/${name} exists and is not a regular file: remove it first."
+            exit 1
+        fi
+    done
+}
+
 # Ask where the PPS/PTP stack runs, if neither --ptp nor PTP_STACK said.
 choose_ptp_stack() {
     if [ -z "${PTP_STACK}" ]; then
@@ -867,10 +890,15 @@ compose_value() {
 # Read, before any change, the .env of the deployment in place (OLD_ENV=1):
 # the stack and container it records, as Compose applies them (OLD_STACK,
 # OLD_CONTAINER; empty when unset), the one read this run takes them from.
-# Refuse one that cannot be read, that Compose refuses, or whose stack,
-# container or project Compose would replace a '$' in (ADR 0019, amendment 5).
+# Refuse one that is not a regular file (a link included), that cannot be
+# read, that Compose refuses, or whose stack, container or project Compose
+# would replace a '$' in (ADR 0019, amendment 5).
 check_deployed_env() {
     local env="${DEPLOY_DIR}/.env" text
+    if [ -L "${env}" ] || { [ -e "${env}" ] && [ ! -f "${env}" ]; }; then
+        err "${env} exists and is not a regular file: remove it first."
+        exit 1
+    fi
     [ -f "${env}" ] || return 0
     if ! text="$(env_file_text "${env}")"; then
         err "Cannot read ${env}."
@@ -1000,6 +1028,7 @@ main() {
     log "Starting Docker-only installation of the monitoring service."
 
     choose_ptp_stack
+    check_deploy_outputs
     check_ptp_stack
     # Compose reads the stack from the environment before the .env: the
     # validated one, never an inherited MONITORING_PTP_STACK.

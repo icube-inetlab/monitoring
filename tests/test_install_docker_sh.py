@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import time
@@ -5682,3 +5683,171 @@ class TestPhysicalDeployDir:
         assert _errors(result.stderr) == []
         assert (deploy / "adecwatts.toml").read_bytes() == mv2.content
         assert decoy.read_bytes() == mv2.content
+
+
+# ---------- ADR 0019 amendment 5 (C11, E4): non-regular deployment files refused ----
+
+# The read-only calls a run may make before a refusal: the units' state, docker's
+# version and queries. Anything else is a change.
+READ_ONLY_CALLS = (["systemctl", "is-active"], ["systemctl", "is-enabled"], ["docker", "--version"],
+                   ["docker", "compose", "version"], ["docker", "ps"], ["docker", "inspect"],
+                   ["docker", "container", "inspect"], ["docker", "container", "ls"],
+                   ["docker", "info"])
+
+
+def _acted(tmp_path) -> list[str]:
+    """The stubbed calls that are no read-only query: a build, a pull, a clone, a
+    temporary directory, a unit change, a stop, an ``up``..."""
+    return [command for command in stub_calls(tmp_path)
+            if not any(command.split()[:len(prefix)] == prefix for prefix in READ_ONLY_CALLS)]
+
+
+def _kinds(directory: Path) -> dict[str, bytes | str]:
+    """``directory``'s entries: a regular file's content, else its kind, never opened."""
+    kinds = {}
+    for entry in sorted(directory.iterdir()):
+        mode = os.lstat(entry).st_mode
+        kinds[entry.name] = (entry.read_bytes() if stat.S_ISREG(mode) else
+                             "link" if stat.S_ISLNK(mode) else
+                             "directory" if stat.S_ISDIR(mode) else
+                             "fifo" if stat.S_ISFIFO(mode) else
+                             "socket" if stat.S_ISSOCK(mode) else "other")
+    return kinds
+
+
+def _make_entry(place: Path, kind: str, tmp_path: Path) -> None:
+    """A ``kind`` of entry at ``place``: no regular file there."""
+    if kind == "directory":
+        place.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(place)
+    elif kind == "socket":
+        # Bound from its directory: a socket path is limited to 108 bytes.
+        here = os.getcwd()
+        server = socket.socket(socket.AF_UNIX)
+        try:
+            os.chdir(place.parent)
+            server.bind(place.name)
+        finally:
+            os.chdir(here)
+            server.close()
+    elif kind == "link-to-a-file":
+        target = tmp_path / f"target-of-{place.name}"
+        target.write_text("# a regular file elsewhere\n")
+        place.symlink_to(target)
+    else:
+        assert kind == "dangling-link"
+        place.symlink_to(tmp_path / f"gone-{place.name}")
+
+
+ENTRY_KINDS = ["directory", "fifo", "socket", "link-to-a-file", "dangling-link"]
+# (args, DRIVERS or None, the files the run writes, some it does not)
+OUTPUT_RUNS = {
+    "container": ([], None, ["docker-compose.yml", ".env"],
+                  [PTP_FILE, MV2_ALONE, MV2_BESIDE, "adecwatts.toml", MCP39F_ALONE]),
+    "ptp-container": (["--ptp", "ptp-container"], None, ["docker-compose.yml", ".env", PTP_FILE],
+                      [MV2_ALONE, "mcp39f.toml"]),
+    "ptp-only": (["--ptp-only"], None, [".env", PTP_FILE],
+                 ["docker-compose.yml", MV2_BESIDE, "adecwatts.toml"]),
+    "mv2-alone": ([], "adecwatts", ["docker-compose.yml", ".env", MV2_ALONE, "adecwatts.toml"],
+                  [MV2_BESIDE, PTP_FILE, "mcp39f.toml", MCP39F_ALONE]),
+    "mv2-beside": ([], "ppk2,adecwatts",
+                   ["docker-compose.yml", ".env", MV2_BESIDE, "adecwatts.toml"],
+                   [MV2_ALONE, PTP_FILE]),
+    "mcp39f-alone": ([], "mcp39f", ["docker-compose.yml", ".env", MCP39F_ALONE, "mcp39f.toml"],
+                     [MCP39F_BESIDE, MV2_ALONE, "adecwatts.toml"]),
+    "mcp39f-beside-ptp": (["--ptp", "ptp-container"], "ppk2,mcp39f",
+                          ["docker-compose.yml", ".env", MCP39F_BESIDE, "mcp39f.toml", PTP_FILE],
+                          [MCP39F_ALONE]),
+    "both-alone": ([], "adecwatts,mcp39f",
+                   ["docker-compose.yml", ".env", MV2_ALONE, "adecwatts.toml", MCP39F_ALONE,
+                    "mcp39f.toml"], [MV2_BESIDE, MCP39F_BESIDE, PTP_FILE]),
+}
+OUTPUT_CASES = [(run, name, kind) for run, (_, _, written, _) in OUTPUT_RUNS.items()
+                for name in written for kind in ENTRY_KINDS]
+UNUSED_CASES = [(run, name, kind) for run, (_, _, _, unused) in OUTPUT_RUNS.items()
+                for name in unused for kind in ("directory", "dangling-link")]
+
+
+class TestNonRegularOutputs:
+    """Every file a run writes in the deployment directory is absent or a regular file (C11, E4).
+
+    The .env, the manifest (not with --ptp-only), each selected records
+    driver's override (as deployed) and TOML copy, the PTP container's file
+    with ptp-container: a directory, a FIFO, a socket or a link (to a file or
+    dangling) there is refused before any change, ``[ERROR] <dir>/<name> exists
+    and is not a regular file: remove it first.``, exit 1; the files this run
+    does not write are not checked.
+    """
+
+    def _setup(self, tmp_path, name: str, kind: str):
+        """A deployment in place (manifest, .env of the container's stack), its
+        container running; ``name`` replaced by a ``kind``."""
+        deploy = tmp_path / "deploy"
+        deploy.mkdir()
+        for regular, text in (("docker-compose.yml", "# the earlier manifest\n"),
+                              (".env", f"{ENV_COMMENT}\nCOMPOSE_PROJECT_NAME=monitoring\n"
+                                       "MONITORING_PTP_STACK=container\n")):
+            if regular != name:
+                (deploy / regular).write_text(text)
+        _make_entry(deploy / name, kind, tmp_path)
+        return deploy
+
+    def _run(self, tmp_path, run: str, mv2, meter):
+        args, drivers, _, _ = OUTPUT_RUNS[run]
+        env = {"MONITORING_DOCKER_DIR": str(tmp_path / "deploy"),
+               **(_records_env(drivers, mv2, meter) if drivers else {})}
+        return call(tmp_path, _probe_docker(tmp_path, tmp_path / "deploy")
+                    + f"main {shlex.join(args)}", env,
+                    containers=[_stack_container("monitoring-service")])
+
+    @pytest.mark.parametrize(("run", "name", "kind"), OUTPUT_CASES,
+                             ids=[f"{r}-{n}-{k}" for r, n, k in OUTPUT_CASES])
+    def test_a_file_the_run_writes_that_is_no_regular_file_is_refused(self, tmp_path, mv2, meter,
+                                                                       run, name, kind):
+        deploy = self._setup(tmp_path, name, kind)
+        before = _kinds(deploy)
+        result, commands, _ = self._run(tmp_path, run, mv2, meter)
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert _errors(result.stderr) == [
+            f"[ERROR] {deploy}/{name} exists and is not a regular file: remove it first."]
+        assert _acted(tmp_path) == [] and commands == [], stub_calls(tmp_path)
+        assert _kinds(deploy) == before
+        assert not (tmp_path / "at-up").exists()
+        assert _table(tmp_path) == [("monitoring-service", "running")]
+        assert mv2.toml.read_bytes() == mv2.content and meter.toml.read_bytes() == meter.content
+
+    @pytest.mark.parametrize(("run", "name", "kind"), UNUSED_CASES,
+                             ids=[f"{r}-{n}-{k}" for r, n, k in UNUSED_CASES])
+    def test_a_name_the_run_does_not_write_is_left_alone(self, tmp_path, mv2, meter, run, name,
+                                                         kind):
+        deploy = self._setup(tmp_path, name, kind)
+        result, commands, _ = self._run(tmp_path, run, mv2, meter)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _errors(result.stderr) == []
+        assert [c for c in commands if f" {UP} " in f" {c} "], commands
+        assert _kinds(deploy)[name] == {"directory": "directory"}.get(kind, "link")
+        written = OUTPUT_RUNS[run][2]
+        assert {n: k for n, k in _kinds(deploy).items() if n in written} == {
+            n: _kinds(tmp_path / "at-up")[n] for n in written}
+        assert all(isinstance(_kinds(deploy)[n], bytes) for n in written)
+
+    @pytest.mark.parametrize("name", ["docker-compose.yml", ".env"])
+    def test_the_refusal_names_the_physical_directory(self, tmp_path, name):
+        # (C10, C11) MONITORING_DOCKER_DIR given as <lex>/link/.. (the link to
+        # <phys>/sub): the line names <phys>, where the run would write, not
+        # the value as given nor <lex>.
+        lexical, physical = tmp_path / "lex", tmp_path / "phys"
+        (physical / "sub").mkdir(parents=True)
+        lexical.mkdir()
+        (lexical / "link").symlink_to(physical / "sub")
+        (physical / name).mkdir()
+        before = _kinds(physical)
+        result, commands, _ = call(tmp_path, _probe_docker(tmp_path, physical) + "main",
+                                   {"MONITORING_DOCKER_DIR": f"{lexical}/link/.."})
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert _errors(result.stderr) == [
+            f"[ERROR] {physical}/{name} exists and is not a regular file: remove it first."]
+        assert _acted(tmp_path) == [] and commands == [], stub_calls(tmp_path)
+        assert _kinds(physical) == before
+        assert _kinds(lexical) == {"link": "link"}
