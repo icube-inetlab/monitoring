@@ -4935,7 +4935,7 @@ GRAMMAR = [
     ("export-nbsp-is-a-name", f"export{NBSP}A=1\n", {"A": None}),
     ("export-nel-is-a-name", f"export{NEL}A=1\n", {"A": None}),
     ("export-glued-is-a-name", "exportA=1\n", {"A": None}),
-    # (test-hardener, revision 4) export then a VT, NEL or NBSP and nothing
+    # (test-hardener) export then a VT, NEL or NBSP and nothing
     # else: the bare name ``export``, accepted, as Compose does.
     ("export-vt-alone", "export\v\nA=1\n", {"A": "1", "export": None}),
     ("export-nel-alone", f"export{NEL}\nA=1\n", {"A": "1", "export": None}),
@@ -5548,7 +5548,7 @@ class TestDeployedEnvRead:
         # texts takes tens of seconds.
         assert elapsed < 10, f"{case}: {elapsed:.1f} s"
 
-    # (test-hardener, revision 4) Rule 8's other shapes, the value itself read
+    # (test-hardener) C8 rule 8's other shapes, the value itself read
     # and applied (compose_value included): the same bound.
     @pytest.mark.parametrize(("case", "text", "value"), [
         ("long-unquoted", "A=" + "x" * 240000 + " #c\nB=2\n", "x" * 240000),

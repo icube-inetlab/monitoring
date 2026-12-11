@@ -2893,7 +2893,7 @@ WALK_LINKS = {
     "files/loop-a": "loop-b", "files/loop-b": "loop-a", "files/self": "self",
     "files/lt": "{t}/opt/lt",          # a loop through the tree
     "opt/lt": "{t}/files/lt",
-    # Newlines, bytes of names and targets (revision 2, R2-1): a target
+    # Newlines, bytes of names and targets (ADR 0019 amendment 5, C15): a target
     # ending with one, a target holding one, and their outside twins.
     "files/sub\n": "{t}/opt",
     "files/nl-end": "sub\n",
@@ -2929,9 +2929,9 @@ class TestPathThrough:
     at a time (absolute or relative targets, chains), each directory or link
     reached compared with TREE resolved, on a component boundary. ``..`` is a
     step too (``<tree>/../x`` goes through the tree). Names and link targets
-    are walked byte for byte, a newline included (revision 2, R2-1). A link
+    are walked byte for byte, a newline included (C15). A link
     loop (over 40 links followed) is not refused when it never reaches the
-    tree (R2-2). Its status only: no output, no exit.
+    tree (C15). Its status only: no output, no exit.
     """
 
     @pytest.fixture(autouse=True)
@@ -3324,7 +3324,7 @@ def _bash_quoted(value: str) -> str:
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 class TestKeptRecordsConfigs:
     """With an archive and the TCP unit, a kept records driver's TOML line through the install
-    tree is refused before any change (ADR 0019 amendment 5, E6; revision 2, R2-3).
+    tree is refused before any change (ADR 0019 amendment 5, C16, E6).
 
     install_tcp_service keeps, for each records driver whose variable is not
     given, the last ``MONITORING_<DRIVER>_CONFIG=`` line of the unit's
