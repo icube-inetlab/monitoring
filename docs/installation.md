@@ -59,7 +59,9 @@ removes its temporary files when it ends); of two commands, run the second
 only once the first succeeded. Cancel or Esc goes back one step; on the
 target and PPS/PTP menus it changes no answer, and on a message box it is
 the same as OK.
-`--dry-run` probes and asks, prints the command, and changes nothing.
+`--dry-run` probes and asks, prints the command, and changes nothing: without
+whiptail it stops and names the package, where a real run as root offers to
+install it (ADR 0019, amendment 5).
 
 On Docker, `host` is offered when the host's three PPS/PTP units are active,
 or when `install.sh` can install them: no container runs the stack (stop it
@@ -81,17 +83,28 @@ deployment in place records in its `.env` (names, endpoints; its MV2 and
 MCP39F ports are preselected), and Keep passes them all: a deployment bound to 127.0.0.1 stays
 there. A recorded value the wizard cannot pass as is (quoted, for instance)
 is marked, and Keep waits until Change replaces it (ADR 0019, amendment 3).
+The `.env` is read as Compose reads it (a quoted value may span lines). From
+a `.env` that `install-docker.sh` would refuse (one Compose refuses, or a `$`
+in its recorded stack, container or project) the wizard reads no setting:
+the screen names the line, and Keep waits for a Change (fix or remove the
+file, or choose another directory). A recorded MV2 or MCP39F port or PPS/PTP
+stack that Compose would read otherwise than written (quoted, a comment, a
+`$`) is named on its Docker menu, whose first item, `(replace)`, waits for a
+real choice (ADR 0019, amendment 5).
 The names follow Docker's and Compose's rules (a Compose project: lowercase
 letters, digits, `_` and `-`; an image name may carry a `:tag`; a container
 name has two characters at least), an endpoint's host does not start with
 `-`, and a deployment directory typed under Change has no `.` or `..`
-component.
+component and does not consist only of slashes (`/`, `//`...).
 `MONITORING_DOCKER_DIR` given to the wizard names the deployment directory it
 reads; when it is not `/opt/monitoring-docker`, Keep passes the six settings.
 On Docker, a TOML screen refuses the deployment's copy of any selected
 driver's TOML, which the install replaces. On bare metal, the TCP unit's TOML
-cannot end with a space or a tab, nor, with an archive, lie inside
-`/opt/monitoring`, which the install replaces; `install.sh` refuses both too.
+cannot hold a newline or a backslash, end with a space or a tab, nor, with an
+archive, be reached through `/opt/monitoring` at any step (a link there,
+wherever it points, or one elsewhere leading into it), which the install
+replaces; `install.sh` refuses them too, and the wizard names the first rule
+broken in `install.sh`'s order (ADR 0019, amendment 5).
 
 For the MV2, choose **Use existing TOML** or **Save example TOML**. The latter
 copies `adecwatts/examples/adecwatts.example.toml` from the bundled source to
@@ -268,10 +281,15 @@ sudo DRIVERS=adecwatts MONITORING_ADECWATTS_CONFIG=/path/to/bench.toml ./install
 ```
 
 The TOML must be a readable file (a relative path is taken from the current
-directory); the variable is refused without `--tcp-service` or without
-`adecwatts` in `DRIVERS`. A later `--tcp-service` install without the
-variable keeps the line already there; set but empty
-(`MONITORING_ADECWATTS_CONFIG=`), it removes it.
+directory); the variable is refused without `--tcp-service`, and a non-empty
+one without `adecwatts` in `DRIVERS`. A later `--tcp-service` install without
+the variable keeps the line already there; set but empty
+(`MONITORING_ADECWATTS_CONFIG=`), it removes it, whatever `DRIVERS` holds.
+With an archive, the line kept for each records driver whose variable is not
+given, whatever `DRIVERS` holds, is refused before any change when its path
+goes through `/opt/monitoring` or is relative, or when it has a leading or
+trailing space or tab, a CR, a backslash or an opening quote: give that
+variable a TOML outside the tree, or set it empty (ADR 0019, amendment 5).
 
 ### MCP39F511N
 
@@ -309,7 +327,10 @@ systemd unit `monitoring-service` (ADR 0019), its endpoints
 install, with the records drivers' TOML lines ([Drivers](#drivers),
 [MCP39F511N](#mcp39f511n)). A TOML path ending with a space or a tab is
 refused (systemd would strip it from that file), and so is, with an archive,
-a TOML inside `/opt/monitoring`, which the archive install replaces. Managing and
+a TOML reached through `/opt/monitoring` at any step (the file there, a link
+there wherever it points, or a link elsewhere that leads into it), which the
+archive install replaces, whether given or kept from an earlier install
+([Drivers](#drivers)). Managing and
 removing it:
 [services/README.md](../services/README.md#the-tcp-service-on-the-host-monitoring-serviceservice).
 
@@ -325,6 +346,9 @@ checked out, at the commit the project pins (committed files only;
   `unzip`, which the scripts install if missing.
 - An existing `/opt/monitoring` keeps its `.venv`, `.python` and `bin/`, and
   its code is replaced; a git checkout there is refused.
+- With `--tcp-service`, a records driver's TOML whose path goes through
+  `/opt/monitoring`, given or kept in `/etc/default/monitoring-service`, is
+  refused before any change ([above](#the-tcp-service-unit)).
 - A `.venv` that another user cannot run (made by an earlier `install.sh`, its
   CPython under `/root`) is recreated.
 - `ARCHIVE_VERSION` in the installed tree names each commit.

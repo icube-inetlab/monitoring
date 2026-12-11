@@ -73,6 +73,39 @@ MONITORING_CONTROL_ADDR=127.0.0.1:9100 MONITORING_DATA_ADDR=127.0.0.1:9101
 ./install-docker.sh` (one container at a time can own the PPS/PTP stack and the
 device).
 
+Before it fetches the source or builds the image, `install-docker.sh` checks
+the deployment in place and its neighbors (ADR 0019, amendment 5): the first
+three checks below before any change, the container checks once Docker and
+Compose are available (Docker installed first when it is missing).
+
+- `MONITORING_DOCKER_DIR` is resolved once, physically (links before `..`, a
+  relative path from the working directory): the files are written where
+  Compose reads them.
+- The `.env` there is read as Compose reads it, but for the edge cases the
+  ADR lists; an unreadable one is refused, and so, naming the line, is one
+  Compose refuses or one whose recorded stack, container or project holds a
+  `$` outside single quotes (a comment included).
+- Each file the run writes there (the `.env`, the manifest, a records
+  driver's override and `<driver>.toml`, the PTP container's manifest) must
+  be absent or a regular file, not a link.
+- A container name the deployment needs (`MONITORING_CONTAINER`, and its
+  `-ptp` name with `ptp-container`; with `--ptp-only`, the `-ptp` name only)
+  that is held by a container other than a
+  service container of its Compose project (another project's, one outside
+  Compose, a one-off of `docker compose run`) is refused.
+- Renaming the Compose project in place is refused while the project the
+  `.env` records (`monitoring` when it records none) still has containers:
+  take it down first (`docker compose -p <old> down --remove-orphans`), or
+  keep `MONITORING_PROJECT=<old>`. So is a project new to the directory when
+  any container, in any state and wherever it was created, carries its
+  project label: its `up --remove-orphans` would recreate or remove them.
+- With `container` or `ptp-container`, a running, restarting or paused
+  container outside the project deployed (another project's, or one without
+  a project) that runs a PPS/PTP stack (the environment entry
+  `MONITORING_ROLE=ptp`, or the `monitoring` service with
+  `MONITORING_PTP_STACK=container`) refuses the run, even with
+  `STOP_HOST_PTP=1`: stop it first.
+
 Manage the deployed service afterwards:
 
 ```sh
@@ -241,10 +274,10 @@ from that directory uses both files), and starts both:
   could open the port while the container reads it: keep one reader.
 
 A TOML that is one of the files the deployment writes beside the manifest
-(the manifest, the `.env`, an override, the PTP container's compose file, a
-`<driver>.toml`), or a `<driver>.toml` there that is not a regular file (a
-link included), is refused before any change, for the MCP39F511N's TOML as
-well.
+(the manifest, the `.env`, an override, the PTP container's compose file,
+whatever the stack, a `<driver>.toml`), or a `<driver>.toml` there that is
+not a regular file (a link included), is refused before any change, for the
+MCP39F511N's TOML as well.
 
 One acquisition runs at a time on a node, whatever its driver.
 
@@ -375,9 +408,11 @@ chooses:
   cannot run the stack.
   Recreating the monitoring container alone (an update, the MV2's port after a
   re-enumeration) leaves PTP and the PPS running; its logs:
-  `docker logs -f <container>-ptp`. Moving to it from `container` stops the old
-  container, the one the `.env` in place names (also when the deployment is
-  renamed), before the PTP container starts (never two stacks), and every
+  `docker logs -f <container>-ptp`. Moving to it from `container`
+  (`--ptp-only` included) stops the old container, the one the `.env` in
+  place names (the container name may change within the project), when it is
+  that project's monitoring container and running or restarting, before the
+  PTP container starts, so that two stacks never run at once; and every
   deployment runs `up -d --remove-orphans`, so moving away from it removes the
   PTP container. `--ptp-only` (`PTP_ONLY=1`) deploys the PTP container alone,
   for a bare-metal install whose stack it runs (`install.sh --ptp
