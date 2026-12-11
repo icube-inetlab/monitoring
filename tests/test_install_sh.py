@@ -3298,3 +3298,482 @@ class TestThroughTheInstallTree:
                         earlier=EARLIER_BOTH)
         error = (MV2_UNREADABLE if driver == "adecwatts" else MCP39F_UNREADABLE).format(value)
         TestMcp39fConfig._refused(run, EARLIER_BOTH, error)
+
+
+# ---- ADR 0019 amendment 5 (E6): an archive reinstall refuses a kept TOML line
+# through the install tree. install.sh's lines, {0} the unit's environment
+# file, {1} the variable, {2} the kept value (as the file holds it; bash's
+# ${value@Q} for the second), {3} the install directory as given.
+KEPT_INSIDE = ("[ERROR] {0} keeps {1}={2}, inside {3}, which the archive install replaces: "
+               "give {1} a TOML outside it, or {1}= to remove the line.")
+KEPT_UNWRITTEN = ("[ERROR] {0} keeps {1}={2}, which install.sh does not write that way: "
+                  "give {1} a TOML outside {3}, or {1}= to remove the line.")
+ROOT_REFUSAL = "[ERROR] This script must be run as root (sudo)."
+
+
+def _bash_quoted(value: str) -> str:
+    """``value`` as bash's ``${value@Q}`` shows it (bash itself, not install.sh)."""
+    result = subprocess.run(["bash", "-c", 'printf %s "${V@Q}"'],
+                            env={"PATH": os.environ["PATH"], "V": value},
+                            capture_output=True, text=True, check=True, timeout=10)
+    return result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestKeptRecordsConfigs:
+    """With an archive and the TCP unit, a kept records driver's TOML line through the install
+    tree is refused before any change (ADR 0019 amendment 5, E6; revision 2, R2-3).
+
+    install_tcp_service keeps, for each records driver whose variable is not
+    given, the last ``MONITORING_<DRIVER>_CONFIG=`` line of the unit's
+    environment file; the archive install deletes the tree. Right after the
+    root check, whatever DRIVERS: a non-empty kept value refused when
+    relative (the unit runs in the tree) or reached through the tree
+    (TestPathThrough's walk), with its exact line; a value install.sh never
+    writes (a leading or trailing space or tab, a CR, a leading quote, a
+    backslash) refused with its own line, the value as ``${value@Q}``. A
+    given variable (even empty) lifts it; a safe line stays verbatim; no
+    archive, no unit, no file, no line, an empty value: nothing refused.
+    Before the download and unpack, the tree's deletion, the file's rewrite,
+    any systemctl or apt call. Each test runs a copy of install.sh, every call
+    that would change the host stubbed, the unit's environment file a fixture.
+    """
+
+    @pytest.fixture(autouse=True)
+    def copied_installer(self, tmp_path, monkeypatch):
+        copied = tmp_path / "install.sh"
+        shutil.copyfile(INSTALL_SH, copied)
+        monkeypatch.setitem(globals(), "INSTALL_SH", copied)
+
+    @staticmethod
+    def _layout(t: Path) -> None:
+        """The install tree t/opt (an earlier install's), TOMLs outside it, links."""
+        opt, files, real = t / "opt", t / "files", t / "srv" / "real"
+        for directory in (opt / "sub", files, real, t / "opt-old"):
+            directory.mkdir(parents=True)
+        (opt / "m.toml").write_text(TOML)
+        (opt / "stale.py").write_text("an earlier version's\n")
+        for toml in (files / "m.toml", files / "my bench.toml", files / 'a"b.toml', real / "m.toml",
+                     t / "opt-old" / "m.toml"):
+            toml.write_text(TOML)
+        (opt / "cal").symlink_to(files)        # in the tree, leading out
+        (opt / "x").symlink_to(real)
+        (t / "srv" / "l").symlink_to(opt / "x")  # outside, entering the tree
+        (files / "out").symlink_to(real)       # outside to outside
+
+    @staticmethod
+    def _archive(t: Path, name: str = "m.tar.gz") -> Path:
+        source = t / f"source-{name}"
+        _tree(source / "monitoring")
+        for driver in ("adecwatts", "mcp39f"):
+            (source / "monitoring" / driver).mkdir()
+            (source / "monitoring" / driver / "__init__.py").write_text("# driver\n")
+        return _pack(source, t / name)
+
+    @staticmethod
+    def _line(driver: str, value: str) -> str:
+        return f"{RECORDS_VARS[driver][0]}={value}"
+
+    @staticmethod
+    def _other(driver: str) -> str:
+        return "mcp39f" if driver == "adecwatts" else "adecwatts"
+
+    @staticmethod
+    def _earlier(*lines: str) -> str:
+        return "\n".join([ENV_FILE_COMMENT, "MONITORING_CONTROL_ADDR=0.0.0.0:7000", *lines,
+                          "OTHER_SETTING=1"]) + "\n"
+
+    def _run(self, t: Path, earlier, env=None, *, args=None, archive="m.tar.gz", root=True,
+             **kwargs) -> TcpRun:
+        """install.sh's main with ``--tcp-service --archive <archive>`` (or ``args``), the
+        endpoints and ``env`` (a None value: unset); DRIVERS ppk2 unless given. ``ARCHIVE``
+        in ``args`` or as a value of ``env``: the archive's path or URL."""
+        if archive.startswith("http"):
+            given = archive
+        else:
+            given = str(self._archive(t, archive))
+        args = ["--tcp-service", "--archive", given] if args is None else [
+            arg.replace("ARCHIVE", given) for arg in args]
+        env = {"DRIVERS": "ppk2", **ENDPOINTS, **(env or {})}
+        env = {name: (given if value == "ARCHIVE" else value) for name, value in env.items()
+               if value is not None}
+        return _tcp_main(t, args, env, earlier=earlier, root=root, **kwargs)
+
+    @staticmethod
+    def _refused(run: TcpRun, earlier: str, error: str, links: dict[str, str]) -> None:
+        """Refused with ``error`` alone, exit 1, before any change: no call logged, the
+        file byte for byte (a CR kept: no universal-newline read), the tree, its links and
+        the TOMLs as they were."""
+        assert run.result.returncode == 1, run.result.stdout + run.result.stderr
+        assert run.result.stderr.splitlines() == [error], run.result.stderr
+        assert run.calls == []
+        assert run.env_file.read_bytes() == earlier.encode()
+        assert run.install_dir_now() == run.install_dir_before
+        t = run.env_file.parent.parent
+        assert (t / "opt" / "stale.py").read_text() == "an earlier version's\n"
+        assert not (t / "opt" / "monitor.py").exists()
+        assert _links(t / "opt") | _links(t / "srv") | _links(t / "files") == links
+        assert (t / "opt" / "m.toml").read_text() == TOML
+
+    @staticmethod
+    def _snapshot(t: Path) -> dict[str, str]:
+        return _links(t / "opt") | _links(t / "srv") | _links(t / "files")
+
+    @staticmethod
+    def _kept(run: TcpRun, lines: list[str]) -> None:
+        """Installed from the archive, the file the comment, the endpoints, then ``lines``,
+        byte for byte; nothing on stderr (no file: no grep error either)."""
+        assert TestMcp39fConfig._installed(run) == [*NEW_ENDPOINTS, *lines]
+        assert run.result.stderr == "", run.result.stderr
+        assert run.env_file.read_bytes() == (
+            "\n".join([ENV_FILE_COMMENT, *NEW_ENDPOINTS, *lines]) + "\n").encode()
+        t = run.env_file.parent.parent
+        assert (t / "opt" / "monitor.py").read_text() == "# monitor\n"
+        assert not (t / "opt" / "stale.py").exists()
+
+    INSIDE_VALUES = {
+        "in-the-tree": "{opt}/m.toml", "missing-in-the-tree": "{opt}/gone.toml",
+        "the-tree-itself": "{opt}", "in-tree-link-leading-out": "{opt}/cal/m.toml",
+        "outside-link-entering-it": "{t}/srv/l/m.toml", "dot-dot-over-it": "{opt}/../files/m.toml",
+        "dot-dot-through-a-sub-directory": "{opt}/sub/../../files/m.toml",
+        "quote-inside-in-the-tree": '{opt}/a"b.toml',
+        "single-quote-inside-in-the-tree": "{opt}/a'b.toml",
+        "equals-inside-in-the-tree": "{opt}/a=b.toml", "dot-dot-above-the-root": "/..{opt}/m.toml",
+        "relative": "m.toml", "relative-below": "conf/m.toml", "relative-dot": "./m.toml",
+        "relative-leaving": "../files/m.toml", "relative-tilde": "~/m.toml",
+    }
+    # Values install.sh never writes: refused, not checked, even outside.
+    UNWRITTEN_VALUES = {
+        "leading-space": " {t}/files/m.toml", "leading-tab": "\t{t}/files/m.toml",
+        "trailing-space": "{t}/files/m.toml ", "trailing-tab": "{t}/files/m.toml\t",
+        "trailing-cr": "{t}/files/m.toml\r", "cr-inside": "{t}/files/m\r.toml",
+        "double-quoted": '"{t}/files/my bench.toml"', "single-quoted": "'{t}/files/m.toml'",
+        "double-quoted-in-the-tree": '"{opt}/m.toml"', "backslash": "{t}/files/m\\.toml",
+        "backslash-at-the-end": "{t}/files/m.toml\\", "only-a-space": " ",
+    }
+    SAFE_VALUES = {
+        "outside": "{t}/files/m.toml", "space-inside": "{t}/files/my bench.toml",
+        "quote-inside": '{t}/files/a"b.toml', "outside-to-outside-link": "{t}/files/out/m.toml",
+        "name-extended": "{t}/opt-old/m.toml", "missing-outside": "{t}/files/gone.toml",
+        "empty": "",
+        # Only a LEADING quote is refused (systemd keeps the others literally);
+        # the value is all after the first "=".
+        "single-quote-inside": "{t}/files/a'b.toml", "double-quote-at-the-end": '{t}/files/ab"',
+        "single-quote-at-the-end": "{t}/files/ab'", "equals-inside": "{t}/files/a=b.toml",
+    }
+
+    def _value(self, t: Path, template: str) -> str:
+        return template.format(t=t, opt=t / "opt")
+
+    def _error(self, run: TcpRun, driver: str, value: str, kind: str = "inside") -> str:
+        var = RECORDS_VARS[driver][0]
+        if kind == "inside":
+            return KEPT_INSIDE.format(run.env_file, var, value, run.install_dir)
+        return KEPT_UNWRITTEN.format(run.env_file, var, _bash_quoted(value), run.install_dir)
+
+    @pytest.mark.parametrize("kind", list(INSIDE_VALUES) + list(UNWRITTEN_VALUES))
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_a_kept_line_the_archive_would_break_is_refused(self, tmp_path, driver, kind):
+        # DRIVERS ppk2 only: the line is kept either way. The other driver's
+        # line safe, before or after it.
+        self._layout(tmp_path)
+        unwritten = kind in self.UNWRITTEN_VALUES
+        value = self._value(tmp_path, {**self.INSIDE_VALUES, **self.UNWRITTEN_VALUES}[kind])
+        other = self._line(self._other(driver), f"{tmp_path}/files/m.toml")
+        earlier = self._earlier(*sorted([self._line(driver, value), other]))
+        links = self._snapshot(tmp_path)
+        run = self._run(tmp_path, earlier)
+        self._refused(run, earlier,
+                      self._error(run, driver, value, "unwritten" if unwritten else "inside"), links)
+
+    @pytest.mark.parametrize("drivers", [None, "", "ppk2", "picoscope", "adecwatts", "mcp39f",
+                                         "adecwatts,mcp39f,ppk2"],
+                             ids=["drivers-unset", "drivers-empty", "ppk2", "picoscope",
+                                  "adecwatts", "mcp39f", "all"])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_refused_whatever_drivers(self, tmp_path, driver, drivers):
+        self._layout(tmp_path)
+        value = f"{tmp_path}/opt/cal/m.toml"
+        earlier = self._earlier(self._line(driver, value))
+        links = self._snapshot(tmp_path)
+        run = self._run(tmp_path, earlier, {"DRIVERS": drivers})
+        self._refused(run, earlier, self._error(run, driver, value), links)
+
+    @pytest.mark.parametrize(("args", "env"), [
+        (["--tcp-service", "--archive", "ARCHIVE"], {}),
+        (["--archive=ARCHIVE", "--tcp-service"], {}),
+        (["--tcp-service"], {"ARCHIVE": "ARCHIVE"}),
+        (["--archive", "ARCHIVE"], {"TCP_SERVICE": "1"}),
+        ([], {"TCP_SERVICE": "1", "ARCHIVE": "ARCHIVE"}),
+        (["--tcp-service", "--archive", "ARCHIVE", "--ptp", "container"], {"INSTALL_SERVICES": "1"}),
+    ], ids=["options", "archive-option-equals-first", "archive-variable", "unit-variable",
+            "both-variables", "with-the-services"])
+    @pytest.mark.parametrize("archive", ["m.tar.gz", "m.zip", "https://127.0.0.1:9/m.tar.gz"],
+                             ids=["tar-gz", "zip", "url"])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_refused_however_the_archive_and_the_unit_are_given(self, tmp_path, driver, archive,
+                                                                 args, env):
+        self._layout(tmp_path)
+        value = f"{tmp_path}/srv/l/m.toml"
+        earlier = self._earlier(self._line(driver, value))
+        links = self._snapshot(tmp_path)
+        run = self._run(tmp_path, earlier, env, args=args, archive=archive)
+        self._refused(run, earlier, self._error(run, driver, value), links)
+
+    def test_parse_args_takes_the_equals_form(self, tmp_path):
+        # The control of "archive-option-equals-first" above: --archive=X is
+        # an archive install (installed when the kept line is safe).
+        self._layout(tmp_path)
+        earlier = self._earlier(self._line("mcp39f", f"{tmp_path}/files/m.toml"))
+        run = self._run(tmp_path, earlier, args=["--archive=ARCHIVE", "--tcp-service"])
+        self._kept(run, [self._line("mcp39f", f"{tmp_path}/files/m.toml")])
+
+    @pytest.mark.parametrize("kind", ["inside", "relative", "unwritten"])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_a_non_root_run_gets_the_root_refusal(self, tmp_path, driver, kind):
+        # After the root check: the settings file is root's.
+        self._layout(tmp_path)
+        value = {"inside": f"{tmp_path}/opt/m.toml", "relative": "m.toml",
+                 "unwritten": f"'{tmp_path}/opt/m.toml'"}[kind]
+        earlier = self._earlier(self._line(driver, value))
+        links = self._snapshot(tmp_path)
+        run = self._run(tmp_path, earlier, root=False)
+        self._refused(run, earlier, ROOT_REFUSAL, links)
+
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_the_earlier_checks_come_first(self, tmp_path, driver):
+        # FORCE_EXTRA's and the given variables' refusals, before the root
+        # check, come before it too.
+        self._layout(tmp_path)
+        value = f"{tmp_path}/opt/m.toml"
+        earlier = self._earlier(self._line(driver, value))
+        links = self._snapshot(tmp_path)
+        run = self._run(tmp_path, earlier, {"FORCE_EXTRA": "cm3"})
+        self._refused(run, earlier, FORCE_EXTRA_REFUSAL.format("cm3"), links)
+        other = self._other(driver)
+        missing = f"{tmp_path}/files/missing.toml"
+        run = self._run(tmp_path, earlier, {"DRIVERS": f"ppk2,{other}",
+                                            RECORDS_VARS[other][0]: missing}, archive="m2.tar.gz")
+        unreadable = MV2_UNREADABLE if other == "adecwatts" else MCP39F_UNREADABLE
+        self._refused(run, earlier, unreadable.format(missing), links)
+
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_both_lines_refused_the_mv2_s_named(self, tmp_path, driver):
+        self._layout(tmp_path)
+        lines = [self._line("mcp39f", f"{tmp_path}/opt/m.toml"),
+                 self._line("adecwatts", f"{tmp_path}/opt/cal/m.toml")]
+        earlier = self._earlier(*(lines if driver == "mcp39f" else lines[::-1]))
+        links = self._snapshot(tmp_path)
+        run = self._run(tmp_path, earlier)
+        self._refused(run, earlier, self._error(run, "adecwatts", f"{tmp_path}/opt/cal/m.toml"),
+                      links)
+
+    @pytest.mark.parametrize(("order", "refused"), [
+        (["safe", "bad"], "bad"), (["bad", "safe"], None), (["bad", "bad2"], "bad2"),
+        (["safe", "bad", "safe2"], None), (["bad", "safe", "unwritten"], "unwritten"),
+        (["unwritten", "safe"], None), (["safe", "empty"], None), (["bad", "empty"], None),
+        (["empty", "bad"], "bad"),
+    ], ids=["safe-then-bad", "bad-then-safe", "two-bad", "bad-between-safe",
+            "unwritten-last", "unwritten-first", "empty-last", "bad-then-empty", "empty-then-bad"])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_of_several_lines_the_last_counts(self, tmp_path, driver, order, refused):
+        self._layout(tmp_path)
+        values = {"safe": f"{tmp_path}/files/m.toml", "safe2": f"{tmp_path}/files/out/m.toml",
+                  "bad": f"{tmp_path}/opt/m.toml", "bad2": "relative.toml",
+                  "unwritten": f"{tmp_path}/files/m.toml ", "empty": ""}
+        lines = [self._line(driver, values[name]) for name in order]
+        earlier = self._earlier(lines[0], "MONITORING_DATA_ADDR=0.0.0.0:7001", *lines[1:])
+        links = self._snapshot(tmp_path)
+        run = self._run(tmp_path, earlier)
+        if refused is None:
+            self._kept(run, [lines[-1]])
+        else:
+            kind = "unwritten" if refused == "unwritten" else "inside"
+            self._refused(run, earlier, self._error(run, driver, values[refused], kind), links)
+
+    LOOK_ALIKES = ["{var}_OLD={v}", "{var}S={v}", "X{var}={v}", "#{var}={v}", "# {var}={v}",
+                   "export {var}={v}", " {var}={v}", "\t{var}={v}", "{lower}={v}", "{var} ={v}"]
+    LOOK_ALIKE_IDS = ["old-suffix", "plural", "prefixed", "commented", "commented-with-a-space",
+                      "export", "leading-space", "leading-tab", "lower-case", "space-before-equals"]
+
+    @pytest.mark.parametrize("before", [None, "safe"], ids=["alone", "after-a-safe-line"])
+    @pytest.mark.parametrize("look_alike", LOOK_ALIKES, ids=LOOK_ALIKE_IDS)
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_look_alike_lines_do_not_count(self, tmp_path, driver, look_alike, before):
+        # No kept line (install_tcp_service keeps none of them): nothing to
+        # refuse, the inside value they hold included.
+        self._layout(tmp_path)
+        var = RECORDS_VARS[driver][0]
+        bad = look_alike.format(var=var, lower=var.lower(), v=f"{tmp_path}/opt/m.toml")
+        safe = self._line(driver, f"{tmp_path}/files/m.toml")
+        earlier = self._earlier(*([safe] if before else []), bad)
+        run = self._run(tmp_path, earlier)
+        self._kept(run, [safe] if before else [])
+
+    @pytest.mark.parametrize("kind", list(SAFE_VALUES))
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_a_safe_line_is_kept_verbatim(self, tmp_path, driver, kind):
+        # Both drivers' lines kept, the MV2's first, as install_tcp_service
+        # writes them.
+        self._layout(tmp_path)
+        value = self._value(tmp_path, self.SAFE_VALUES[kind])
+        other = self._line(self._other(driver), f"{tmp_path}/files/out/m.toml")
+        line = self._line(driver, value)
+        run = self._run(tmp_path, self._earlier(line, other))
+        self._kept(run, [line, other] if driver == "adecwatts" else [other, line])
+
+    @pytest.mark.parametrize("given", ["outside", "empty", "relative-outside"])
+    @pytest.mark.parametrize("kept", ["inside", "relative", "unwritten"])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_a_given_variable_lifts_the_refusal(self, tmp_path, driver, kept, given):
+        # The given value (even empty) replaces the line; the other driver's
+        # safe line kept verbatim.
+        self._layout(tmp_path)
+        start = _start(tmp_path)
+        (start / "given.toml").write_text(RECORDS_VARS[driver][1])
+        var = RECORDS_VARS[driver][0]
+        bad = {"inside": f"{tmp_path}/opt/cal/m.toml", "relative": "m.toml",
+               "unwritten": f'"{tmp_path}/opt/m.toml"'}[kept]
+        other = self._line(self._other(driver), f"{tmp_path}/files/m.toml")
+        value = {"outside": f"{tmp_path}/files/my bench.toml", "empty": "",
+                 "relative-outside": "given.toml"}[given]
+        env = {var: value, "DRIVERS": f"ppk2,{driver}" if value else "ppk2"}
+        run = self._run(tmp_path, self._earlier(self._line(driver, bad), other), env, cwd=start)
+        written = {"outside": [f"{var}={tmp_path}/files/my bench.toml"], "empty": [],
+                   "relative-outside": [f"{var}={start}/given.toml"]}[given]
+        self._kept(run, [*written, other] if driver == "adecwatts" else [other, *written])
+
+    @pytest.mark.parametrize("given", ["outside", "empty"])
+    @pytest.mark.parametrize("other_kept", ["inside", "relative", "unwritten"])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_the_other_driver_s_line_is_still_refused(self, tmp_path, driver, other_kept, given):
+        self._layout(tmp_path)
+        var, other = RECORDS_VARS[driver][0], self._other(driver)
+        bad = {"inside": f"{tmp_path}/opt/cal/m.toml", "relative": "m.toml",
+               "unwritten": f"{tmp_path}/files/m.toml\t"}[other_kept]
+        earlier = self._earlier(self._line(driver, f"{tmp_path}/opt/m.toml"), self._line(other, bad))
+        links = self._snapshot(tmp_path)
+        value = f"{tmp_path}/files/my bench.toml" if given == "outside" else ""
+        run = self._run(tmp_path, earlier, {var: value, "DRIVERS": f"ppk2,{driver}"})
+        self._refused(run, earlier, self._error(
+            run, other, bad, "unwritten" if other_kept == "unwritten" else "inside"), links)
+
+    @pytest.mark.parametrize("kind", ["inside", "relative", "unwritten"])
+    @pytest.mark.parametrize("archive", ["none", "set-but-empty"])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_without_an_archive_the_line_is_kept_verbatim(self, tmp_path, driver, archive, kind):
+        # A clone keeps the tree: the line kept as before.
+        self._layout(tmp_path)
+        value = {"inside": f"{tmp_path}/opt/cal/m.toml", "relative": "m.toml",
+                 "unwritten": f"'{tmp_path}/opt/m.toml'"}[kind]
+        line = self._line(driver, value)
+        run = _tcp_main(tmp_path, ["--tcp-service"],
+                        {"DRIVERS": "ppk2", **ENDPOINTS,
+                         **({"ARCHIVE": ""} if archive == "set-but-empty" else {})},
+                        earlier=self._earlier(line))
+        assert TestMcp39fConfig._installed(run) == [*NEW_ENDPOINTS, line]
+        assert run.env_file.read_bytes() == (
+            "\n".join([ENV_FILE_COMMENT, *NEW_ENDPOINTS, line]) + "\n").encode()
+        assert ["git", "clone", REPO_URL, str(tmp_path / "opt")] in run.calls, run.calls
+
+    @pytest.mark.parametrize("unit", [([], {}), ([], {"TCP_SERVICE": "0"}),
+                                      ([], {"TCP_SERVICE": "true"}), ([], {"TCP_SERVICE": ""})],
+                             ids=["no-flag", "tcp-service-0", "tcp-service-true",
+                                  "tcp-service-empty"])
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_without_the_unit_nothing_is_refused_or_rewritten(self, tmp_path, driver, unit):
+        self._layout(tmp_path)
+        args, env = unit
+        earlier = self._earlier(self._line(driver, f"{tmp_path}/opt/m.toml"),
+                                self._line(self._other(driver), "relative.toml"))
+        run = self._run(tmp_path, earlier, env, args=[*args, "--archive", "ARCHIVE"])
+        assert run.result.returncode == 0, run.result.stderr
+        assert run.env_file.read_bytes() == earlier.encode()
+        assert not [call for call in run.calls if call[0] == "systemctl"], run.calls
+        assert (tmp_path / "opt" / "monitor.py").read_text() == "# monitor\n"
+
+    @pytest.mark.parametrize("earlier", [
+        None, "", f"{ENV_FILE_COMMENT}\nMONITORING_CONTROL_ADDR=0.0.0.0:7000\n",
+        "MONITORING_ADECWATTS_CONFIG=\nMONITORING_MCP39F_CONFIG=\n",
+    ], ids=["no-file", "empty-file", "no-line", "empty-values"])
+    def test_no_file_no_line_or_an_empty_value_refuses_nothing(self, tmp_path, earlier):
+        self._layout(tmp_path)
+        run = self._run(tmp_path, earlier)
+        self._kept(run, ["MONITORING_ADECWATTS_CONFIG=", "MONITORING_MCP39F_CONFIG="]
+                   if earlier and "CONFIG=" in earlier else [])
+
+    # ---- the order: before any change (the call log's control:
+    # TestAdecwattsConfig.test_the_call_log_sees_calls_a_trace_would_miss).
+
+    @pytest.mark.parametrize("safe", [True, False], ids=["control-safe", "refused"])
+    def test_before_the_download(self, tmp_path, safe):
+        self._layout(tmp_path)
+        value = f"{tmp_path}/files/m.toml" if safe else f"{tmp_path}/opt/m.toml"
+        earlier = self._earlier(self._line("mcp39f", value))
+        run = self._run(tmp_path, earlier, archive="https://127.0.0.1:9/m.tar.gz")
+        curl = [call for call in run.calls if call[0] == "curl"]
+        if safe:
+            # The download tried (the stub fetches nothing: not found).
+            assert curl and curl[0][-1] == "https://127.0.0.1:9/m.tar.gz", run.calls
+            assert run.result.returncode == 1
+        else:
+            assert curl == [] and run.calls == []
+            assert run.result.stderr.splitlines() == [self._error(run, "mcp39f", value)]
+
+    @staticmethod
+    def _path_without(t: Path, name: str) -> str:
+        """A PATH holding every command of this one but ``name``."""
+        farm = t / "path-farm"
+        farm.mkdir()
+        for directory in os.environ["PATH"].split(os.pathsep):
+            if not directory or not os.path.isdir(directory):
+                continue
+            for entry in os.listdir(directory):
+                source = os.path.join(directory, entry)
+                if entry == name or (farm / entry).exists() or (farm / entry).is_symlink():
+                    continue
+                if os.path.isfile(source) and os.access(source, os.X_OK):
+                    (farm / entry).symlink_to(source)
+        return str(farm)
+
+    @pytest.mark.parametrize("safe", [True, False], ids=["control-safe", "refused"])
+    def test_before_any_apt_call(self, tmp_path, safe):
+        # A .zip without unzip: ensure_unzip runs apt-get (stubbed, logged).
+        self._layout(tmp_path)
+        value = f"{tmp_path}/files/m.toml" if safe else "m.toml"
+        earlier = self._earlier(self._line("adecwatts", value))
+        links = self._snapshot(tmp_path)
+        run = self._run(tmp_path, earlier, {"PATH": self._path_without(tmp_path, "unzip")},
+                        archive="m.zip")
+        if safe:
+            assert ["apt-get", "update"] in run.calls, run.calls
+        else:
+            self._refused(run, earlier, self._error(run, "adecwatts", value), links)
+
+    @pytest.mark.parametrize("safe", [True, False], ids=["control-safe", "refused"])
+    def test_before_the_ptp_stack_s_queries(self, tmp_path, safe):
+        # With the services, check_ptp_stack queries systemctl (logged by the
+        # stub) before the install: the refusal comes before it.
+        self._layout(tmp_path)
+        value = f"{tmp_path}/files/m.toml" if safe else f"{tmp_path}/opt/m.toml"
+        earlier = self._earlier(self._line("mcp39f", value))
+        links = self._snapshot(tmp_path)
+        run = self._run(tmp_path, earlier, {"INSTALL_SERVICES": "1", "STOP_HOST_PTP": "1"},
+                        args=["--tcp-service", "--archive", "ARCHIVE", "--ptp", "container"])
+        if safe:
+            assert run.calls and run.calls[0][0] == "systemctl", run.calls
+        else:
+            self._refused(run, earlier, self._error(run, "mcp39f", value), links)
+
+    def test_the_install_directory_is_named_as_given(self, tmp_path):
+        # Under a linked parent: the refusal names INSTALL_DIR as given, the
+        # walk compares with it resolved.
+        self._layout(tmp_path)
+        (tmp_path / "lp").symlink_to(tmp_path)
+        value = f"{tmp_path}/opt/cal/m.toml"
+        earlier = self._earlier(self._line("adecwatts", value))
+        links = self._snapshot(tmp_path)
+        run = self._run(tmp_path, earlier, install_dir=tmp_path / "lp" / "opt")
+        assert run.install_dir == tmp_path / "lp" / "opt"
+        self._refused(run, earlier, KEPT_INSIDE.format(
+            run.env_file, ADECWATTS_VAR, value, tmp_path / "lp" / "opt"), links)

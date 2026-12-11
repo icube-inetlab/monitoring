@@ -365,6 +365,32 @@ check_force_extra() {
     esac
 }
 
+# An archive reinstall of the TCP unit keeps the TOML line of each records
+# driver not given again (install_tcp_service): refuse, before any change, one
+# the archive install would leave pointing through the replaced tree (ADR
+# 0019, amendment 5). The unit runs in INSTALL_DIR: a relative path lies in it.
+check_kept_records_configs() {
+    local driver var line value
+    [ -n "${ARCHIVE}" ] && [ "${TCP_SERVICE}" = "1" ] && [ -f "${TCP_SERVICE_ENV}" ] || return 0
+    for driver in "${RECORDS_DRIVERS[@]}"; do
+        [ -z "${CONFIG_GIVEN[${driver}]}" ] || continue
+        var="MONITORING_${driver^^}_CONFIG"
+        line="$(grep "^${var}=" "${TCP_SERVICE_ENV}" | tail -n 1 || true)"
+        value="${line#*=}"
+        [ -n "${value}" ] || continue
+        # A value install.sh never writes (blanks around it, a CR, a leading
+        # quote, a backslash) is read otherwise by systemd: not checked, refused.
+        case "${value}" in
+            " "*|$'\t'*|*" "|*$'\t'|*$'\r'*|\"*|\'*|*\\*)
+                echo "[ERROR] ${TCP_SERVICE_ENV} keeps ${var}=${value@Q}, which install.sh does not write that way: give ${var} a TOML outside ${INSTALL_DIR}, or ${var}= to remove the line." >&2
+                exit 1 ;;
+            /*) path_through "${INSTALL_DIR}" "${value}" || continue ;;
+        esac
+        echo "[ERROR] ${TCP_SERVICE_ENV} keeps ${var}=${value}, inside ${INSTALL_DIR}, which the archive install replaces: give ${var} a TOML outside it, or ${var}= to remove the line." >&2
+        exit 1
+    done
+}
+
 # Every records driver's TOML for the TCP service (ADR 0021 A1, ADR 0023).
 resolve_records_configs() {
     local driver
@@ -827,6 +853,7 @@ main() {
     resolve_records_configs
     check_force_extra
     require_root
+    check_kept_records_configs
 
     echo "[INFO] Starting installation of monitoring project."
 
