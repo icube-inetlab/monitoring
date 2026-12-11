@@ -1441,16 +1441,17 @@ class TestAdecwattsConfig:
         ])
 
     def _main(self, tmp_path: Path, args=(), env=None, *, earlier=None, cwd=None,
-              root=True) -> TcpRun:
+              root=True, install_dir: Path | None = None) -> TcpRun:
         """install.sh's main ``args``, ``env`` its only variables (INSTALL_SERVICES=0 unless given).
 
         The TCP unit's file and its environment file are under ``tmp_path``,
         the latter holding ``earlier`` (None: no file); the install directory
-        ``tmp_path/opt`` exists. ``root`` False: require_root refuses as it does
-        for another user. Bounded (:func:`call`).
+        ``install_dir`` (``tmp_path/opt`` by default, as given) exists. ``root``
+        False: require_root refuses as it does for another user. Bounded
+        (:func:`call`).
         """
         log, seen = tmp_path / "calls.log", tmp_path / "seen"
-        install_dir = tmp_path / "opt"
+        install_dir = tmp_path / "opt" if install_dir is None else install_dir
         install_dir.mkdir(exist_ok=True)
         unit = tmp_path / "monitoring-service.service"
         unit.write_text("[Unit]\n")
@@ -2484,9 +2485,11 @@ class TestRecordsTomlEdges:
     MONITORING_ADECWATTS_CONFIG / MONITORING_MCP39F_CONFIG, made absolute as
     before: ending with a space or a tab, refused (systemd strips the blanks
     ending an EnvironmentFile value), right after the newline/backslash check;
-    with an archive (--archive, ARCHIVE), a TOML whose real path is inside the
-    install directory (resolved; .venv, .python and bin included) refused
-    after the readable check, the archive install deleting it. Without an
+    with an archive (--archive, ARCHIVE), a TOML reached through the install
+    directory at any step (amendment 5: the path walked from /, each link
+    followed one hop at a time; .venv, .python and bin included) refused
+    after the readable check, the archive install deleting it
+    (TestThroughTheInstallTree holds amendment 5's own cases). Without an
     archive it is accepted, as before. Both before require_root and any
     change; the MV2's variable still checked first. Each test runs a copy of
     install.sh, every call that would change the host stubbed.
@@ -2645,7 +2648,7 @@ class TestRecordsTomlEdges:
             # (test-hardener) The given path names a link in the tree pointing
             # outside, reached through a link to the tree's directory: given
             # through the install directory itself, a link, or through another
-            # link to it. Only the name's directory, resolved, says "inside".
+            # link to it. The walk meets the tree before the link leading out.
             outside = tmp_path / "files"
             outside.mkdir()
             (outside / "bench.toml").write_text(toml)
@@ -2834,4 +2837,464 @@ class TestRecordsTomlEdges:
         error = {"mv2-inside": INSIDE.format(ADECWATTS_VAR, values["adecwatts"], opt),
                  "mcp39f-inside": INSIDE.format(MCP39F_VAR, values["mcp39f"], opt),
                  "mv2-unreadable": MV2_UNREADABLE.format(values["adecwatts"])}[expected]
+        TestMcp39fConfig._refused(run, EARLIER_BOTH, error)
+
+
+# ---- ADR 0019 amendment 5 (E7): a TOML reached THROUGH the install tree.
+
+def _through(tree: str, path: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    """install.sh's ``path_through tree path``, sourced (:func:`call`), its status echoed after
+    it: a call that printed or exited would show. ``cwd`` (given as PWD too): the working
+    directory, a link's logical name kept."""
+    result, _ = call(f"rc=0; path_through {shlex.quote(tree)} {shlex.quote(path)} || rc=$?; "
+                     'echo "status=$rc"', {"PWD": str(cwd)} if cwd is not None else None,
+                     cwd=cwd)
+    return result
+
+
+def _status(result: subprocess.CompletedProcess) -> int:
+    """path_through's status, once checked it printed nothing and did not exit."""
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stderr == "", result.stderr
+    match = re.fullmatch(r"status=(\d+)\n", result.stdout)
+    assert match, result.stdout
+    return int(match[1])
+
+
+def _links(root: Path) -> dict[str, str]:
+    """Every symbolic link under ``root`` (not followed) and its target."""
+    found = {}
+    for directory, names, files in os.walk(root):
+        for name in names + files:
+            path = os.path.join(directory, name)
+            if os.path.islink(path):
+                found[path] = os.readlink(path)
+    return found
+
+
+# The layout of TestPathThrough: the tree t/opt, files outside it, links.
+WALK_LINKS = {
+    "opt/cal": "{t}/files",            # in the tree, leading out (absolute)
+    "opt/rel": "../files",             # the same, relative
+    "opt/x": "{t}/srv/real",           # in the tree, leading out
+    "srv/l": "{t}/opt/x",              # outside, entering the tree (which leaves it again)
+    "srv/rel": "../opt/sub",           # outside, entering the tree, relative
+    "etc/l1": "{t}/srv/l2",            # a chain of two: absolute, then relative into the tree
+    "srv/l2": "../opt/cal",
+    "etc/o1": "{t}/srv/o2",            # a chain of two staying outside
+    "srv/o2": "real",
+    "files/out": "{t}/srv/real",       # outside to outside
+    "files/to-opt.toml": "../opt/m.toml",
+    "files/rl": "sub/m.toml",          # relative to its own directory
+    "files/deep/rl": "../../opt/m.toml",
+    "files/up": "..",                  # the tree's parent, outside
+    "files/loop-a": "loop-b", "files/loop-b": "loop-a", "files/self": "self",
+    "files/lt": "{t}/opt/lt",          # a loop through the tree
+    "opt/lt": "{t}/files/lt",
+    # Newlines, bytes of names and targets (revision 2, R2-1): a target
+    # ending with one, a target holding one, and their outside twins.
+    "files/sub\n": "{t}/opt",
+    "files/nl-end": "sub\n",
+    "files/a\nb": "{t}/opt",
+    "files/nl-in": "a\nb",
+    "files/o\n": "{t}/srv/real",
+    "files/nl-out": "o\n",
+    "files/sub\nx": "{t}/srv/real",
+    "files/nl-in-out": "sub\nx",
+    "work-in": "{t}/opt/cal",          # working directories
+    "work-out": "{t}/files",
+}
+
+
+def _walk_layout(t: Path) -> None:
+    for directory in ("opt/sub", "files/sub", "files/deep", "srv/real", "opt-old", "op", "opt.d",
+                      "etc"):
+        (t / directory).mkdir(parents=True)
+    for name in ("opt/m.toml", "files/m.toml", "files/sub/m.toml", "srv/real/m.toml",
+                 "opt-old/m.toml", "op/m.toml", "opt.d/m.toml"):
+        (t / name).write_text("# toml\n")
+    for name, target in WALK_LINKS.items():
+        (t / name).symlink_to(target.format(t=t))
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestPathThrough:
+    """install.sh's ``path_through TREE PATH`` (ADR 0019 amendment 5, E7): whether reaching PATH
+    goes through TREE at any step.
+
+    PATH (absolute, or relative to the working directory, its logical name)
+    is walked from / one component at a time, each link met followed one hop
+    at a time (absolute or relative targets, chains), each directory or link
+    reached compared with TREE resolved, on a component boundary. ``..`` is a
+    step too (``<tree>/../x`` goes through the tree). Names and link targets
+    are walked byte for byte, a newline included (revision 2, R2-1). A link
+    loop (over 40 links followed) is not refused when it never reaches the
+    tree (R2-2). Its status only: no output, no exit.
+    """
+
+    @pytest.fixture(autouse=True)
+    def copied_installer(self, tmp_path, monkeypatch):
+        copied = tmp_path / "install.sh"
+        shutil.copyfile(INSTALL_SH, copied)
+        monkeypatch.setitem(globals(), "INSTALL_SH", copied)
+
+    WALKS = [
+        # Through the tree (0).
+        ("{t}/opt", 0), ("{t}/opt/", 0), ("{t}/opt/m.toml", 0), ("{t}/opt/missing/m.toml", 0),
+        ("/{t}//opt///m.toml", 0), ("{t}/./opt/./m.toml", 0), ("/.{t}/opt/sub/.", 0),
+        ("{t}/opt/../files/m.toml", 0), ("{t}/opt/sub/../../files/m.toml", 0),
+        ("{t}/files/../opt/m.toml", 0), ("{t}/opt/cal/m.toml", 0), ("{t}/opt/rel/m.toml", 0),
+        ("{t}/opt/cal/sub/m.toml", 0), ("{t}/srv/l/m.toml", 0), ("{t}/srv/rel/m.toml", 0),
+        ("{t}/etc/l1/m.toml", 0), ("{t}/files/to-opt.toml", 0), ("{t}/files/deep/rl", 0),
+        ("{t}/files/up/opt/m.toml", 0), ("{t}/files/lt/m.toml", 0),
+        ("{t}/files/nl-end/m.toml", 0), ("{t}/files/nl-in/m.toml", 0),
+        ("{t}/files/a\nb/m.toml", 0), ("{t}/files/sub\n/m.toml", 0),
+        # ``..`` at / stays at / (as the kernel goes), then into the tree.
+        ("/../{t}/opt/m.toml", 0), ("/../../..{t}/opt/m.toml", 0),
+        # Never through it (1).
+        ("{t}/files/m.toml", 1), ("{t}", 1), ("{t}/", 1), ("/", 1), ("{t}/opt-old/m.toml", 1),
+        ("{t}/opt.d/m.toml", 1), ("{t}/op/m.toml", 1), ("{t}/files/out/m.toml", 1),
+        ("{t}/etc/o1/m.toml", 1), ("{t}/files/sub/../m.toml", 1), ("{t}/files/rl", 1),
+        ("{t}/files/up/files/m.toml", 1), ("{t}/files/loop-a/m.toml", 1), ("{t}/files/self", 1),
+        ("{t}/missing/m.toml", 1), ("/../{t}/files/m.toml", 1),
+        ("{t}/files/nl-out/m.toml", 1), ("{t}/files/nl-in-out/m.toml", 1),
+        ("{t}/files/o\n/m.toml", 1),
+    ]
+    WALK_IDS = [
+        "the-tree", "the-tree-trailing-slash", "in-it", "missing-in-it", "repeated-slashes",
+        "dot-components", "dot-components-at-both-ends", "dot-dot-over-it",
+        "dot-dot-through-a-sub-directory", "dot-dot-into-it", "link-in-it-leading-out",
+        "relative-link-in-it-leading-out", "intermediate-link-in-it",
+        "outside-link-entering-and-leaving", "relative-link-entering", "chain-of-two-links",
+        "link-to-a-file-in-it", "relative-link-climbing-into-it", "link-to-the-parent-then-in-it",
+        "loop-through-it", "target-ending-with-a-newline", "target-holding-a-newline",
+        "name-holding-a-newline", "name-ending-with-a-newline",
+        "dot-dot-above-the-root-into-it", "dot-dot-thrice-above-the-root-into-it",
+        "outside", "the-parent", "the-parent-trailing-slash", "the-root", "name-extended",
+        "name-with-a-suffix", "shorter-name", "outside-to-outside-link", "chain-of-two-outside",
+        "dot-dot-outside", "relative-link-staying-outside", "link-to-the-parent-then-outside",
+        "link-loop", "self-loop", "missing-outside", "dot-dot-above-the-root",
+        "target-ending-with-a-newline-outside", "target-holding-a-newline-outside",
+        "name-ending-with-a-newline-outside",
+    ]
+
+    @pytest.mark.parametrize(("path", "expected"), WALKS, ids=WALK_IDS)
+    def test_the_walk(self, tmp_path, path, expected):
+        _walk_layout(tmp_path)
+        links = _links(tmp_path)
+        assert _status(_through(f"{tmp_path}/opt", path.format(t=tmp_path))) == expected
+        # Only read: every link as it was.
+        assert _links(tmp_path) == links
+
+    @pytest.mark.parametrize("tree", ["{t}/opt/", "{t}//opt", "{t}/./opt", "{t}/opt/.",
+                                      "{t}/opt//", "{t}/files/../opt", "{t}/opt-link",
+                                      "{t}/opt-link/", "{t}/lp/opt", "{t}/gone/../opt"],
+                             ids=["trailing-slash", "repeated-slash", "dot-before", "dot-after",
+                                  "two-trailing-slashes", "dot-dot", "a-link", "a-link-slash",
+                                  "under-a-linked-parent", "dot-dot-over-a-missing-directory"])
+    @pytest.mark.parametrize(("path", "expected"), [
+        ("{t}/opt/m.toml", 0), ("{t}/opt-link/m.toml", 0), ("{t}/lp/opt/sub", 0),
+        ("{t}/opt/cal/m.toml", 0), ("{t}/srv/l/m.toml", 0),
+        ("{t}/opt-old/m.toml", 1), ("{t}/files/m.toml", 1), ("{t}/lp/files/m.toml", 1),
+    ], ids=["in-it", "through-its-link", "through-a-linked-parent", "link-in-it-leading-out",
+            "link-entering-it", "name-extended", "outside", "outside-through-a-linked-parent"])
+    def test_the_tree_however_spelled(self, tmp_path, tree, path, expected):
+        # The tree resolved first: a spelling of it, or a link to it, is the
+        # same tree.
+        _walk_layout(tmp_path)
+        (tmp_path / "opt-link").symlink_to(tmp_path / "opt")
+        (tmp_path / "lp").symlink_to(tmp_path)
+        assert _status(_through(tree.format(t=tmp_path), path.format(t=tmp_path))) == expected
+
+    @pytest.mark.parametrize(("path", "expected"), [
+        ("{t}/gone/m.toml", 0), ("{t}/gone", 0), ("{t}/gone-old/m.toml", 1),
+        ("{t}/files/m.toml", 1),
+    ], ids=["in-it", "itself", "name-extended", "outside"])
+    def test_a_missing_tree(self, tmp_path, path, expected):
+        _walk_layout(tmp_path)
+        assert _status(_through(f"{tmp_path}/gone", path.format(t=tmp_path))) == expected
+
+    @pytest.mark.parametrize(("tree", "path", "expected"), [
+        ("o*", "opt/m.toml", 1), ("o*", "o*/m.toml", 0), ("[o]pt", "opt/m.toml", 1),
+        ("[o]pt", "[o]pt/m.toml", 0), ("op?", "opt/m.toml", 1), ("my opt", "my opt/m.toml", 0),
+        ("my opt", "my/m.toml", 1), ("opt\\", "opt/m.toml", 1),
+    ], ids=["star", "star-itself", "bracket", "bracket-itself", "question-mark", "space",
+            "space-prefix", "backslash"])
+    def test_the_tree_s_name_is_no_pattern(self, tmp_path, tree, path, expected):
+        _walk_layout(tmp_path)
+        (tmp_path / tree).mkdir(exist_ok=True)
+        (tmp_path / "my").mkdir()
+        assert _status(_through(f"{tmp_path}/{tree}", f"{tmp_path}/{path}")) == expected
+
+    @pytest.mark.parametrize(("tree", "expected"), [("x/opt", 1), ("srv/opt", 0)],
+                             ids=["lexical-parent", "physical-parent"])
+    def test_dot_dot_after_a_link_is_the_link_target_s_parent(self, tmp_path, tree, expected):
+        # x/l -> srv/dir: x/l/../opt is srv/opt (as the kernel goes), not x/opt.
+        for directory in ("x/opt", "srv/dir", "srv/opt"):
+            (tmp_path / directory).mkdir(parents=True)
+        (tmp_path / "x" / "l").symlink_to(tmp_path / "srv" / "dir")
+        assert _status(_through(f"{tmp_path}/{tree}", f"{tmp_path}/x/l/../opt/m.toml")) == expected
+
+    @pytest.mark.parametrize(("cwd", "path", "expected"), [
+        ("opt", "m.toml", 0), ("opt/sub", "../m.toml", 0), ("files", "../opt/m.toml", 0),
+        ("files", "cal/m.toml", 1), ("files", "m.toml", 1), ("files", "./sub/../m.toml", 1),
+        ("files", "rl", 1), ("work-in", "m.toml", 0), ("work-in", "sub/m.toml", 0),
+        ("work-out", "m.toml", 1), ("work-out", "../files/m.toml", 1), ("opt-old", "m.toml", 1),
+    ], ids=["in-it", "below-it-dot-dot", "dot-dot-into-it", "outside-name-of-a-link-in-it",
+            "outside", "outside-dot-dot", "outside-relative-link", "linked-into-it",
+            "linked-into-it-below", "linked-outside", "linked-outside-dot-dot", "name-extended"])
+    def test_a_relative_path_from_the_working_directory(self, tmp_path, cwd, path, expected):
+        # From the working directory as the shell names it (its logical
+        # PWD): work-in leads into the tree, through opt/cal (which leads out
+        # again: physically the TOML is outside, yet reached through it).
+        _walk_layout(tmp_path)
+        assert _status(_through(f"{tmp_path}/opt", path, cwd=tmp_path / cwd)) == expected
+
+    @pytest.mark.parametrize("cwd", ["opt", "work-in"])
+    def test_a_relative_link_target_is_taken_from_the_link_s_directory(self, tmp_path, cwd):
+        # files/rl -> sub/m.toml is files/sub/m.toml, wherever the walk runs
+        # from (sub/m.toml from the tree would be in it).
+        _walk_layout(tmp_path)
+        assert _status(_through(f"{tmp_path}/opt", f"{tmp_path}/files/rl",
+                                cwd=tmp_path / cwd)) == 1
+
+    @pytest.mark.parametrize(("links", "expected"), [(1, 0), (39, 0), (40, 0), (41, 1), (60, 1)])
+    def test_over_40_links_followed_is_not_refused(self, tmp_path, links, expected):
+        # c1 -> c2 -> ... -> c<links> -> the tree's m.toml: up to 40 links
+        # followed, the walk reaches the tree; over 40, a loop, not refused
+        # (the readability check decides).
+        _walk_layout(tmp_path)
+        chain = tmp_path / "chain"
+        chain.mkdir()
+        for i in range(1, links):
+            (chain / f"c{i}").symlink_to(f"c{i + 1}")
+        (chain / f"c{links}").symlink_to(tmp_path / "opt" / "m.toml")
+        assert _status(_through(f"{tmp_path}/opt", f"{chain}/c1")) == expected
+
+    def test_a_loop_ends(self, tmp_path):
+        # A loop inside the tree is through it (met first); one outside ends
+        # with "not through", bounded (call's timeout).
+        _walk_layout(tmp_path)
+        (tmp_path / "opt" / "loop").symlink_to("loop")
+        assert _status(_through(f"{tmp_path}/opt", f"{tmp_path}/opt/loop/m.toml")) == 0
+        assert _status(_through(f"{tmp_path}/opt", f"{tmp_path}/files/loop-a")) == 1
+
+    @pytest.mark.parametrize("errexit", ["set -e", "set +e"])
+    def test_no_output_and_no_exit_either_way(self, tmp_path, errexit):
+        # Called bare, its status 1 under set +e and its status 0 under
+        # either: the next statement runs, nothing printed.
+        _walk_layout(tmp_path)
+        q = shlex.quote
+        result, _ = call("\n".join([
+            errexit,
+            f"path_through {q(str(tmp_path / 'opt'))} {q(str(tmp_path / 'opt' / 'm.toml'))}",
+            'echo "inside=$?"',
+            "set +e",
+            f"path_through {q(str(tmp_path / 'opt'))} {q(str(tmp_path / 'files' / 'm.toml'))}",
+            'echo "outside=$?"']))
+        assert (result.returncode, result.stdout, result.stderr) == (
+            0, "inside=0\noutside=1\n", "")
+
+
+@dataclass
+class Placed:
+    """A records driver's TOML placed for :class:`TestThroughTheInstallTree`."""
+
+    value: str          # the variable's value
+    shown: str          # the value as written and refused (made absolute)
+    start: Path         # the directory install.sh starts in
+    install_dir: Path   # INSTALL_DIR, as given
+    toml: Path          # the real file
+    env: dict           # PWD, for a linked start directory
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestThroughTheInstallTree:
+    """With an archive, a records driver's TOML reached through the install tree at any step
+    is refused (ADR 0019 amendment 5, E7), whatever the links say.
+
+    The rule of TestRecordsTomlEdges's "inside" refusal, now the walk of
+    TestPathThrough: a link in the tree leading out (deleted with the tree), an
+    outside link entering it, ``..`` over it, a linked start directory, the
+    install directory itself a link or under one. Same exact line (the value
+    as given, made absolute; the install directory as given), before the root
+    check and any change, the links and the file intact. Outside-to-outside
+    links, a name extending the install directory's: accepted, the archive
+    installed. Without an archive, all accepted as before. Each test runs a
+    copy of install.sh, every call that would change the host stubbed.
+    """
+
+    @pytest.fixture(autouse=True)
+    def copied_installer(self, tmp_path, monkeypatch):
+        copied = tmp_path / "install.sh"
+        shutil.copyfile(INSTALL_SH, copied)
+        monkeypatch.setitem(globals(), "INSTALL_SH", copied)
+
+    @staticmethod
+    def _place(t: Path, place: str, driver: str) -> Placed:
+        text = RECORDS_VARS[driver][1]
+        start, opt, files = _start(t), t / "opt", t / "files"
+        files.mkdir()
+        toml = files / "m.toml"
+        toml.write_text(text)
+        install_dir, env, value = opt, {}, None
+        srv, etc = t / "srv", t / "etc"
+        srv.mkdir()
+        etc.mkdir()
+        if place.startswith("install-dir-a-link"):
+            real = t / "opt-real"
+            real.mkdir()
+            opt.symlink_to(real)
+            (real / "cal").symlink_to(files)
+            value = f"{real if place == 'install-dir-a-link' else opt}/cal/m.toml"
+        elif place == "install-dir-under-a-linked-parent":
+            parent = t / "parent"
+            (parent / "opt").mkdir(parents=True)
+            (t / "lp").symlink_to(parent)
+            install_dir = t / "lp" / "opt"
+            (parent / "opt" / "cal").symlink_to(files)
+            value = f"{parent}/opt/cal/m.toml"
+        else:
+            opt.mkdir()
+        if place in ("link-in-it-leading-out", "chain-of-two-links", "linked-start-directory"):
+            (opt / "cal").symlink_to(files)
+            value = f"{opt}/cal/m.toml"
+        elif place == "relative-link-in-it-leading-out":
+            (opt / "cal").symlink_to("../files")
+            value = f"{opt}/cal/m.toml"
+        elif place == "intermediate-link-in-it":
+            (srv / "a" / "b").mkdir(parents=True)
+            toml = srv / "a" / "b" / "m.toml"
+            toml.write_text(text)
+            (opt / "a").symlink_to(srv / "a")
+            value = f"{opt}/a/b/m.toml"
+        elif place == "outside-link-entering-and-leaving":
+            (srv / "real").mkdir()
+            toml = srv / "real" / "m.toml"
+            toml.write_text(text)
+            (opt / "x").symlink_to(srv / "real")
+            (srv / "l").symlink_to(opt / "x")
+            value = f"{srv}/l/m.toml"
+        elif place == "dot-dot-over-it":
+            value = f"{opt}/../files/m.toml"
+        elif place == "dot-dot-through-a-sub-directory":
+            (opt / "sub").mkdir()
+            value = f"{opt}/sub/../../files/m.toml"
+        # Outside: accepted.
+        elif place == "outside-to-outside-link":
+            (srv / "real").mkdir()
+            toml = srv / "real" / "m.toml"
+            toml.write_text(text)
+            (files / "out").symlink_to(srv / "real")
+            value = f"{files}/out/m.toml"
+        elif place == "chain-of-two-outside":
+            (srv / "real").mkdir()
+            toml = srv / "real" / "m.toml"
+            toml.write_text(text)
+            (srv / "o2").symlink_to("real")
+            (etc / "o1").symlink_to(srv / "o2")
+            value = f"{etc}/o1/m.toml"
+        elif place in ("name-extended", "shorter-name"):
+            where = t / ("opt-old" if place == "name-extended" else "op")
+            where.mkdir()
+            toml = where / "m.toml"
+            toml.write_text(text)
+            value = str(toml)
+        elif place == "dot-dot-outside":
+            (files / "sub").mkdir()
+            value = f"{files}/sub/../m.toml"
+        elif place == "relative-link-outside":
+            (srv / "real").mkdir()
+            toml = srv / "real" / "m.toml"
+            toml.write_text(text)
+            (files / "rl").symlink_to("../srv/real")
+            value = f"{files}/rl/m.toml"
+        elif place == "link-to-the-tree-s-parent":
+            (files / "up").symlink_to("..")
+            value = f"{files}/up/files/m.toml"
+        if place == "chain-of-two-links":
+            (srv / "l2").symlink_to("../opt/cal")
+            (etc / "l1").symlink_to(srv / "l2")
+            value = f"{etc}/l1/m.toml"
+        if place in ("linked-start-directory", "linked-start-directory-outside"):
+            start = t / "work"
+            start.symlink_to(opt / "cal" if place == "linked-start-directory" else files)
+            env = {"PWD": str(start)}
+            value = "m.toml"
+        assert value is not None, place
+        shown = value if value.startswith("/") else f"{start}/{value}"
+        return Placed(value, shown, start, install_dir, toml, env)
+
+    REFUSED = ["link-in-it-leading-out", "relative-link-in-it-leading-out",
+               "intermediate-link-in-it", "outside-link-entering-and-leaving",
+               "chain-of-two-links", "dot-dot-over-it", "dot-dot-through-a-sub-directory",
+               "linked-start-directory", "install-dir-a-link", "install-dir-a-link-named-through-it",
+               "install-dir-under-a-linked-parent"]
+    ACCEPTED = ["outside-to-outside-link", "chain-of-two-outside", "name-extended", "shorter-name",
+                "dot-dot-outside", "relative-link-outside", "linked-start-directory-outside",
+                "link-to-the-tree-s-parent"]
+
+    def _run(self, t: Path, placed: Placed, driver: str, *, archive: str | None, root=True,
+             earlier=EARLIER_BOTH) -> TcpRun:
+        var = RECORDS_VARS[driver][0]
+        args = ["--tcp-service", *(["--archive", archive] if archive else [])]
+        env = {"DRIVERS": f"ppk2,{driver}", **ENDPOINTS, var: placed.value, **placed.env,
+               **({"ARCHIVE": ""} if archive == "" else {})}
+        return _tcp_main(t, args, env, earlier=earlier, cwd=placed.start, root=root,
+                         install_dir=placed.install_dir)
+
+    @pytest.mark.parametrize("root", [True, False], ids=ROOT_IDS)
+    @pytest.mark.parametrize("place", REFUSED)
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_through_the_tree_with_an_archive_is_refused(self, tmp_path, driver, place, root):
+        var, text = RECORDS_VARS[driver]
+        placed = self._place(tmp_path, place, driver)
+        archive = TestRecordsTomlEdges._archive(tmp_path)
+        links = _links(tmp_path)
+        run = self._run(tmp_path, placed, driver, archive=str(archive), root=root)
+        TestMcp39fConfig._refused(run, EARLIER_BOTH,
+                                  INSIDE.format(var, placed.shown, placed.install_dir))
+        # The links and the TOML as they were, nothing unpacked.
+        assert _links(tmp_path) == links
+        assert placed.toml.read_text() == text
+        assert not (placed.install_dir / "monitor.py").exists()
+
+    @pytest.mark.parametrize("archive", ["none", "set-but-empty"])
+    @pytest.mark.parametrize("place", REFUSED)
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_the_same_without_an_archive_is_written(self, tmp_path, driver, place, archive):
+        # A clone or a git update keeps the links: written as given.
+        placed = self._place(tmp_path, place, driver)
+        run = self._run(tmp_path, placed, driver, archive=None if archive == "none" else "",
+                        earlier=None)
+        assert TestMcp39fConfig._installed(run) == TestRecordsTomlEdges._expected(driver,
+                                                                                placed.shown)
+        assert ["git", "clone", REPO_URL, str(placed.install_dir)] in run.calls, run.calls
+
+    @pytest.mark.parametrize("place", ACCEPTED)
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_never_through_the_tree_with_an_archive_is_written(self, tmp_path, driver, place):
+        placed = self._place(tmp_path, place, driver)
+        archive = TestRecordsTomlEdges._archive(tmp_path)
+        run = self._run(tmp_path, placed, driver, archive=str(archive), earlier=None)
+        assert TestMcp39fConfig._installed(run) == TestRecordsTomlEdges._expected(driver,
+                                                                                placed.shown)
+        # The archive installed, no clone.
+        assert (tmp_path / "opt" / "monitor.py").read_text() == "# monitor\n"
+        assert not [call for call in run.calls if call[0] == "git"], run.calls
+
+    @pytest.mark.parametrize("driver", ["adecwatts", "mcp39f"])
+    def test_a_link_loop_is_left_to_the_readable_check(self, tmp_path, driver):
+        # Not refused as inside: unreadable, as a missing file.
+        var = RECORDS_VARS[driver][0]
+        files = tmp_path / "files"
+        files.mkdir()
+        (files / "loop-a").symlink_to("loop-b")
+        (files / "loop-b").symlink_to("loop-a")
+        value = f"{files}/loop-a/m.toml"
+        archive = TestRecordsTomlEdges._archive(tmp_path)
+        run = _tcp_main(tmp_path, ["--tcp-service", "--archive", str(archive)],
+                        {"DRIVERS": f"ppk2,{driver}", **ENDPOINTS, var: value},
+                        earlier=EARLIER_BOTH)
+        error = (MV2_UNREADABLE if driver == "adecwatts" else MCP39F_UNREADABLE).format(value)
         TestMcp39fConfig._refused(run, EARLIER_BOTH, error)

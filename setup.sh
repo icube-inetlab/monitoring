@@ -1552,20 +1552,10 @@ save_mv2_template() {
     save_template adecwatts "$1"
 }
 
-# Whether the file $1 lies in INSTALL_DIR, which an archive install replaces:
-# the file itself, its links resolved, or the name given, its directory's
-# links resolved (a link in the tree is deleted with it, wherever it points).
+# Whether reaching the file $1 goes through INSTALL_DIR, which an archive
+# install replaces: install.sh's own check (ADR 0019, amendment 5).
 inside_install_dir() {
-    local real named tree path
-    real="$(realpath -e -- "$1" 2>/dev/null)" || return 1
-    named="$(realpath -m -- "$(dirname -- "$1")")/$(basename -- "$1")"
-    tree="$(realpath -m -- "${INSTALL_DIR}")"
-    for path in "${real}" "${named}"; do
-        case "${path}" in
-            "${tree}"|"${tree}"/*) return 0 ;;
-        esac
-    done
-    return 1
+    installer_call path_through "${INSTALL_DIR}" "$1"
 }
 
 # A records driver's TOML (ADR 0021 A1, ADR 0023): install-docker.sh deploys it

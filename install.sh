@@ -303,23 +303,54 @@ resolve_records_config() {
         echo "[ERROR] ${var}=${!var}: not a readable file (${RECORDS_TOML[${driver}]}, see ${driver}/examples)." >&2
         exit 1
     fi
-    # An archive install replaces the install tree: a TOML in it would be
-    # deleted, and the unit would keep its missing path. The file itself, its
-    # links resolved, or the name given, its directory's links resolved (a
-    # link in the tree is deleted with it, wherever it points).
-    if [ -n "${ARCHIVE}" ]; then
-        local real named tree path
-        real="$(realpath -e -- "${!var}")"
-        named="$(realpath -m -- "$(dirname -- "${!var}")")/$(basename -- "${!var}")"
-        tree="$(realpath -m -- "${INSTALL_DIR}")"
-        for path in "${real}" "${named}"; do
-            case "${path}" in
-                "${tree}"|"${tree}"/*)
-                    echo "[ERROR] ${var}=${!var} is inside ${INSTALL_DIR}, which the archive install replaces: keep the TOML outside it." >&2
-                    exit 1 ;;
-            esac
-        done
+    # An archive install replaces the install tree: a TOML reached through it
+    # would leave the unit a missing path.
+    if [ -n "${ARCHIVE}" ] && path_through "${INSTALL_DIR}" "${!var}"; then
+        echo "[ERROR] ${var}=${!var} is inside ${INSTALL_DIR}, which the archive install replaces: keep the TOML outside it." >&2
+        exit 1
     fi
+}
+
+# Whether reaching the path $2 goes through the directory $1 at any step (ADR
+# 0019, amendment 5): $2 (absolute, or relative to the working directory) is
+# walked from / one component at a time, each link met followed one hop at a
+# time (its target, absolute or relative to the link's directory, walked in
+# turn), every step compared with $1 resolved. A link in $1 is deleted with
+# it, wherever it points; one leading into it loses its target. A link loop
+# (over 40 links) that never reaches $1 is not refused here.
+path_through() {
+    local tree path="$2" done="" cur target part hops=0
+    local -a todo more
+    tree="$(realpath -m -- "$1")"
+    case "${path}" in
+        /*) ;;
+        *) path="${PWD}/${path}" ;;
+    esac
+    # NUL-delimited reads: a newline is a byte of a name or a link target.
+    IFS=/ read -r -d '' -a todo < <(printf '%s\0' "${path}") || true
+    while [ "${#todo[@]}" -gt 0 ]; do
+        part="${todo[0]}"
+        todo=("${todo[@]:1}")
+        case "${part}" in
+            ""|.) continue ;;
+            ..) done="${done%/*}"; continue ;;
+        esac
+        cur="${done}/${part}"
+        case "${cur}" in
+            "${tree}"|"${tree}"/*) return 0 ;;
+        esac
+        if [ -L "${cur}" ]; then
+            hops=$((hops + 1))
+            [ "${hops}" -le 40 ] || return 1
+            IFS= read -r -d '' target < <(readlink -z -- "${cur}") || return 1
+            [[ "${target}" != /* ]] || done=""
+            IFS=/ read -r -d '' -a more < <(printf '%s\0' "${target}") || true
+            todo=("${more[@]}" "${todo[@]}")
+        else
+            done="${cur}"
+        fi
+    done
+    return 1
 }
 
 # FORCE_EXTRA, refused before any change unless cm4, cm5 or empty, as

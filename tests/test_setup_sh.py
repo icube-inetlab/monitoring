@@ -12514,10 +12514,11 @@ TOML_DRIVERS = {
 class TestTomlTheUnitWouldLose:
     """ADR 0019 amendment 4, commit 8: on bare metal with the TCP unit, each records
     driver's TOML screen refuses a path ending with a space or a tab (systemd strips
-    it from the unit's EnvironmentFile) and, with --archive, a TOML inside the
-    wizard's INSTALL_DIR (its real path, or a link there: the archive install
-    replaces the tree); each by its exact box, OK or Esc going back to the input.
-    Without --archive inside is accepted; on Docker neither applies. A Pi 4B."""
+    it from the unit's EnvironmentFile) and, with --archive, a TOML reached through
+    the wizard's INSTALL_DIR (the archive install replaces the tree; amendment 5,
+    C15: install.sh's walk, whose further cases are TestTomlReachedThroughTheTree's);
+    each by its exact box, OK or Esc going back to the input. Without --archive
+    inside is accepted; on Docker neither applies. A Pi 4B."""
 
     @staticmethod
     def _run(host: Host, driver: str, bad: str, good: Path, *args: str, target="bare-metal",
@@ -12586,7 +12587,7 @@ class TestTomlTheUnitWouldLose:
 
     @staticmethod
     def _inside(host: Host, driver: str, kind: str) -> tuple[str, bool]:
-        """A TOML value of ``kind``, and whether it is inside INSTALL_DIR for the rule."""
+        """A TOML value of ``kind``, and whether reaching it goes through INSTALL_DIR (C15)."""
         write = TOML_DRIVERS[driver][0]
         install = host.install_dir
         install.mkdir(parents=True, exist_ok=True)
@@ -12608,8 +12609,7 @@ class TestTomlTheUnitWouldLose:
             write(host, "opt/monitoring/meter.toml")
             return str(host.root / "keep" / ".." / "opt" / "monitoring" / "meter.toml"), True
         # A link in the tree pointing outside, named through '..' or through a
-        # linked directory: the name's directory resolved is the tree, the
-        # link goes with it.
+        # linked directory: the walk meets the tree, the link goes with it.
         if kind == "dots-to-a-link-inside":
             (install / "meter.toml").symlink_to(write(host, "keep/meter.toml"))
             return str(host.root / "keep" / ".." / "opt" / "monitoring" / "meter.toml"), True
@@ -12674,6 +12674,455 @@ class TestTomlTheUnitWouldLose:
         env, _ = printed_command(run.stdout)
         key = "ADECWATTS_CONFIG" if driver == "adecwatts" else "MCP39F_CONFIG"
         assert f"{key}={value}" in env
+
+
+# ADR 0019 amendment 5, C15 (E7): install.sh's own refusal of a TOML reached
+# through the install tree (resolve_records_config): the variable, the value it
+# got, INSTALL_DIR.
+INSTALL_SH_THROUGH = ("[ERROR] {}={} is inside {}, which the archive install replaces: keep the "
+                      "TOML outside it.\n")
+ARCHIVE_ARGS = ("--archive", "/srv/m.tar.gz")
+
+
+def lstat_snapshot(root: Path, names: tuple[str, ...]) -> dict[str, tuple]:
+    """Every entry under ``root``'s ``names``, links never followed: its lstat (mode,
+    inode, size, mtime), a link's target, a file's bytes."""
+    found = {}
+    for name in names:
+        top = root / name
+        if not os.path.lexists(top):
+            continue
+        entries = [top]
+        if top.is_dir() and not top.is_symlink():
+            for directory, dirs, files in os.walk(top):
+                entries += [Path(directory) / entry for entry in (*dirs, *files)]
+        for entry in entries:
+            info = os.lstat(entry)
+            content = (os.readlink(entry) if entry.is_symlink()
+                       else entry.read_bytes() if entry.is_file() else None)
+            found[str(entry.relative_to(root))] = (info.st_mode, info.st_ino, info.st_size,
+                                                   info.st_mtime_ns, content)
+    return found
+
+
+class TestTomlReachedThroughTheTree:
+    """ADR 0019 amendment 5, C15 (E7): with --archive, on bare metal with the TCP
+    unit, each records driver's TOML screen refuses a path whose walk from /
+    meets INSTALL_DIR at any step (each link followed one hop at a time, its
+    target absolute or relative, chains; '..' a step; a relative value from the
+    working directory as PWD names it), by INSIDE_REFUSAL naming the value as
+    typed; OK or Esc go back to the same screen, which takes a good TOML; the
+    links and files stay as they were. install.sh refuses exactly these values,
+    with its own message. Without --archive (or on Docker) they are taken, as
+    given. A Pi 4B."""
+
+    # What the cases make under the host's root.
+    FIXTURE = ("keep", "opt", "real-monitoring", "real-monitoring-old", "l", "l1", "l2", "work",
+               "a\n")
+
+    @staticmethod
+    def _case(host: Host, driver: str, kind: str) -> tuple[str, bool, Path | None]:
+        """The value typed for ``kind``, whether the rule refuses it, and the (symlinked)
+        working directory the wizard starts in (None: the host's root)."""
+        write = TOML_DRIVERS[driver][0]
+        root, install = host.root, host.install_dir
+        install.mkdir(parents=True, exist_ok=True)
+        (root / "keep").mkdir(exist_ok=True)
+        if kind == "tree-link-out":
+            # /opt/monitoring/cal -> /srv/cal: the archive install deletes cal.
+            write(host, "keep/cal/meter.toml")
+            (install / "cal").symlink_to(root / "keep" / "cal", target_is_directory=True)
+            return f"{install}/cal/meter.toml", True, None
+        if kind == "tree-link-out-relative":
+            write(host, "keep/cal/meter.toml")
+            (install / "cal").symlink_to("../../keep/cal", target_is_directory=True)
+            return f"{install}/cal/meter.toml", True, None
+        if kind == "intermediate-tree-link":
+            # /opt/monitoring/a -> /srv/a, TOML /opt/monitoring/a/b/m.toml.
+            write(host, "keep/a/b/meter.toml")
+            (install / "a").symlink_to(root / "keep" / "a", target_is_directory=True)
+            return f"{install}/a/b/meter.toml", True, None
+        if kind == "outside-link-in-and-out":
+            # /srv/l -> /opt/monitoring/x, /opt/monitoring/x -> /srv/real.
+            write(host, "keep/real/meter.toml")
+            (install / "x").symlink_to(root / "keep" / "real", target_is_directory=True)
+            (root / "l").symlink_to(install / "x", target_is_directory=True)
+            return f"{root}/l/meter.toml", True, None
+        if kind == "relative-chain-in-and-out":
+            # l1 -> l2 -> opt/monitoring/x -> ../../keep/real, every target relative.
+            write(host, "keep/real/meter.toml")
+            (install / "x").symlink_to("../../keep/real", target_is_directory=True)
+            (root / "l2").symlink_to("opt/monitoring/x", target_is_directory=True)
+            (root / "l1").symlink_to("l2", target_is_directory=True)
+            return f"{root}/l1/meter.toml", True, None
+        if kind == "link-target-through-the-tree":
+            # The target itself steps through the tree on its way out.
+            write(host, "keep/real/meter.toml")
+            (root / "l").symlink_to("opt/monitoring/../../keep/real", target_is_directory=True)
+            return f"{root}/l/meter.toml", True, None
+        if kind == "link-target-ending-with-a-newline":
+            # l -> "a<newline>", a link into the tree: the newline is a byte of
+            # the target (dropping it names a missing "a").
+            write(host, "keep/real/meter.toml")
+            (install / "x").symlink_to(root / "keep" / "real", target_is_directory=True)
+            (root / "a\n").symlink_to(install / "x", target_is_directory=True)
+            (root / "l").symlink_to("a\n", target_is_directory=True)
+            return f"{root}/l/meter.toml", True, None
+        if kind == "link-target-holding-a-newline":
+            # l -> "a<newline>/../opt/monitoring/x": the walk goes on past the
+            # newline, into the tree.
+            write(host, "keep/real/meter.toml")
+            (install / "x").symlink_to(root / "keep" / "real", target_is_directory=True)
+            (root / "a\n").mkdir()
+            (root / "l").symlink_to("a\n/../opt/monitoring/x", target_is_directory=True)
+            return f"{root}/l/meter.toml", True, None
+        if kind == "dots-through-the-tree":
+            # <INSTALL_DIR>/../x.toml.
+            write(host, "keep/meter.toml")
+            return f"{install}/../../keep/meter.toml", True, None
+        if kind == "dots-through-a-subdirectory":
+            # Through <INSTALL_DIR>/sub/..: the archive may drop sub.
+            write(host, "keep/meter.toml")
+            (install / "sub").mkdir()
+            return f"{install}/sub/../../../keep/meter.toml", True, None
+        if kind == "linked-working-directory":
+            # A relative name from a working directory reached through the tree.
+            write(host, "keep/cal/meter.toml")
+            (install / "cal").symlink_to(root / "keep" / "cal", target_is_directory=True)
+            (root / "work").symlink_to(install / "cal", target_is_directory=True)
+            return "meter.toml", True, root / "work"
+        if kind == "outside-to-outside":
+            write(host, "keep/real/meter.toml")
+            (root / "l").symlink_to(root / "keep" / "real", target_is_directory=True)
+            return f"{root}/l/meter.toml", False, None
+        if kind == "outside-relative-chain":
+            write(host, "keep/real/meter.toml")
+            (root / "l2").symlink_to("keep/real", target_is_directory=True)
+            (root / "l1").symlink_to("l2", target_is_directory=True)
+            return f"{root}/l1/meter.toml", False, None
+        if kind == "tree-old":
+            # /opt/monitoring-old/m.toml: on no component boundary of the tree.
+            return str(write(host, "opt/monitoring-old/meter.toml")), False, None
+        if kind == "link-to-tree-old":
+            write(host, "opt/monitoring-old/meter.toml")
+            (root / "l").symlink_to("opt/monitoring-old", target_is_directory=True)
+            return f"{root}/l/meter.toml", False, None
+        if kind == "dot-steps-into-the-tree":
+            # '.' is no step: <root>/./opt/./monitoring/./cal is the tree's cal.
+            write(host, "keep/cal/meter.toml")
+            (install / "cal").symlink_to(root / "keep" / "cal", target_is_directory=True)
+            return f"{root}/./opt/./monitoring/./cal/meter.toml", True, None
+        if kind == "dot-steps-in-a-link-target":
+            # l -> ./opt/./monitoring/x, x -> <root>/keep/real.
+            write(host, "keep/real/meter.toml")
+            (install / "x").symlink_to(root / "keep" / "real", target_is_directory=True)
+            (root / "l").symlink_to("./opt/./monitoring/x", target_is_directory=True)
+            return f"{root}/l/meter.toml", True, None
+        if kind == "dots-after-a-link-into-the-tree":
+            # l -> <root>/opt/other: l/.. is opt (the link's target's parent, not
+            # the root), so l/../monitoring/../../keep steps through the tree.
+            write(host, "keep/meter.toml")
+            (root / "opt" / "other").mkdir()
+            (root / "l").symlink_to(root / "opt" / "other", target_is_directory=True)
+            return f"{root}/l/../monitoring/../../keep/meter.toml", True, None
+        if kind == "dots-after-a-link-out-of-opt":
+            # opt/lnk -> <root>/keep/sub: opt/lnk/../monitoring is keep/monitoring,
+            # not the tree.
+            write(host, "keep/monitoring/meter.toml")
+            (root / "keep" / "sub").mkdir()
+            (root / "opt" / "lnk").symlink_to(root / "keep" / "sub", target_is_directory=True)
+            return f"{root}/opt/lnk/../monitoring/meter.toml", False, None
+        if kind == "dots-outside":
+            write(host, "keep/meter.toml")
+            (root / "keep" / "sub").mkdir()
+            return f"{root}/keep/sub/../meter.toml", False, None
+        assert kind == "linked-working-directory-outside"
+        write(host, "keep/cal/meter.toml")
+        (root / "work").symlink_to(root / "keep" / "cal", target_is_directory=True)
+        return "meter.toml", False, root / "work"
+
+    REFUSED = ["tree-link-out", "tree-link-out-relative", "intermediate-tree-link",
+               "outside-link-in-and-out", "relative-chain-in-and-out",
+               "link-target-through-the-tree", "link-target-ending-with-a-newline",
+               "link-target-holding-a-newline", "dots-through-the-tree",
+               "dots-through-a-subdirectory", "linked-working-directory",
+               "dot-steps-into-the-tree", "dot-steps-in-a-link-target",
+               "dots-after-a-link-into-the-tree"]
+    TAKEN = ["outside-to-outside", "outside-relative-chain", "tree-old", "link-to-tree-old",
+             "dots-outside", "linked-working-directory-outside", "dots-after-a-link-out-of-opt"]
+
+    @staticmethod
+    def _linked_case(host: Host, driver: str, kind: str) -> tuple[str, bool]:
+        """INSTALL_DIR itself a link (opt/monitoring-link -> real-monitoring, whose cal
+        leads out): the value typed for ``kind``, and whether the rule refuses it."""
+        write = TOML_DRIVERS[driver][0]
+        root = host.root
+        real = root / "real-monitoring"
+        real.mkdir()
+        host.install_dir = root / "opt" / "monitoring-link"
+        host.install_dir.parent.mkdir(parents=True)
+        host.install_dir.symlink_to(real, target_is_directory=True)
+        write(host, "keep/cal/meter.toml")
+        (real / "cal").symlink_to(root / "keep" / "cal", target_is_directory=True)
+        if kind == "through-its-name":
+            return f"{host.install_dir}/cal/meter.toml", True
+        if kind == "through-its-real-path":
+            return f"{real}/cal/meter.toml", True
+        if kind == "through-a-link-to-it":
+            (root / "l").symlink_to("opt/monitoring-link", target_is_directory=True)
+            return f"{root}/l/cal/meter.toml", True
+        if kind == "real-path-old":
+            return str(write(host, "real-monitoring-old/meter.toml")), False
+        assert kind == "outside"
+        return f"{root}/keep/cal/meter.toml", False
+
+    LINKED = ["through-its-name", "through-its-real-path", "through-a-link-to-it",
+              "real-path-old", "outside"]
+
+    @staticmethod
+    def _absolute(value: str, cwd: Path | None) -> str:
+        """The value as the wizard passes it: a relative one after PWD, spelling kept."""
+        return value if value.startswith("/") else f"{cwd}/{value}"
+
+    @staticmethod
+    def _run(host: Host, driver: str, value: str, good: Path, refused: bool, *args: str,
+             cwd: Path | None = None) -> Run:
+        """``value`` typed on ``driver``'s bare-metal TOML screen, started in ``cwd`` (PWD
+        passed as named); refused: the exact box, the same screen again holding it,
+        then ``good``. Every screen checked."""
+        _, action, config, _ = TOML_DRIVERS[driver]
+        if cwd is not None:
+            host.extra["PWD"] = str(cwd)
+        run = run_setup(host, [*to_mv2("bare-metal", driver), menu("existing"), text(value),
+                               *([text(str(good))] if refused else []), yes()],
+                        "--dry-run", *args, cwd=cwd)
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*TO_MV2_NAMES["bare-metal"], action, config,
+                              *(["msgbox", config] if refused else []), "summary"]
+        boxes = [screen["text"] for screen in screens_named(run, "msgbox")]
+        assert boxes == ([INSIDE_REFUSAL.format(value, host.install_dir)] if refused else [])
+        if refused:
+            assert screens_named(run, config)[1]["init"] == value
+        return run
+
+    @staticmethod
+    def _install_sh(host: Host, driver: str, value: str,
+                    archive: bool = True) -> subprocess.CompletedProcess:
+        """install.sh's resolve_records_config on ``value``, with an archive (unless
+        ``archive`` is false), the TCP unit and ``driver``, INSTALL_DIR the host's;
+        ``accepted`` printed if it passes."""
+        script = "\n".join([f"source {shlex.quote(INSTALL_SH)}",
+                            f"INSTALL_DIR={shlex.quote(str(host.install_dir))}",
+                            "ARCHIVE=/srv/m.tar.gz" if archive else "ARCHIVE=",
+                            f"resolve_records_config {driver}",
+                            'echo "accepted"'])
+        return subprocess.run(
+            ["bash", "-c", script, "install.sh"],
+            env={"PATH": os.environ["PATH"], "DRIVERS": driver, "TCP_SERVICE": "1",
+                 TOML_DRIVERS[driver][3]: value},
+            cwd=host.root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            check=False, timeout=TIMEOUT)
+
+    @classmethod
+    def _assert_install_sh(cls, host: Host, driver: str, value: str, refused: bool) -> None:
+        result = cls._install_sh(host, driver, value)
+        if refused:
+            assert (result.returncode, result.stdout, result.stderr) == (
+                1, "", INSTALL_SH_THROUGH.format(TOML_DRIVERS[driver][3], value,
+                                                 host.install_dir))
+        else:
+            assert (result.returncode, result.stdout, result.stderr) == (0, "accepted\n", "")
+
+    @pytest.mark.parametrize("kind", REFUSED + TAKEN)
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_with_an_archive_the_walk_decides(self, host, driver, kind):
+        host.model(PI4B)
+        value, refused, cwd = self._case(host, driver, kind)
+        good = TOML_DRIVERS[driver][0](host, "keep/good.toml")
+        before = lstat_snapshot(host.root, self.FIXTURE)
+        run = self._run(host, driver, value, good, refused, *ARCHIVE_ARGS, cwd=cwd)
+        env, _ = printed_command(run.stdout)
+        taken = str(good) if refused else self._absolute(value, cwd)
+        assert f"{TOML_DRIVERS[driver][3]}={taken}" in env
+        # The links, the TOML and the tree as they were; no installer ran.
+        assert lstat_snapshot(host.root, self.FIXTURE) == before
+        assert not host.record.exists()
+        # install.sh, given the path the wizard would pass, decides alike.
+        self._assert_install_sh(host, driver, self._absolute(value, cwd), refused)
+
+    @pytest.mark.parametrize("kind", ["tree-link-out", "relative-chain-in-and-out",
+                                      "dots-through-the-tree", "linked-working-directory"])
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_esc_on_the_box_goes_back_to_the_same_screen(self, host, driver, kind):
+        host.model(PI4B)
+        host.extra["STUB_MSGBOX_STATUS"] = "255"
+        value, refused, cwd = self._case(host, driver, kind)
+        assert refused
+        good = TOML_DRIVERS[driver][0](host, "keep/good.toml")
+        before = lstat_snapshot(host.root, self.FIXTURE)
+        run = self._run(host, driver, value, good, True, *ARCHIVE_ARGS, cwd=cwd)
+        env, _ = printed_command(run.stdout)
+        assert f"{TOML_DRIVERS[driver][3]}={good}" in env
+        assert lstat_snapshot(host.root, self.FIXTURE) == before
+
+    @pytest.mark.parametrize("kind", LINKED)
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_an_install_dir_that_is_a_link(self, host, driver, kind):
+        # The box names INSTALL_DIR as the wizard got it (the link).
+        host.model(PI4B)
+        value, refused = self._linked_case(host, driver, kind)
+        good = TOML_DRIVERS[driver][0](host, "keep/good.toml")
+        before = lstat_snapshot(host.root, self.FIXTURE)
+        run = self._run(host, driver, value, good, refused, *ARCHIVE_ARGS)
+        env, _ = printed_command(run.stdout)
+        assert f"{TOML_DRIVERS[driver][3]}={good if refused else value}" in env
+        assert lstat_snapshot(host.root, self.FIXTURE) == before
+        self._assert_install_sh(host, driver, value, refused)
+
+    @pytest.mark.parametrize("missing", ["install-dir", "its-parent"])
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_a_first_install_takes_an_outside_toml(self, host, driver, missing):
+        # An archive's first install: no INSTALL_DIR yet (nor, for its-parent,
+        # its parent directory). A TOML outside it, here through an outside link,
+        # is taken; install.sh takes it too; the tree is not created.
+        host.model(PI4B)
+        if missing == "install-dir":
+            host.install_dir.parent.mkdir(parents=True)
+        TOML_DRIVERS[driver][0](host, "keep/real/meter.toml")
+        (host.root / "l").symlink_to("keep/real", target_is_directory=True)
+        value = f"{host.root}/l/meter.toml"
+        run = self._run(host, driver, value, Path(value), False, *ARCHIVE_ARGS)
+        env, _ = printed_command(run.stdout)
+        assert f"{TOML_DRIVERS[driver][3]}={value}" in env
+        self._assert_install_sh(host, driver, value, False)
+        assert not os.path.lexists(host.install_dir)
+        assert os.path.lexists(host.install_dir.parent) == (missing == "install-dir")
+
+    @pytest.mark.parametrize("kind", REFUSED)
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_without_an_archive_they_are_taken_as_given(self, host, driver, kind):
+        host.model(PI4B)
+        value, _, cwd = self._case(host, driver, kind)
+        run = self._run(host, driver, value, Path(value), False, cwd=cwd)
+        env, _ = printed_command(run.stdout)
+        assert f"{TOML_DRIVERS[driver][3]}={self._absolute(value, cwd)}" in env
+        # install.sh without an archive takes them too.
+        result = self._install_sh(host, driver, self._absolute(value, cwd), archive=False)
+        assert (result.returncode, result.stdout, result.stderr) == (0, "accepted\n", "")
+
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_docker_with_an_archive_takes_a_toml_through_a_tree_link(self, host, driver):
+        host.model(PI4B)
+        value, _, _ = self._case(host, driver, "tree-link-out")
+        run = TestTomlTheUnitWouldLose._run(host, driver, value, Path(value), *ARCHIVE_ARGS,
+                                            target="docker")
+        env, _ = printed_command(run.stdout)
+        key = "ADECWATTS_CONFIG" if driver == "adecwatts" else "MCP39F_CONFIG"
+        assert f"{key}={value}" in env
+
+    @pytest.mark.parametrize("back", [cancel("inputbox"), esc("inputbox")], ids=["cancel", "esc"])
+    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    def test_cancel_or_esc_after_a_refusal_keeps_the_earlier_answers(self, host, driver, back):
+        # A good TOML answered, Back from the summary to it, a refused one, then
+        # Cancel or Esc: the service step again holds its endpoints, the TOML
+        # screen the good TOML (not the refused one), which the command keeps.
+        host.model(PI4B)
+        _, action, config, var = TOML_DRIVERS[driver]
+        value, _, _ = self._case(host, driver, "tree-link-out")
+        good = TOML_DRIVERS[driver][0](host, "keep/good.toml")
+        service = [yes(), text("127.0.0.1:9100"), text("127.0.0.1:9101")]
+        run = run_setup(host, [
+            yes(), yes(), menu("bare-metal"), checklist(driver), *service,
+            menu("existing"), text(str(good)),
+            no(),                                       # summary: Back, to the TOML
+            menu("existing"), text(value), back,        # refused, then Cancel or Esc
+            *service,                                   # the service step again
+            menu("existing"), text(str(good)), yes()], *ARCHIVE_ARGS, "--dry-run")
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*TO_MV2_NAMES["bare-metal"], action, config, "summary",
+                              action, config, "msgbox", config,
+                              "service", "input", "input", action, config, "summary"]
+        assert [screen["text"] for screen in screens_named(run, "msgbox")] == [
+            INSIDE_REFUSAL.format(value, host.install_dir)]
+        assert [screen["init"] for screen in screens_named(run, config)] == [
+            "", str(good), value, str(good)]
+        assert [screen["init"] for screen in screens_named(run, "input")][2:] == [
+            "127.0.0.1:9100", "127.0.0.1:9101"]
+        env, _ = printed_command(run.stdout)
+        assert f"{var}={good}" in env
+
+    @pytest.mark.parametrize("kind", REFUSED + TAKEN)
+    def test_inside_install_dir_is_install_sh_s_walk(self, host, kind):
+        # Sourced: the wizard's check on the absolute path it passes.
+        value, refused, cwd = self._case(host, "adecwatts", kind)
+        result = source(f"INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
+                        f"if inside_install_dir {shlex.quote(self._absolute(value, cwd))}; "
+                        "then echo through; else echo clear; fi", cwd=host.root)
+        assert (result.stdout, result.stderr) == ("through\n" if refused else "clear\n", "")
+
+    @pytest.mark.parametrize(("links", "expected"), [(40, "through"), (41, "clear")])
+    def test_a_chain_over_forty_links_is_not_refused_here(self, host, links, expected):
+        # c1 -> c2 -> ... -> c<links> -> <INSTALL_DIR>/x: up to 40 links followed
+        # the walk reaches the tree; over 40 it stops, unrefused.
+        host.install_dir.mkdir(parents=True)
+        chain = host.root / "chain"
+        chain.mkdir()
+        for index in range(1, links):
+            (chain / f"c{index}").symlink_to(f"c{index + 1}")
+        (chain / f"c{links}").symlink_to(host.install_dir / "x")
+        result = source(f"INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
+                        f"if inside_install_dir {shlex.quote(str(chain / 'c1' / 'meter.toml'))}; "
+                        "then echo through; else echo clear; fi", cwd=host.root)
+        assert (result.stdout, result.stderr) == (f"{expected}\n", "")
+
+    @pytest.mark.parametrize("step", ["gone", "file.toml"], ids=["missing", "not-a-directory"])
+    def test_the_walk_goes_on_past_a_step_the_kernel_would_refuse(self, host, step):
+        # Amendment 5, kept open: <root>/<step>/../opt/monitoring/meter.toml is
+        # refused though <step> is missing or a file (such a path is broken
+        # anyway; C16's kept line has no readability check before the walk).
+        host.install_dir.mkdir(parents=True)
+        host.toml("file.toml")
+        value = f"{host.root}/{step}/../opt/monitoring/meter.toml"
+        result = source(f"INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
+                        f"if inside_install_dir {shlex.quote(value)}; "
+                        "then echo through; else echo clear; fi", cwd=host.root)
+        assert (result.stdout, result.stderr) == ("through\n", "")
+        assert not (host.root / "gone").exists()
+
+    @pytest.mark.parametrize(("name", "sibling"), [("mon*", "monitoring"), ("mon?", "monx"),
+                                                   ("mon[i]", "moni")])
+    def test_install_dir_s_name_is_no_pattern(self, host, name, sibling):
+        # INSTALL_DIR's name is taken literally: a sibling its name would match
+        # as a glob is outside; the tree under its own name is inside.
+        host.install_dir = host.root / "opt" / name
+        inside = host.toml(f"opt/{name}/meter.toml")
+        outside = host.toml(f"opt/{sibling}/meter.toml")
+        verdicts = []
+        for value in (inside, outside):
+            result = source(f"INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
+                            f"if inside_install_dir {shlex.quote(str(value))}; "
+                            "then echo through; else echo clear; fi", cwd=host.root)
+            verdicts.append((result.stdout, result.stderr))
+        assert verdicts == [("through\n", ""), ("clear\n", "")]
+        self._assert_install_sh(host, "adecwatts", str(inside), True)
+        self._assert_install_sh(host, "adecwatts", str(outside), False)
+
+    @pytest.mark.parametrize(("through", "expected"), [(False, "clear"), (True, "through")],
+                             ids=["never-through-the-tree", "through-the-tree"])
+    def test_a_link_loop_is_refused_only_through_the_tree(self, host, through, expected):
+        # l1 -> l2 -> l1 never meets the tree: not this rule's (the file is not
+        # readable anyway); l1 -> opt/monitoring/y -> ../../l1 meets it first.
+        host.install_dir.mkdir(parents=True)
+        if through:
+            (host.root / "l1").symlink_to("opt/monitoring/y")
+            (host.install_dir / "y").symlink_to("../../l1")
+        else:
+            (host.root / "l1").symlink_to("l2")
+            (host.root / "l2").symlink_to("l1")
+        result = source(f"INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
+                        f"if inside_install_dir {shlex.quote(str(host.root / 'l1' / 'meter.toml'))}; "
+                        "then echo through; else echo clear; fi", cwd=host.root)
+        assert (result.stdout, result.stderr) == (f"{expected}\n", "")
 
 
 # install.sh's own diagnostic per rule (resolve_records_config), told apart by its
