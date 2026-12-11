@@ -51,7 +51,7 @@ As of 2026-11-06.
 | Golden master | pass (default tier, A10); the collector's file on a 60 s capture from `wifi-sut-1` with its read times (A22) | pending: `convert.py`'s, after the DC reference | the driver's replay fixtures, against an independent decoder (default tier) |
 | V3, both drivers on one host | pending: no host carries both devices | | - |
 
-MCP39F status (2026-11-20):
+MCP39F status (2026-12-11):
 
 | Check | MCP39F511N (V5) |
 |-------|-----------------|
@@ -59,9 +59,33 @@ MCP39F status (2026-11-20):
 | Monitoring adapter, CLI and service on the live meter | pass (P6): `--check`, rich and legacy runs, `-s 1` and `-s 3`, a host-run service (start, stop, every line received, refusals); fake-meter coverage belongs to the default tier |
 | Mapping, soak, rates, loss/recovery and write audit | pass (P6, M5-M13): channel 1 = monitor B; 30-min soak with 0 failed polls; mains and USB cycles; only allowed frames written. A mains return adds the chip's own start-up silences and artifacts (recorded) |
 | Comparison with the MV2 (M4) | recorded: U -1.71 %, I +4.28 % and +4.09 %, P -1.87 % and -1.75 %; U and I outside the summed percentage terms; which meter is off is not known |
-| Docker deployment | pass on an x86_64 dev PC (Ubuntu 24.04) on 2026-11-18 at `d7d55ff`. `install-docker.sh` deployed `monitoring-mcp39f` beside the MV2's container, unprivileged, its port mapped; `--check` and a 20 s rich run through its service at the same time as the MV2's, every row received |
+| Docker deployment | pass on an x86_64 dev PC (Ubuntu 24.04) on 2026-11-18 at `d7d55ff`. `install-docker.sh` deployed `monitoring-mcp39f` beside the MV2's container, unprivileged, its port mapped; `--check` and a 20 s rich run through its service at the same time as the MV2's, every row received. On 2026-12-11 at `ae37756`, beside the PPK2 in one privileged container (`docker-compose.mcp39f-privileged.yml`), installed through the wizard (below) |
 | Accumulation interval N=0..3 (ADR 0024) | pass on the x86_64 dev PC (2026-11-19 and 2026-11-20, the driver's M14 to M16): every `-s` at the N it picks through the driver, `monitor.py` and a host-run service, the start's write only when the chip held another N, none from a check; a 30-min N=0 soak through the service with 0 failed polls, every line received and 3 false losses; a mains cut at N=0 (M15): N written back on the restoring reading, in a new segment; finding: the chip's first results after its start-up out of range (396 V, then 272 V) |
-| Wizard | deferred |
+| Wizard | pass on the x86_64 dev PC on 2026-12-11 at `ae37756`: a Docker install of the MCP39F beside the PPK2, PPS/PTP `none` (below) |
+
+On 2026-12-11 the maintainer ran the install wizard on the x86_64 dev PC from
+a checkout at `ae37756`
+([ADR 0019](adr/0019-install-wizard-in-a-self-extracting-file.md), amendment
+5): Docker, the `ppk2` and `mcp39f` drivers, the MCP39F's port its MCP2221
+`/dev/serial/by-id` link and its TOML, PPS/PTP `none`, image, container and
+Compose project `monitoring-multi` in `/opt/monitoring-multi-docker`,
+endpoints `127.0.0.1:9200` / `127.0.0.1:9201`. The command it showed and ran,
+`env ... bash install-docker.sh --ptp none`, exited 0: `docker-compose.yml`
+and `docker-compose.mcp39f-privileged.yml` (privileged, since the PPK2 is
+selected), on the host network; no group question, which the wizard asks on
+bare metal only (the user is in `dialout`, and the PC has no `gpio` group).
+Through its service (`service.client_example`, 10 s each): the PPK2
+`CEEE1D3DB694` in
+ampere-meter mode, no DUT, `--no-pps-ptp` at `-s 100`, twice: 950 rows each
+(the first 0.5 s skipped), about 0 mA, every row received; the MCP39F511N on
+mains: a rich run of 5799 records, 1001 of 1001 polls valid, 227.5 to
+228.5 V, 6.4 and 6.5 mA on its two channels; legacy runs with `--channels
+m0.ch1` and `m0.ch2`, 500 rows each, and without `--channels` refused as
+documented (the TOML enables two channels, a legacy line carries one).
+Finding: `install-docker.sh` printed a Bash diagnostic ending in
+`/proc/device-tree/model: No such file or directory` (harmless: GPIO extra
+none), fixed in `4a26a9d`. The
+deployment was removed afterwards.
 
 V1 ran after S6 on both PPK2 nodes (2026-10-12), and after S12, which changed
 how the reader reports errors to the parent, on `custom-22` (A10, 2026-10-13).
@@ -163,7 +187,7 @@ need not match.
 
 | Host | Board, OS | Device | PTP owner | Notes |
 |------|-----------|--------|-----------|-------|
-| x86_64 dev PC | Ubuntu 24.04 | Adecwatts MV2 tri master `02001109`, 6I `04001121` / `04001122` / `04001123`; on the same two monitors since 2026-11-16, an MCP39F511N on an ADM00706 demo board (MCP2221 USB bridge, `/dev/serial/by-id/usb-Microchip_Technology_Inc._MCP2221_USB-I2C_UART_Combo-if00`) | none; records drivers use the host clock | Two persistent unprivileged containers, restart `unless-stopped`, both deployed by `install-docker.sh --ptp none` at `d7d55ff` on 2026-11-18: the MV2's `monitoring-service` (Compose project `monitoring`, `/opt/monitoring-docker`, control/data `127.0.0.1:9000` / `127.0.0.1:9001`; first installed through the maintainer-operated GitLab `.run` wizard on 2026-11-02, `b38c28e`, Adecwatts `fe22ecd`, whose thirty-second rich capture received all 39,728 records, 17 series, no lost frames or dropped data) and the MCP39F's `monitoring-mcp39f` (project `monitoring-mcp39f`, `/opt/monitoring-mcp39f-docker`, `127.0.0.1:9100` / `127.0.0.1:9101`; updated to `0512e90` on 2026-11-19 for ADR 0024's accumulation interval N). V5 ran the MCP39F through a service started by hand on 127.0.0.1:19000 / 19001, before its deployment. Installer follow-ups [F01-F06](adr/0019-install-wizard-in-a-self-extracting-file.md#wizard-follow-ups-f01-f06-2026-11-02-validation). |
+| x86_64 dev PC | Ubuntu 24.04 | Since 2026-12-08: PPK2 `CEEE1D3DB694` (**ampere-meter only**, no DUT) and, since 2026-11-16, an MCP39F511N on an ADM00706 demo board (MCP2221 USB bridge, `/dev/serial/by-id/usb-Microchip_Technology_Inc._MCP2221_USB-I2C_UART_Combo-if00`). Until 2026-12-07, when it moved to another machine: the Adecwatts MV2 tri master `02001109`, 6I `04001121` / `04001122` / `04001123`, the MCP39F on its two monitors | none; the PPK2 runs with `--no-pps-ptp`, records drivers use the host clock | No persistent container since 2026-12-06, when both were removed, their deployment directories kept. The wizard's Docker install of the PPK2 and the MCP39F ran here on 2026-12-11 and was removed afterwards ([Status](#status)). Until 2026-12-06: two persistent unprivileged containers, restart `unless-stopped`, both deployed by `install-docker.sh --ptp none` at `d7d55ff` on 2026-11-18: the MV2's `monitoring-service` (Compose project `monitoring`, `/opt/monitoring-docker`, control/data `127.0.0.1:9000` / `127.0.0.1:9001`; first installed through the maintainer-operated GitLab `.run` wizard on 2026-11-02, `b38c28e`, Adecwatts `fe22ecd`, whose thirty-second rich capture received all 39,728 records, 17 series, no lost frames or dropped data) and the MCP39F's `monitoring-mcp39f` (project `monitoring-mcp39f`, `/opt/monitoring-mcp39f-docker`, `127.0.0.1:9100` / `127.0.0.1:9101`; updated to `0512e90` on 2026-11-19 for ADR 0024's accumulation interval N). V5 ran the MCP39F through a service started by hand on 127.0.0.1:19000 / 19001, before its deployment. Installer follow-ups [F01-F06](adr/0019-install-wizard-in-a-self-extracting-file.md#wizard-follow-ups-f01-f06-2026-11-02-validation). |
 | `custom-22` | Raspberry Pi CM4, Debian 13 arm64 | PPK2 `E761E53F` | host units (`ptp4l-client`, `phc2sys-client`, `pps-enable`), linuxptp 4.2, since 2026-11-06; the service in the `monitoring-service` container (`--ptp host`) | DUT externally powered: **ampere-meter only, never source mode**; `5b21b63` installed from an archive on 2026-11-07, PPS proven through the service (20 s at `-s 100`: 18 contiguous seconds of exactly 100 rows); before, `23a3772` from 2026-11-06 (until then the container ran the stack); no forge credentials on the node |
 | `custom-23` | Raspberry Pi CM4, Debian 13 arm64 | PPK2 `E6F6FC62` | host units (`ptp4l-client`, `phc2sys-client`, `pps-enable`), linuxptp 4.2, since 2026-11-06; the service in the `monitoring-service` container (`--ptp host`) | DUT externally powered: **ampere-meter only, never source mode**; `5b21b63` installed from an archive on 2026-11-07, PPS proven through the service (20 s at `-s 100`: 19 contiguous seconds of exactly 100 rows); before, `23a3772` from 2026-11-06 (until then a pre-ADR-0013 image whose container ran the stack) |
 | `wifi-sut-1` | Raspberry Pi CM4 on an IO Board 4, Debian 13 arm64 (since 2026-10-28: the former CM4, Debian 12, failed) | PPK2 `FC637F17` since 2026-10-15; its PicoScope 2206B MSO `13033/0024` and current sensor unplugged since then | host units (`ptp4l-client`, `phc2sys-client`, `pps-enable`), linuxptp 4.2; the service in the `monitoring-service` container (`--ptp host`) | the PPK2 in series with the 3.3 V of a PCIe WiFi card in a LattePanda Mu: **ampere-meter only** (A19); installed from an archive |
@@ -557,8 +581,8 @@ Pending: no host carries both devices yet (ADR 0013, question C).
 ## V4 -- Adecwatts MV2
 
 The MV2 is a records driver ([ADR 0021](adr/0021-record-drivers.md)): no
-PPS/PTP, host-clock timestamps, legacy or rich lines. Its bench is the
-x86_64 dev PC, with an MV2 tri master `02001109` and three 6I `04001121` to
+PPS/PTP, host-clock timestamps, legacy or rich lines. Its bench was the
+x86_64 dev PC until 2026-12-07, with an MV2 tri master `02001109` and three 6I `04001121` to
 `04001123` on one RJ chain, two loads (monitor A on the master's I1 and on ch1
 of every 6I, monitor B on I2 and ch2), the master's CP2102 at
 `/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0`.
