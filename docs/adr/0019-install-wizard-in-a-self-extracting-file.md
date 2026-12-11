@@ -3,7 +3,9 @@
 Status: Accepted (maintainer, 2026-10-20); implemented and bench-validated
 2026-10-20, with amendment 1 below; amendment 2 (2026-11-06) implemented,
 not bench-validated; amendments 3 (2026-12-03) and 4 (2026-12-06)
-implemented; wizard follow-ups F01-F06 below
+implemented; amendment 5 (2026-12-07 to 2026-12-11) implemented, a Docker
+install through the wizard validated on an x86_64 dev PC (2026-12-11);
+wizard follow-ups F01-F06 below
 
 ## Context
 
@@ -71,7 +73,7 @@ Maintainer decisions of 2026-10-20:
    - The Dockerfile's `GPIO_EXTRA` build argument (default `cm4`, so a manual build is unchanged) replaces the forced `cm4`. Empty installs no GPIO extra.
    - `install-docker.sh` picks it from the board as `install.sh` does: `cm4` on a CM4, `cm5` on a CM5, none elsewhere. `GPIO_EXTRA` overrides it.
    - **Behavior change:** an image built by `install-docker.sh` on a Pi 4B no longer carries gpiozero. Its runs fall back to `--no-pps-ptp`, which is the only mode that board can run.
-   - `install-docker.sh --ptp none` checks and retires nothing, and writes `MONITORING_PTP_STACK=none`.
+   - `install-docker.sh --ptp none` checks and retires nothing of the host's PPS/PTP units (amendment 5, decision 2), and writes `MONITORING_PTP_STACK=none`.
    - The entrypoint accepts `none` and runs no stack, as with `host`.
 7. **The TCP service as a host unit.**
    - `install.sh --tcp-service` (`TCP_SERVICE=1`) installs `services/monitoring-service.service`. The unit runs `python -m service.server` in `/opt/monitoring` as root, as the container does.
@@ -104,8 +106,9 @@ Maintainer decisions of 2026-10-20:
   On 2026-11-02 and 2026-11-06, raw and pipeline tests validated the USB hub
   workaround on a CM5 Lite / IO Board 5 with three hubs (one externally
   powered, two bus-powered, one of them USB 3.0); this was acquisition
-  validation, not a new wizard installation. Pi 5 hardware and Docker on
-  x86_64 remain unvalidated on a bench. See [hardware validation](../hardware-validation.md#cm5-usb-hub-workaround).
+  validation, not a new wizard installation. Pi 5 hardware remains
+  unvalidated on a bench; Docker on x86_64 was validated through the wizard
+  on an x86_64 dev PC (follow-ups F01-F06, and amendment 5). See [hardware validation](../hardware-validation.md#cm5-usb-hub-workaround).
 
 ## Tests
 
@@ -237,7 +240,8 @@ on 0.0.0.0.
    starts from them, Keep keeps them, the container probes look for the
    recorded container, the MV2's port menu preselects the recorded link when
    it is offered, and the PPS/PTP menu the recorded stack (amendment 2). A
-   directory typed under Change is not read; an unreadable `.env` (a dry run
+   directory typed under Change is not read (its settings are not loaded:
+   amendment 5, decision 6, rule 6); an unreadable `.env` (a dry run
    without root) counts as none.
 2. **Keep passes them all.** With a `.env` read, the command passes the six
    settings, even those equal to the defaults, so that neither an installer
@@ -306,11 +310,13 @@ The maintainer settled the four questions the test agents raised on
    --filter`, a regular expression. The `.env` is read as Compose reads it
    also when it starts with a byte-order mark, when `:` separates a name from
    its value, or when blanks stand around the separator or end the value, by
-   the wizard and by `install-docker.sh`, line by line; for the wizard,
+   the wizard and by `install-docker.sh`, line by line (superseded by
+   amendment 5, decision 6); for the wizard,
    quotes, a CR or a comment still mark a name or an endpoint (amendment 3). The note on a stack already
    running shows only when `container` is offered.
 7. **The old stack, as its `.env` runs it.** Moving to `ptp-container` from
-   `container`, `install-docker.sh` stops the container the old `.env` names,
+   `container`, `install-docker.sh` stops the container the old `.env` names
+   (narrowed by amendment 5, decisions 10 and 11),
    also when the deployment was renamed, running or restarting, before it
    writes any file of the new deployment: a failed stop leaves the old `.env`
    for a retry. It takes the old values as Compose applies them (a quoted
@@ -328,9 +334,10 @@ The maintainer settled the four questions the test agents raised on
    On bare metal, `install.sh` and the wizard refuse a TCP unit's TOML
    ending with a space or a tab (systemd strips them) and, with an archive,
    one inside `/opt/monitoring`, which the archive install replaces, a link
-   there included, wherever it points.
+   there included, wherever it points (extended by amendment 5, decisions 13
+   and 14).
 
-Kept open (edge cases, not fixed):
+Kept open after amendment 4 (resolved in amendment 5):
 - `install-docker.sh` does not detect a stack run by another deployment's
   container, which neither the old nor the new `.env` names; the wizard's
   hardware screen, which lists the `ptp4l`/`phc2sys` running outside the
@@ -350,6 +357,378 @@ Tests (default tier, by the test agents; each failed before the change,
 except those of 3 and of the "Installed, but adding USER to GROUPS failed"
 screen, which pin earlier behavior): `tests/test_setup_sh.py`,
 `tests/test_install_sh.py`, `tests/test_install_docker_sh.py`.
+
+## Amendment 5 (maintainer, 2026-12-07 to 2026-12-11): the `.env` as Compose reads it, each deployment's own containers, TOMLs outside the replaced tree
+
+A review of the wizard and of both installers after amendment 4 found the
+edge cases below, among them every case amendment 4 kept open. The
+maintainer decided the open choices (decisions 6, 7, 11 and 12, and the
+wording of the messages of 10 and 11); the other details follow the review's
+recommendation. Each installer refusal below comes before that installer
+changes anything, except that `install-docker.sh`'s container checks
+(decisions 10 to 12) run once Docker and Compose are available, Docker being
+installed first when it is missing. No refusal undoes what ran before it:
+the wizard's own steps (a saved TOML template, its log, `curl`) or, for a
+Docker install with the host's units, the `install.sh` run of amendment 2.
+
+The tests cite these decisions by the labels in parentheses: C5 to C17, one
+per commit, and the edge cases of the review that each fixes, E1 to E12,
+with D5 for the dry run and D6 for the `--ptp none` documentation; a
+decision's numbered rules are cited by number ("C8 rule 5").
+
+CI and documentation:
+
+1. **The wizard's fr_FR.UTF-8 cases run in CI.** Its validators are checked
+   under C.UTF-8 and fr_FR.UTF-8 (amendment 4, decision 6), but the CI image
+   had only the first, so the fr_FR.UTF-8 cases were skipped there unseen.
+   The `pytest` job now generates fr_FR.UTF-8 (maintainer, 2026-12-07), and
+   in CI a case whose locale is missing fails instead of skipping
+   (`tests/ci_support.py`'s rule; elsewhere it still skips).
+2. **(D6) The documentation as the installers run.** `docs/architecture.md`
+   and `docker/README.md` are ASCII; the wizard and the image offer the
+   MCP39F511N as well as the MV2. `install-docker.sh --ptp none` skips the
+   checks and the retirement of the host's PPS/PTP units (the "checks and
+   retires nothing" of the original decision 6), still runs the deployment
+   checks below, writes `MONITORING_PTP_STACK=none` and stops no container
+   itself; its `docker compose up -d --remove-orphans` removes the project's
+   former PTP container. Default-tier cases pin, over a `container`,
+   `ptp-container` and `host` deployment in place, that it queries and retires
+   no host unit, stops or removes no container itself, and runs one `up -d
+   --remove-orphans` without the PTP manifest (the tests' Docker stub does
+   not act out the orphan removal).
+
+The wizard:
+
+3. **(C5, D5) A dry run never installs whiptail.** With whiptail missing, a
+   dry run as root asked to install it with `apt-get` and did so on `y`,
+   though its welcome screen promises that nothing changes. A dry run now
+   stops in its preflight with `[ERROR] whiptail is missing: sudo apt-get
+   install whiptail` (status 1) before reading any answer; a real run as
+   root keeps the opt-in install. The earlier checks (root for a real run, a
+   terminal, `apt-get`) keep their order and messages.
+4. **(C6, E12) A typed deployment directory names more than the root.** `/`
+   was refused, but `//` and `///` were accepted, so a Change could deploy at
+   the filesystem root. A directory typed under Change now holds a character
+   other than `/`, and the refusal names that rule; trailing and doubled
+   slashes of a valid path are passed as typed. A launch
+   `MONITORING_DOCKER_DIR` is still taken as given.
+5. **(C7, E11) A TOML path is checked in `install.sh`'s order.** The wizard
+   checked "readable file" first, so a missing bare-metal path holding a
+   newline or a backslash, or ending with a space or a tab, got another
+   diagnostic than `install.sh` gives. For a non-empty TOML of the
+   bare-metal TCP unit, the wizard now names the first rule `install.sh`
+   would name: the characters `/etc/default/monitoring-service` cannot hold,
+   then the file itself, then, with an archive, the install tree (decision
+   13). It checks the absolute path the installer receives and names the
+   value as typed. On Docker the order stays the file, then the deployment's
+   own copy (amendment 3). An empty value gets `Not a readable file: ` (a
+   space after the colon). The messages are unchanged.
+6. **(C8, E8, E9) The `.env` is read as Compose v5.8.1 reads it**
+   (maintainer decision). Both readers, the wizard's and
+   `install-docker.sh`'s, took the file line by line (amendment 4, decision
+   6), so a quoted value spanning lines (E8), a statement after a closing
+   quote, Compose's trimming (E9: an EM SPACE (U+2003) ending a value, say)
+   or a name Compose refuses were read otherwise than Compose reads them.
+   One reader, identical in both scripts, now follows Compose's grammar,
+   but for the edge cases kept open below: an optional byte-order mark, the
+   `export` forms, names checked as Compose checks them (a file Compose
+   refuses is refused), a comment starting at ` #` (a space, then `#`), the
+   last assignment winning. Its rules:
+   1. The file is split into statements as Compose splits it: a quoted
+      value owns every line up to its closing quote (backslash escapes
+      included), so an assignment-looking line inside it assigns nothing,
+      and a statement may follow a closing quote on its line. Names are
+      compared after Compose's trimming. Every rule holds byte-wise in every
+      locale.
+   2. Each reader takes a quoted value from its opening to its closing
+      quote, newlines included, and an unquoted one without the white space
+      ending it (an EM SPACE (U+2003) included) except a CR, its comment
+      kept. The wizard thus no longer marks an endpoint followed by an EM
+      SPACE (Keep passes it without), and still marks a quoted value, a CR
+      or a comment (amendment 3).
+   3. `install-docker.sh` then applies Compose's reading: the text between
+      the quotes (escapes not decoded), or the unquoted value cut at its
+      first ` #` and stripped of the white space ending it, a CR included.
+   4. A NUL byte, which a shell string cannot hold, is read as the byte
+      0x01: in a name it refuses the file, as Compose does.
+   5. `install-docker.sh` reads the old `.env` once, right after the root
+      check, and takes the old stack, container and project from that
+      reading only. Before any change it refuses an unreadable file, `[ERROR]
+      Cannot read <dir>/.env.`, and, as `[ERROR] <dir>/.env, line <N>:
+      <reason>: fix or remove it.`, first the first statement Compose
+      refuses (`an unterminated quoted value, which Compose refuses`, `<N>`
+      the line where it opens, or `an invalid name, which Compose refuses`),
+      else the earliest final assignment of `MONITORING_PTP_STACK`,
+      `MONITORING_CONTAINER` or `COMPOSE_PROJECT_NAME` whose raw value is
+      not single-quoted and holds a `$`, even in its comment
+      (`MONITORING_PTP_STACK=container # $NOTE` is refused): `<KEY> holds a
+      '$', which Compose replaces`. As the wizard does, it switches off the
+      `allexport`, `nocasematch` and `xpg_echo` options a caller passes on.
+   6. The wizard reads the launch directory's `.env` the same way when it is
+      a readable file. From a file rule 5 refuses for its syntax or a `$`, it
+      loads no setting: its Docker settings screen names the line (`...
+      install-docker.sh refuses the file. Fix or remove it, or Change the
+      deployment directory.`), and Keep waits for a Change. Under Change, a
+      directory whose readable `.env` rule 5 refuses so is refused, and the
+      settings of an accepted one are not loaded (amendment 3). The wizard
+      does not mirror the installer's other refusals: an unreadable `.env`
+      counts as none, one that is not a file is ignored, and a link to a
+      readable file is read, where `install-docker.sh` refuses all three
+      (rule 5, decision 9).
+   7. The settings screen shows a recorded value on one line: its first 200
+      characters, then `...` when it is longer, a newline in them then shown
+      as `<LF>` and a backslash as `<backslash>`, a CR as is; so do the
+      `Recorded <KEY>=<value>` lines of decision 7. The installers receive
+      values whole.
+   8. Large files stay quick: 20000 blanks around a value, a quoted value of
+      2000 lines, 500 assignments or a 240000-byte value each measured well
+      under a second; the tests bound each at 10 s.
+7. **(C9, E10) A refused recorded port or stack asks for a replacement**
+   (maintainer decision). A recorded `ADECWATTS_PORT`, `MCP39F_PORT` or
+   `MONITORING_PTP_STACK`, from a `.env` decision 6 accepts, that Compose
+   reads otherwise than written (quoted, a CR or a newline, a ` #` comment,
+   a `$`; a stack holding a `$` gets here only single-quoted, rule 5
+   refusing the file otherwise) matched no menu item and silently lost its
+   preselection. The menu that owns it, the selected driver's port menu on
+   Docker once its links are listed or Docker's PPS/PTP menu, now says
+   `Recorded <KEY>=<value> is not accepted: choose a replacement.` and
+   offers a first, focused `(replace)` item that does not advance. Only a
+   real choice ends the refusal (for a stack that asks the consent to stop
+   the host's units, once it is given); Back and Esc keep the earlier
+   answers. Where PPS/PTP is unavailable, the Docker settings screen names
+   the refused stack and the forced `none`. A clean recorded port still
+   preselects its link only when that link is offered (amendment 3).
+
+`install-docker.sh`:
+
+8. **(C10, E5) One physical deployment directory.**
+   `MONITORING_DOCKER_DIR` was used as given: through a link followed by
+   `..`, the installer wrote under the link target's parent while Compose
+   read its `-f` files from the link's own parent. The directory is now
+   resolved once, physically, right after the arguments are parsed and
+   before any check that uses it (links before `..`, as `realpath -m` does;
+   a relative value from the working directory; a final newline kept), and
+   that one path serves the old `.env` read, every write, the records TOML
+   checks of amendment 4 and the `-f` files of the deployment's Compose
+   commands (the image build uses the manifest of the temporary source
+   tree). Without `realpath -m` (macOS), an existing directory is resolved
+   with `cd -P` (`CDPATH` ignored) and a missing one is made absolute as
+   given.
+9. **(C11, E4) Deployment files that are not regular files are refused.** A
+   directory, FIFO, socket or link at the place of a file the run writes in
+   the deployment directory made `cp` write into it or through it, block,
+   or fail after the image build. The `.env`, `docker-compose.yml` (unless
+   `--ptp-only`), each selected records driver's override and
+   `<driver>.toml` and, with `ptp-container`, `docker-compose.ptp.yml` must
+   be absent or a regular file that is not a link, or the run stops:
+   `[ERROR] <dir>/<name> exists and is not a regular file: remove it
+   first.` The type of a file the run does not write is not checked; the
+   records TOML check of amendment 4 still compares a TOML with every
+   deployment file, `docker-compose.ptp.yml` included whatever the stack.
+10. **(C12, E3) Only the deployment's own old container is stopped.**
+    Moving from `container` to `ptp-container` (`--ptp-only` included)
+    stopped whatever container held the name the old `.env` records
+    (amendment 4, decision 7). The old and new container names may differ
+    within one project (decision 11 refuses a change of project). Its
+    rules:
+    1. On such a move (the old `.env` recording `container`, or no stack),
+       the old container is stopped only when a running or restarting
+       container has the exact recorded name (one leading `/` dropped, as
+       Docker does) and the old project's labels: that project, service
+       `monitoring`, one-off `False` (never a one-off of `docker compose
+       run`). It is stopped by the full ID its query returned.
+    2. Before any change, each container name the new deployment needs is
+       checked: `<container>` unless `--ptp-only`, and `<container>-ptp`
+       with `ptp-container` (with `--ptp-only`, that name only). One `docker
+       ps -a` query per name lists its holders' project and one-off labels,
+       JSON-quoted; a holder passes only with the project deployed and the
+       one-off label exactly `False` (a missing label reads `""` and fails).
+       Otherwise: `[ERROR] The container name <name> is taken by a container
+       that is not a service container of the Compose project <project>:
+       remove or rename it first.` A name Docker cannot hold is not queried.
+    3. A failed stop still leaves the old `.env` for a retry.
+11. **(C13, E2) No in-place project rename, no project in use elsewhere**
+    (maintainer, 2026-12-07: refuse, with the remedy). Deploying another
+    Compose project in a directory whose `.env` records one that still has
+    containers left them running beside the new ones, and a project new to
+    the directory that already had containers elsewhere had them recreated
+    or removed by `up --remove-orphans`. A `.env` whose
+    `COMPOSE_PROJECT_NAME` is missing or empty records the project
+    `monitoring`. A failing `docker ps` ends the run, and the maintainer
+    accepted the wording of these messages and of decision 10's on
+    2026-12-08. Its rules, before any change:
+    1. The `.env` records another project, which still has containers (any
+       state): refused, `[ERROR] <dir>/.env records the Compose project
+       <old>, which still has containers: take it down first (docker compose
+       -p <old> down --remove-orphans), or keep MONITORING_PROJECT=<old>.`
+       (`down` alone leaves the one-off containers of `docker compose run`.)
+    2. The project deployed is new to the directory (no `.env`, or one
+       recording another project) and the Docker daemon has containers with
+       its project label, in any state, wherever they were created: refused,
+       `[ERROR] The Compose project <project> already has containers of
+       another deployment: choose another MONITORING_PROJECT, or take that
+       one down first.`
+    3. A same-project rerun, a rename after the old project was taken down,
+       and a new project without containers proceed.
+12. **(C14, E1) No stack beside another deployment's** (maintainer,
+    2026-12-07: refuse). Two PPS/PTP stacks would share the NIC and the
+    clock. With `container` or `ptp-container` (`--ptp-only` included), a
+    running, restarting or paused container outside the project deployed
+    (another project's, or one without a project label, reported as `none`)
+    refuses the run when it runs a stack: the whole environment entry
+    `MONITORING_ROLE=ptp`, or the service label `monitoring` with the whole
+    entry `MONITORING_PTP_STACK=container`. `[ERROR] A PPS/PTP stack already
+    runs in <name> (Compose project <project>): stop it first (two
+    ptp4l/phc2sys would share the NIC and the clock).` `STOP_HOST_PTP=1`
+    does not lift it; `host` and `none` are not concerned. The containers
+    are classified from one `docker container inspect` by full ID, on whole
+    environment entries, the service label and the state.
+
+`install.sh`:
+
+13. **(C15, E7) A TOML reached through the install tree is refused.** With
+    an archive, the TCP unit's TOML was refused only when the file, its
+    links resolved, or its name, its directory's links resolved, lay in
+    `/opt/monitoring` (amendment 4, decision 8). A final link in the tree
+    pointing outside was caught, but not a path through a directory link in
+    the tree that leads outside (`/opt/monitoring/cal/m.toml`, `cal` a link
+    to `/srv/cal`), nor one through a link elsewhere that enters the tree
+    and leaves it again, though the archive install deletes that link and
+    the unit keeps a broken path. `install.sh` now walks the path from `/`
+    one component at a time, each link followed one hop at a time (a
+    newline in a link target walked as is), and refuses the TOML when any
+    step lies in the tree, on a component boundary (`/opt/monitoring-old`
+    stays outside). The wizard calls the same check. Messages unchanged;
+    without an archive, nothing changes.
+14. **(C16, E6) A kept TOML line inside the replaced tree is refused.** An
+    archive reinstall of the TCP unit keeps, for each records driver whose
+    variable is not given, that driver's earlier line of
+    `/etc/default/monitoring-service`, also one pointing through
+    `/opt/monitoring`: the unit then restarted with a missing TOML. Right
+    after the root check, before any change, the last line starting
+    `<VAR>=` is now checked for each such driver, whatever `DRIVERS` holds,
+    an absent or empty value skipped. A value through the tree, or a
+    relative one (the unit runs in the tree), is refused, naming the
+    variable and the remedy: `[ERROR] /etc/default/monitoring-service keeps
+    <VAR>=<value>, inside /opt/monitoring, which the archive install
+    replaces: give <VAR> a TOML outside it, or <VAR>= to remove the line.`
+    A value with a leading or trailing space or tab, a CR or a backslash
+    anywhere, or an opening quote is refused without a walk (`... which
+    install.sh does not write that way: ...`). Giving a variable, even
+    empty, lifts the check for its own driver only: the other driver's kept
+    line can still stop the install. A safe line, or a run without an
+    archive or without the TCP unit, changes nothing.
+15. **(C17) No shell error on a host without a device tree** (at the
+    maintainer's request, after the validation below). On a host without
+    `/proc/device-tree/model` (a PC), `board_model`'s input redirection
+    failed before its `2>/dev/null` applied, so both installers printed a
+    Bash diagnostic, the script and line number followed by
+    `/proc/device-tree/model: No such file or directory`, into the install
+    output. Their standard error is now silenced first, as `setup.sh`
+    already did; the model read and the GPIO extra it selects are
+    unchanged.
+
+The list kept open after amendment 4 is resolved: the quoted value spanning
+lines by decision 6 (E8); another deployment's stack, the project renamed in
+place and the old container's name by decisions 12, 11 and 10 (E1, E2, E3);
+the TOML through a link and the kept TOML line by decisions 13 and 14 (E7,
+E6).
+
+Kept open (edge cases, not fixed):
+- In the `.env`:
+  - escapes inside a quoted value are not decoded (`install-docker.sh`
+    compares the text between the quotes);
+  - a NUL byte in a value is read as the byte 0x01 (a shell string holds no
+    NUL);
+  - a non-ASCII character in a name, other than white space and the
+    byte-order mark, is taken as a letter, where Compose refuses a
+    non-letter such as the euro sign;
+  - a bare name (no `=`) takes its value from Compose's environment, not
+    the file: neither reader gives it one;
+  - an interpolation error in a value the installers do not read (`${B`,
+    say) is reported by Compose only;
+  - a bare `export` as the file's last bytes, without a newline, is refused
+    here and accepted by Compose;
+  - pathological shapes may take seconds to read (thousands of blanks
+    inside an unquoted value, hundreds of quoted assignments on one line);
+  - a recorded value too long for one argument (about 128 KiB) makes
+    whiptail fail on Change's input box and on a menu item that shows it in
+    full (the `ptp-container` item names the container): fix the file by
+    hand.
+- A launch `MONITORING_DOCKER_DIR` that is relative, or names a missing
+  directory before `..`: the wizard reads the `.env` the kernel finds there,
+  `install-docker.sh` the one at the physically resolved path (decision 8).
+- The settings screen's 200-character cut counts characters in a UTF-8
+  locale and bytes in the C locale, where it may split a multibyte character
+  (display only).
+- The old container's query of a move to `ptp-container` stays in the
+  deploy step, after the source fetch, the build and any retirement of the
+  host's units: a Docker daemon failing then ends the run there, before any
+  file of the deployment is written.
+- A link put in place of a deployment file or of the `.env` after the
+  checks can redirect a later write: the deployment directory may belong to
+  another user, and on macOS the installer runs without root.
+- Two installer runs at once on one Docker daemon can both pass decision
+  12's check.
+- A container of the same project but of another service, holding the old
+  monitoring container's name, is left by the stop (decision 10, rule 1);
+  `up --remove-orphans` removes it only when its service is not in the new
+  manifests.
+- A `.env` copied from another deployment directory with the same project
+  passes as a same-project rerun (the project's working directory is not
+  compared).
+- Decision 12 classifies a one-off container of `docker compose run` by its
+  environment like any other: another project's one-off that inherited the
+  stack's marker refuses the run; one of the project deployed is not
+  foreign.
+- Decision 12's message shows the other project's name as JSON quotes it (a
+  backslash or a double quote escaped).
+- Decisions 13 and 14 walk on past a missing component or one that is not a
+  directory (such a path is broken anyway, and is refused once it reaches
+  the tree). The walk follows at most 40 links: a path still outside the
+  tree then is not refused by them. A given TOML meets the readability check
+  before the walk, which refuses a looping one; a kept line has no
+  readability check, and stays.
+- They are conservative: a path through the tree is refused even where the
+  archive install would not delete it (`.venv`, `.python` and `bin` are
+  kept; the target of a linked `/opt/monitoring` is not cleaned).
+- A device-tree model whose read fails partway (an I/O error) still yields
+  its first part, as before decision 15.
+
+Validation (2026-12-11, x86_64 dev PC, Ubuntu 24.04): the maintainer ran the
+wizard from a checkout at `ae37756` (decisions 1 to 12) with
+`MONITORING_DOCKER_DIR=/opt/monitoring-multi-docker`: Docker, the drivers
+`ppk2` and `mcp39f`, the MCP39F511N's port its MCP2221 `/dev/serial/by-id`
+link, its TOML, PPS/PTP `none`; Change: image, container and project
+`monitoring-multi`, endpoints `127.0.0.1:9200` and `127.0.0.1:9201`. The
+command shown, `env ... bash install-docker.sh --ptp none`, was the one run;
+it exited 0. The compose files were `docker-compose.yml` and
+`docker-compose.mcp39f-privileged.yml` (privileged, the PPK2 being
+selected), on the host network. No group question was asked: the wizard
+asks it on bare metal only. The user was already in `dialout`, and the PC
+has no `gpio` group. Through the service, with `service.client_example`,
+10 s each:
+- the PPK2 `CEEE1D3DB694` in ampere-meter mode, no DUT, `--no-pps-ptp` at
+  `-s 100`, twice: 950 rows each (the first 0.5 s skipped, as
+  [docs/architecture.md](../architecture.md) says), about 0 mA, every row
+  received;
+- the MCP39F511N (ADM00706 board, MCP2221 bridge) on mains: a rich run of
+  5799 records, 1001 of 1001 polls valid, 227.5 to 228.5 V, 6.4 and 6.5 mA
+  on its two channels; legacy runs with `--channels m0.ch1` and `m0.ch2`,
+  500 rows each; a legacy run without `--channels` refused as documented
+  (the TOML enables two channels, a legacy line carries one).
+
+Finding: `install-docker.sh` printed a Bash diagnostic ending in
+`/proc/device-tree/model: No such file or directory` on this PC (harmless:
+GPIO extra none); decision 15 (`4a26a9d`) fixes it. The deployment was
+removed afterwards. See [hardware validation](../hardware-validation.md#status).
+
+Tests (default tier, by the test agents, on each changed behavior and on
+the behavior it keeps, such as a real run's whiptail prompt or a
+same-project rerun; the `--ptp none` cases of decision 2 pin earlier
+behavior only; in CI, the C.UTF-8 and fr_FR.UTF-8 cases fail when their
+locale is missing): `tests/test_setup_sh.py`, `tests/test_install_sh.py`,
+`tests/test_install_docker_sh.py`.
 
 ## Wizard follow-ups F01-F06 (2026-11-02 validation)
 
