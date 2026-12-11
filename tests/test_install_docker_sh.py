@@ -529,6 +529,66 @@ class TestGpioExtra:
         assert 'FORCE_EXTRA="${GPIO_EXTRA}"' in lines[run[0]].split()
         assert "FORCE_EXTRA=cm4" not in lines[run[0]]
 
+
+# The board's model file; CI's container and the x86_64 dev PC have none.
+DEVICE_TREE_MODEL = Path("/proc/device-tree/model")
+
+
+def require_no_device_tree() -> None:
+    """Skip (fail in CI) when this host has a device tree: the cases need its absence."""
+    if DEVICE_TREE_MODEL.exists():
+        skip_unless_ci(f"{DEVICE_TREE_MODEL} exists on this host")
+
+
+class TestNoDeviceTree:
+    """On a host without /proc/device-tree/model, install-docker.sh's own board_model is
+    silent (C17): nothing on stdout or stderr, status 0; the GPIO extra none unless given.
+
+    The input redirection used to fail before its ``2>/dev/null`` applied:
+    ``install-docker.sh: line 387: /proc/device-tree/model: No such file or
+    directory`` in the install log. Every other test stubs board_model.
+    """
+
+    def test_its_board_model_is_silent(self):
+        require_no_device_tree()
+        result = subprocess.run(
+            ["bash", "-c", f"source {shlex.quote(str(INSTALL_DOCKER_SH))}; board_model; "
+                           'echo "status=$?"'],
+            env={"PATH": os.environ["PATH"]}, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, check=False, timeout=60)
+        assert (result.returncode, result.stdout, result.stderr) == (0, "status=0\n", "")
+
+    @pytest.mark.parametrize(("env", "expected"), [
+        ({}, ""), ({"GPIO_EXTRA": "cm4"}, "cm4"), ({"GPIO_EXTRA": "cm5"}, "cm5"),
+        ({"GPIO_EXTRA": ""}, ""),
+    ], ids=["unset", "given-cm4", "given-cm5", "given-empty"])
+    def test_the_extra_is_none_unless_given(self, tmp_path, env, expected):
+        require_no_device_tree()
+        result, _, _ = call(tmp_path, "resolve_gpio_extra; "
+                                      """sh -c 'echo "GPIO=${MONITORING_GPIO_EXTRA-unset}"'""", env)
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == "", result.stderr
+        assert result.stdout.splitlines() == [f"[INFO] GPIO extra: {expected or 'none'}",
+                                              f"GPIO={expected}"]
+
+    def test_an_install_says_nothing_of_it(self, tmp_path):
+        # A whole run reaching the model read: no device-tree message
+        # anywhere, the image built without a GPIO extra.
+        require_no_device_tree()
+        probe = tmp_path / "probe-bin"
+        probe.mkdir()
+        (probe / "docker").write_text(
+            '#!/bin/sh\ncase "$1 $2" in ps*|inspect*|"container inspect"|"container ls") exit 0 ;; '
+            'esac\necho "+ docker $* [GPIO=${MONITORING_GPIO_EXTRA-unset}]"\n')
+        (probe / "docker").chmod(0o755)
+        result, commands, src = call(tmp_path, f"PATH={probe}:$PATH; main",
+                                     {"MONITORING_DOCKER_DIR": str(tmp_path / "deploy")})
+        assert result.returncode == 0, result.stderr
+        assert "device-tree" not in result.stdout + result.stderr, result.stderr
+        assert "[INFO] GPIO extra: none" in result.stdout.splitlines()
+        assert [c for c in commands if c.endswith("build [GPIO=]")] == [
+            f"docker compose -f {src}/docker/docker-compose.yml build [GPIO=]"]
+
     def test_compose_passes_it_cm4_when_unset_empty_when_empty(self):
         # ${VAR-default}: the default only when unset, so an empty value (no
         # GPIO extra) reaches the build; ${VAR:-default} would make it cm4.

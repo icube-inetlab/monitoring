@@ -590,7 +590,8 @@ install_from_archive() {
 }
 
 board_model() {
-    tr -d '\0' </proc/device-tree/model 2>/dev/null || true
+    # stderr silenced first: a failed input redirection reports before it.
+    tr -d '\0' 2>/dev/null </proc/device-tree/model || true
 }
 
 setup_python_env() {

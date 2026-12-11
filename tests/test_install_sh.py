@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from ci_support import skip_unless_ci
 from drivers.registry import DRIVERS
 from service_support import service_stop_worst_case_s
 from shellcheck_support import shellcheck_at_error_level
@@ -84,7 +85,7 @@ def _script(statements, model="", real=()):
         """uv() { local arg; printf '+ uv'; for arg in "$@"; do printf ' %q' "$arg"; done; echo; }""",
         *[f"{name}() {{ :; }}" for name in ("require_root", "ensure_git", "ensure_uv")
           if name not in real],
-        f"board_model() {{ printf %s {shlex.quote(model)}; }}",
+        *([] if model is None else [f"board_model() {{ printf %s {shlex.quote(model)}; }}"]),
         statements,
     ])
 
@@ -111,9 +112,10 @@ def call(statements, env=None, model="", stdin=subprocess.DEVNULL, real=(), cwd=
 
     Each stub prints the command it stands for as ``+ <command>``, ``uv`` with
     each argument shell-quoted (an empty one shows as ``''``); ``board_model``
-    reports ``model``. ``require_root``, ``ensure_git`` and ``ensure_uv`` do
-    nothing, except those ``real`` names. Only PATH and ``env`` reach the
-    script, so the caller's own DRIVERS, FORCE_EXTRA, ... do not. Its standard
+    reports ``model`` (None: install.sh's own, not stubbed). ``require_root``,
+    ``ensure_git`` and ``ensure_uv`` do nothing, except those ``real`` names.
+    Only PATH and ``env`` reach the script, so the caller's own DRIVERS,
+    FORCE_EXTRA, ... do not. Its standard
     input is ``stdin``, ``/dev/null`` by default, and it starts in ``cwd`` (the
     test's by default). Bounded: a prompt left unanswered fails the test
     instead of hanging the suite. Returns the completed process and the stubbed
@@ -3777,3 +3779,54 @@ class TestKeptRecordsConfigs:
         assert run.install_dir == tmp_path / "lp" / "opt"
         self._refused(run, earlier, KEPT_INSIDE.format(
             run.env_file, ADECWATTS_VAR, value, tmp_path / "lp" / "opt"), links)
+
+
+# The board's model file; CI's container and the x86_64 dev PC have none.
+DEVICE_TREE_MODEL = Path("/proc/device-tree/model")
+
+
+def require_no_device_tree() -> None:
+    """Skip (fail in CI) when this host has a device tree: the cases need its absence."""
+    if DEVICE_TREE_MODEL.exists():
+        skip_unless_ci(f"{DEVICE_TREE_MODEL} exists on this host")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestNoDeviceTree:
+    """On a host without /proc/device-tree/model, install.sh's own board_model is silent
+    (C17): nothing on stdout or stderr, status 0, the model empty.
+
+    The input redirection used to fail before its ``2>/dev/null`` applied, so
+    bash printed ``/proc/device-tree/model: No such file or directory`` with
+    the script's line number. Every other test stubs board_model.
+    """
+
+    def test_its_board_model_is_silent(self):
+        require_no_device_tree()
+        result = subprocess.run(
+            ["bash", "-c", f"source {shlex.quote(str(INSTALL_SH))}; board_model; "
+                           'echo "status=$?"'],
+            env={"PATH": os.environ["PATH"]}, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, check=False, timeout=60)
+        assert (result.returncode, result.stdout, result.stderr) == (0, "status=0\n", "")
+
+    @pytest.mark.parametrize("env", [{}, {"DRIVERS": "ppk2,picoscope", "INSTALL_DEV": "1"}],
+                             ids=["default", "both-dev"])
+    def test_an_install_reads_no_model_and_says_nothing_of_it(self, tmp_path, env):
+        # The model read (FORCE_EXTRA unset), none found: no GPIO extra, no
+        # lgpio build tools, as with an empty model; no device-tree message.
+        require_no_device_tree()
+        result, commands = call(f"INSTALL_DIR={tmp_path}; main",
+                                {"INSTALL_SERVICES": "0", **env}, model=None)
+        assert result.returncode == 0, result.stderr
+        assert "device-tree" not in result.stdout + result.stderr, result.stderr
+        assert result.stderr == "", result.stderr
+        drivers = env.get("DRIVERS", "ppk2").split(",")
+        submodules = " ".join("picoscope_mso" if d == "picoscope" else d for d in drivers)
+        assert commands == [
+            f"git clone {REPO_URL} {tmp_path}",
+            f"git -C {tmp_path} submodule update --init --recursive -- {submodules}",
+            "uv sync " + " ".join(f"--extra {d}" for d in drivers)
+            + (" --group dev" if env.get("INSTALL_DEV") else ""),
+            "install_cli",
+        ]

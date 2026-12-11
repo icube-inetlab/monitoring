@@ -384,7 +384,8 @@ resolve_deploy_dir() {
 }
 
 board_model() {
-    tr -d '\0' </proc/device-tree/model 2>/dev/null || true
+    # stderr silenced first: a failed input redirection reports before it.
+    tr -d '\0' 2>/dev/null </proc/device-tree/model || true
 }
 
 # The image's GPIO extra, as install.sh picks the extra from the board's model:
