@@ -9,6 +9,27 @@ kept in the laboratory's internal repository.
 
 ## Unreleased
 
+### PPS/PTP rows spread over each second (ADR 0026)
+
+Fixed:
+- In PPS/PTP mode the samples of each PPS period are spread over its second:
+  at full rate sample j of a period of N samples is at
+  `j * 1 000 000 / N` us rounded half up, N rows, none merged and no gap before the
+  next second; the rows used to sit on a fixed 10 us grid, up to 20-40 us
+  from their samples' positions by the end of a second whose period was not
+  exactly 100 000 samples.
+- At a reduced rate R, bucket i holds samples `floor(i N / R)` to
+  `floor((i + 1) N / R) - 1`, its row stamped at its first sample: for an R
+  that divides 1 000 000, 0 to 10 us before the old `i * 1 000 000 / R` grid
+  point.
+
+Changed:
+- A full-rate second holds one row per sample of its PPS period, 99 500 to
+  100 500 rows, no longer at most 100 000. A period of exactly 100 000
+  samples gives the same rows as before at full rate and at an `-s` that
+  divides 100 000. Labels and the row format are unchanged; the PicoScope
+  gets the same rule.
+
 ## 0.1.0 (2026-12-05)
 
 ### The repositories move to GitHub
