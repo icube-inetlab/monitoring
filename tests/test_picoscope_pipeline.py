@@ -205,6 +205,34 @@ def on_stream_time(chunks: list, first_second: int) -> list:
     return timed
 
 
+def approx_each(values, abs: float) -> list:
+    """``pytest.approx(values, abs=abs)`` item by item, for ``first_difference``.
+
+    The same check as comparing the list with ``pytest.approx`` (each item
+    within ``abs``, no relative tolerance, the same length), reported at its
+    first differing item instead of over a whole second's rows.
+    """
+    return [pytest.approx(value, abs=abs) for value in values]
+
+
+@pytest.mark.parametrize(("actual", "equal"), [
+    ([21.0, 1_000.0], True),
+    ([21.0 + 5.9e-5, 1_000.0 - 5.9e-5], True),
+    ([21.0 + 6.1e-5, 1_000.0], False),
+    ([21.0, 1_000.0 - 6.1e-5], False),
+    ([21.0, 1_000.0 * (1 + 1e-6)], False),  # 1e-3 off: no relative tolerance
+    ([21.0], False),
+    ([21.0, 1_000.0, 0.0], False),
+    ([], False),
+])
+def test_approx_each_checks_what_pytest_approx_of_the_list_checks(actual, equal):
+    # The long comparisons below moved from `== pytest.approx(list, abs=6e-5)`
+    # to `first_difference(..., approx_each(list, abs=6e-5))`: both agree.
+    expected = [21.0, 1_000.0]
+    assert (actual == pytest.approx(expected, abs=6e-5)) is equal
+    assert (first_difference(actual, approx_each(expected, abs=6e-5)) is None) is equal
+
+
 def rows(path) -> list[tuple[str, int, float]]:
     """The output as (second, microseconds, current_mA) rows."""
     parsed = []
@@ -242,11 +270,12 @@ class TestPpsPtp:
         for second in range(SECONDS):
             block = output[second * SECOND:(second + 1) * SECOND]
             assert {row[0] for row in block} == {str(first_second + second)}
-            assert [row[1] for row in block] == list(range(0, 1_000_000, 10))
+            assert first_difference([row[1] for row in block],
+                                    list(range(0, 1_000_000, 10))) is None
             # The second opens on its PPS edge: row i is sample i after it.
             first = FIRST_EDGE + second * SECOND
-            assert [row[2] for row in block] == pytest.approx(
-                [expected_mA(first + i) for i in range(SECOND)], abs=6e-5)
+            assert first_difference([row[2] for row in block], approx_each(
+                [expected_mA(first + i) for i in range(SECOND)], abs=6e-5)) is None
         assert caplog.messages.count(f"PPS period = {SECOND} samples") == SECONDS
         assert f"FIRST Unix time found: {first_second}" in caplog.messages
         assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
@@ -254,9 +283,10 @@ class TestPpsPtp:
     def test_reduced_rate_rows_average_each_second(self, run):
         output, first_second = run(100)
 
-        assert [row[0] for row in output] == [str(first_second + second)
-                                              for second in range(SECONDS) for _ in range(100)]
-        assert [row[1] for row in output] == list(range(0, 1_000_000, 10_000)) * SECONDS
+        assert first_difference([row[0] for row in output], [
+            str(first_second + second) for second in range(SECONDS) for _ in range(100)]) is None
+        assert first_difference([row[1] for row in output],
+                                list(range(0, 1_000_000, 10_000)) * SECONDS) is None
         expected = [mean(expected_mA(FIRST_EDGE + second * SECOND + row * 1000 + i)
                          for i in range(1000))
                     for second in range(SECONDS) for row in range(100)]
@@ -278,7 +308,8 @@ class TestPpsPtp:
                 expected_stamps.append((str(first_second + second), spread_offset(start, n)))
                 expected_mA_values.append(mean(expected_mA(edge + i) for i in range(start, end)))
         assert first_difference([(row[0], row[1]) for row in output], expected_stamps) is None
-        assert [row[2] for row in output] == pytest.approx(expected_mA_values, abs=6e-5)
+        assert first_difference([row[2] for row in output],
+                                approx_each(expected_mA_values, abs=6e-5)) is None
         # The rows per second: N at the full rate, else min(R, N).
         per_second = [sum(1 for row in output if row[0] == str(first_second + second))
                       for second in range(len(periods))]
@@ -329,9 +360,9 @@ class TestNoPpsPtp:
 
         # The first half second is dropped (NOPTP_WARMUP_S), the rest kept whole.
         kept = range(SECOND // 2, streamed)
-        assert self.stamps(output) == self.timeline(first_read, kept)
-        assert [row[2] for row in output] == pytest.approx([expected_mA(k) for k in kept],
-                                                           abs=6e-5)
+        assert first_difference(self.stamps(output), self.timeline(first_read, kept)) is None
+        assert first_difference([row[2] for row in output],
+                                approx_each([expected_mA(k) for k in kept], abs=6e-5)) is None
 
     def test_reduced_rate_rows_average_consecutive_samples(self, run):
         output, first_read, streamed = run(1000)
