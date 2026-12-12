@@ -8,6 +8,7 @@
           (current samples and digital channels D0/D1)
         - Extracts consumption data, PPS pulses, and Unix timestamps
         - Synchronizes timestamps for accurate measurement logging
+        - Spreads each PPS period's samples over its second (ADR 0026)
         - Averages the current (mA) of consecutive samples into each row at a
           reduced rate (-s)
         - Writes results to an output file
@@ -35,7 +36,7 @@ from .sinks import RowSink, make_sink
 # PPK2 full sampling rate (samples per second), which every device must deliver
 # (ADR 0013 contract): the collectors refuse a device that declares another.
 PPK2_SAMPLE_RATE_HZ = 100_000
-# Microseconds in one second, used to spread averaged rows over the second.
+# Microseconds in one second, used to spread each PPS period's rows over it.
 MICROSECONDS_PER_SECOND = 1_000_000
 # Sample spacing at full rate (1 / PPK2_SAMPLE_RATE_HZ), expressed in microseconds.
 SAMPLE_INTERVAL_US = 10
@@ -64,53 +65,17 @@ NO_PPS_EXIT_CODE = 2
 
 logger = logging.getLogger("Data collector")
 
-# helper function to split a list into n sublists as evenly as possible
-def split_list(original_list: list, num_lists: int) -> list[list]:
+def sample_offset_us(index: int, period_samples: int) -> int:
+    """Position of sample ``index`` within its PPS period, in whole microseconds.
+
+    The PPS edges bound the second and the device takes its ``period_samples``
+    samples at even intervals of its own clock, so sample ``index`` lies
+    ``index / period_samples`` of the way through the second (ADR 0026). The
+    position is rounded half up, in integers: exact, and within 0.5 us of
+    ``index * 1_000_000 / period_samples``.
     """
-    Split `original_list` into `num_lists` non-empty sublists as evenly as possible.
-
-    The original order is preserved. Each sublist gets either:
-    - `len(original_list) // num_lists` elements, or
-    - one extra element for the first `len(original_list) % num_lists` sublists.
-
-    Args:
-        original_list: Source list to partition.
-        num_lists: Requested number of output sublists.
-
-    Returns:
-        Evenly distributed sublists.
-
-    Raises:
-        ValueError: If `num_lists` is less than or equal to 0, or if
-            `original_list` is empty (every sublist must be non-empty).
-    """
-    # Each argument is rejected on its own merits, before num_lists is capped:
-    # capping first turned an empty input into "num_lists must be greater than 0",
-    # an error about the argument that was actually fine.
-    if num_lists <= 0:
-        raise ValueError("num_lists must be greater than 0")
-    if not original_list:
-        raise ValueError("original_list must not be empty")
-
-    # Ensure num_lists does not exceed the list length
-    num_lists = min(num_lists, len(original_list))
-
-    # Calculate the base size of each sublist and the remainder
-    avg_len = len(original_list) // num_lists
-    remainder = len(original_list) % num_lists
-
-    # Create the result list to hold the sublists
-    result = []
-    start = 0
-
-    # Iterate through the number of lists to create each sublist
-    for i in range(num_lists):
-        # Distribute the remainder elements evenly across the sublists
-        end = start + avg_len + (1 if i < remainder else 0)
-        result.append(original_list[start:end])
-        start = end  # Move the start index to the next sublist
-
-    return result
+    return ((2 * MICROSECONDS_PER_SECOND * index + period_samples)
+            // (2 * period_samples))
 
 
 def exact_mean(values: list[float]) -> float:
@@ -146,15 +111,22 @@ def exact_mean(values: list[float]) -> float:
 
 def average_second_rows(one_sec_samples: list[float],
                         samples_per_sec: int) -> list[tuple[int, float]]:
-    """Average one second of raw samples into evenly spaced output rows.
+    """Spread one PPS period's samples over its second as output rows (ADR 0026).
 
-    The samples collected during one second are partitioned into at most
-    `samples_per_sec` buckets (see `split_list`); each bucket is averaged and
-    placed at a fixed time offset within the second.
+    The PPS edges bound the second, and its N samples are spread over it: each
+    row is stamped at its first sample's position, ``sample_offset_us``. At full
+    rate (``samples_per_sec`` of PPK2_SAMPLE_RATE_HZ), and whenever the period
+    holds no more samples than the rows asked for, every sample is a row: N
+    rows, none merged, no gap before the next PPS edge. At a reduced rate R
+    below N, bucket i holds samples ``i * N // R`` up to ``(i + 1) * N // R``:
+    R buckets whose sizes differ by at most one sample, spread evenly over the
+    second, each averaged into one row. A period of exactly 100 000 samples
+    gives the 10 us grid at full rate and the ``1_000_000 / R`` grid for an R
+    that divides it.
 
     Args:
-        one_sec_samples: raw current samples (in microamperes) collected during
-            one second.
+        one_sec_samples: raw current samples (in microamperes) of one PPS
+            period.
         samples_per_sec: requested number of output rows per second.
 
     Returns:
@@ -162,30 +134,37 @@ def average_second_rows(one_sec_samples: list[float],
         offset within the second and ``current_mA`` is the bucket average
         converted to milliamperes.
     """
-    if len(one_sec_samples) > samples_per_sec:
-        # Reduced rate: partition into samples_per_sec buckets and average each.
-        # Single-element buckets (the majority when the sample count only
-        # slightly exceeds samples_per_sec) skip the averaging entirely, and the
-        # rest use exact_mean rather than statistics.mean: same value, without
-        # the Fraction overhead that dominated this path. The output is identical.
-        split_one_sec_samples = split_list(one_sec_samples, samples_per_sec)
-        interval = MICROSECONDS_PER_SECOND // len(split_one_sec_samples)
-        return [
-            (i * interval,
-             (bucket[0] if len(bucket) == 1 else exact_mean(bucket)) / MICROAMPS_PER_MILLIAMP)
-            for i, bucket in enumerate(split_one_sec_samples)
-        ]
+    period_samples = len(one_sec_samples)
+    if samples_per_sec < PPK2_SAMPLE_RATE_HZ and period_samples > samples_per_sec:
+        # Reduced rate. Every bucket holds at least one sample, since R < N.
+        # Single-element buckets skip the averaging, and the rest use
+        # exact_mean rather than statistics.mean: same value, without the
+        # Fraction overhead that dominated this path.
+        rows = []
+        start = 0
+        for i in range(1, samples_per_sec + 1):
+            end = i * period_samples // samples_per_sec
+            bucket = one_sec_samples[start:end]
+            current_uA = bucket[0] if len(bucket) == 1 else exact_mean(bucket)
+            rows.append((sample_offset_us(start, period_samples),
+                         current_uA / MICROAMPS_PER_MILLIAMP))
+            start = end
+        return rows
 
-    # Full rate: one output row per sample. Each bucket would hold a single
-    # value, whose mean is the value itself, so the averaging is skipped here:
-    # at full rate it would run ~100k times/s. The output is identical.
-    if len(one_sec_samples) < PPK2_SAMPLE_RATE_HZ * SAMPLE_LOSS_WARNING_RATIO:
-        logger.warning(f"not enough samples: one sec sample len = {len(one_sec_samples)}")
+    # One row per sample. Each bucket would hold a single value, whose mean is
+    # the value itself, so the averaging is skipped: at full rate it would run
+    # ~100k times/s.
+    if period_samples < PPK2_SAMPLE_RATE_HZ * SAMPLE_LOSS_WARNING_RATIO:
+        logger.warning(f"not enough samples: one sec sample len = {period_samples}")
 
-    interval = MICROSECONDS_PER_SECOND // len(one_sec_samples)
+    # sample_offset_us(j, period_samples), inlined: a call per sample would
+    # cost ~100k calls/s at full rate.
+    numerator_step = 2 * MICROSECONDS_PER_SECOND
+    denominator = 2 * period_samples
     return [
-        (i * interval, sample / MICROAMPS_PER_MILLIAMP)
-        for i, sample in enumerate(one_sec_samples)
+        ((j * numerator_step + period_samples) // denominator,
+         sample / MICROAMPS_PER_MILLIAMP)
+        for j, sample in enumerate(one_sec_samples)
     ]
 
 def _check_sample_rate(device: Device) -> None:
@@ -333,8 +312,8 @@ def data_collector_noptp(file_value: str | None, samples_per_sec: int, device: D
         The output format is "timestamp ; current_mA". Timestamps stay on the
         continuous system-time timeline (first read time + 10 us per raw sample);
         an averaged row is stamped at its bucket's FIRST raw sample, matching the
-        PPS-mode convention where bucket i sits at offset i * (1 s / samples_per_sec),
-        i.e. the bucket start.
+        PPS-mode convention, where a row sits at its bucket's first sample's
+        position within the second (ADR 0026).
     """
     _check_sample_rate(device)
 

@@ -11,15 +11,15 @@
       "rates": {
         "1000": {
           "count": 3000,
-          "sha256": "8555a62b11c31a04ced05c5c30859236cf9e349aed8558f5be85606a7130b691"
+          "sha256": "388f28bd3a9d30d095ed598f326404e739371578e70cca3f03b589253460bdbc"
         },
         "10000": {
           "count": 30000,
-          "sha256": "e95d6a79bd310110dda5143339a18d8308aea9e8d2277cff7bba29da726f44c8"
+          "sha256": "098679d9124683b444389949144ae94fa756b648b4586e3f7def2ae036edea10"
         },
         "100000": {
-          "count": 300000,
-          "sha256": "1dc234cd2dc964066d40030f772f12823235c5a16768ea012b7a972894c875d7"
+          "count": 300001,
+          "sha256": "68622b2e75c6832bc6dadc5a27a11a8a449d589d9c33360961754b5edd32a4e8"
         }
       }
     },
@@ -34,15 +34,15 @@
       "rates": {
         "1000": {
           "count": 59000,
-          "sha256": "beb837f78a58536c0c431b233c847be721d6534285d0b0fb6b4df67f588af196"
+          "sha256": "9710d529e37f3e622c04a4ffdc49ad8a6e63a103bdd2ec568065ac9fad037840"
         },
         "10000": {
           "count": 590000,
-          "sha256": "5fbe2a5786d45489fe5e78e6bdb3fc7f92f41cd8d4c527d72838bbb95cc50b4e"
+          "sha256": "96320d1d876143f4bfd1c63836a0edd9b5cb489b6d6f197fce7a5590441f0ed0"
         },
         "100000": {
-          "count": 5899981,
-          "sha256": "595b4970424cbb52a5f4f7f8e64590874aa972c792878b7e821f5c08afaa71a9"
+          "count": 5900008,
+          "sha256": "de435ffeaede1ded8c5d4c51e9314f0cb2cc8fc8f110cdc22571fb5cf613ae89"
         }
       }
     }

@@ -27,6 +27,8 @@ import logging
 import pytest
 
 from data_collector.data_collector import NO_PPS_EXIT_CODE, NO_PPS_TIMEOUT_S, data_collector
+from period_spread_support import bucket_starts, first_difference, spread_lines
+from period_spread_support import offset_us as spread_offset
 from serialize import rs232_deserialize, rs232_serialize
 
 SECOND = 100_000  # samples per PPS period: one second at the PPK2 rate
@@ -164,18 +166,26 @@ def _rows(path):
 def run(tmp_path, caplog):
     """Run the collector on a stream; return the labels of the written seconds."""
 
-    def run(items):
+    def run(items, lengths=None):
+        """`lengths` maps a label to its period's samples when not 100 000."""
         out = tmp_path / "out.csv"
         with caplog.at_level(logging.INFO, logger="Data collector"):
             data_collector(str(out), RATE, _FakeDevice(), _FakeQueue(items))
         rows = _rows(out)
         labels = [second for second, _, _ in rows[::RATE]]
-        # Every written second holds RATE rows under one label, at the usual offsets.
+        # Every written second holds RATE rows under one label, spread over the
+        # second by its period's length (ADR 0026): a nominal period on the
+        # tenths of the second.
         assert len(rows) == RATE * len(labels)
         for k, label in enumerate(labels):
             block = rows[k * RATE:(k + 1) * RATE]
             assert [second for second, _, _ in block] == [label] * RATE
-            assert [offset for _, offset, _ in block] == [i * 100_000 for i in range(RATE)]
+            n = (lengths or {}).get(label, SECOND)
+            if n == SECOND:
+                assert [offset for _, offset, _ in block] == [i * 100_000 for i in range(RATE)]
+            else:
+                assert [offset for _, offset, _ in block] == [
+                    spread_offset(start, n) for start in bucket_starts(n, RATE)]
             assert [current for _, _, current in block] == pytest.approx([21.0] * RATE)
         return labels
 
@@ -633,7 +643,8 @@ def test_a_first_frame_in_a_spurious_fragment_anchors_again(run, caplog, tmp_pat
     frames = [(start + 20_000,
                rs232_serialize(FIRST - 1 + k, data_bits=32, parity="even", stop_bits=1))
               for k, start in enumerate(starts)]
-    labels = run(stream(periods, frames, lead_in=lead_in, clock_steps=[(0, -0.50001)]))
+    labels = run(stream(periods, frames, lead_in=lead_in, clock_steps=[(0, -0.50001)]),
+                 lengths={FIRST + k: 99_998 for k in range(5)})
 
     assert labels == [FIRST + k for k in range(5)]
     assert_strictly_increasing(tmp_path / "out.csv")
@@ -668,9 +679,109 @@ def test_bench_and_ptp_transient_periods_are_written_as_before(run, caplog, tmp_
     # 100 089) and the bound itself (99 500, 100 500): every second written.
     periods = [99_996, 100_004, 99_759, 100_089, 99_500, 100_500, 99_996, 100_004]
     values = [FIRST + k for k in range(len(periods))]
-    labels = run(stream(periods, frames_at_edges(periods, values)))
+    labels = run(stream(periods, frames_at_edges(periods, values)),
+                 lengths=dict(zip(values, periods)))
 
     assert labels == values
     assert_strictly_increasing(tmp_path / "out.csv")
     assert off_length_errors(caplog) == []
     assert problems(caplog) == []
+
+
+# ADR 0026: the PPS edges bound the second and a written period's N samples are
+# spread over it, N rows at the full rate, min(R, N) at a reduced rate R.
+
+FULL_RATE = 100_000
+SPREAD_PERIODS = [SECOND, 99_996, 100_002, 99_500, 100_500, SECOND, 99_996]
+
+
+def sample_value(k):
+    """The current of the stream's k-th sample, in uA: no two neighbours alike."""
+    return 1_000.0 + (k % 9_973) * 1.5 + (k % 7) * 0.0625
+
+
+def valued_stream(periods, frames, lead_in=LEAD_IN):
+    """`stream()` with sample k carrying `sample_value(k)`."""
+    valued = []
+    begin = 0
+    for (samples, d0, d1), read_time in stream(periods, frames, lead_in=lead_in):
+        end = begin + len(samples)
+        valued.append((([sample_value(k) for k in range(begin, end)], d0, d1), read_time))
+        begin = end
+    return valued
+
+
+@pytest.mark.parametrize("rate", [FULL_RATE, 99_999, 1000, 10, 7])
+def test_each_period_is_spread_over_its_second(caplog, tmp_path, rate):
+    # Every period opens on its PPS edge's sample and closes before the next
+    # edge. Each is written under the same label as before (one per second,
+    # contiguous), its rows the rule's for its own samples, the next label
+    # starting at .000000 and no row at or past 1 000 000 us.
+    periods = SPREAD_PERIODS
+    values = [FIRST + k for k in range(len(periods))]
+    out = tmp_path / "out.csv"
+    with caplog.at_level(logging.INFO, logger="Data collector"):
+        data_collector(str(out), rate, _FakeDevice(),
+                       _FakeQueue(valued_stream(periods, frames_at_edges(periods, values))))
+
+    edges = [LEAD_IN]
+    for length in periods:
+        edges.append(edges[-1] + length)
+    expected = []
+    for label, n, edge in zip(values, periods, edges):
+        expected += spread_lines(label, [sample_value(k) for k in range(edge, edge + n)], rate)
+    # The file sink ends each line with " \n" (its unchanged format). Compared
+    # line by line through first_difference: pytest's own report of a failing
+    # `==` between these 700 000 lines would take hours on CI.
+    assert first_difference(out.read_text().split("\n"),
+                            [f"{line} " for line in expected] + [""]) is None
+
+    rows = _rows(out)
+    per_label = {}
+    for second, offset, _ in rows:
+        per_label.setdefault(second, []).append(offset)
+    assert list(per_label) == values
+    assert [len(per_label[label]) for label in values] == [
+        n if rate == FULL_RATE else min(rate, n) for n in periods]
+    for label in values:
+        offsets = per_label[label]
+        assert offsets[0] == 0
+        assert all(a < b for a, b in zip(offsets, offsets[1:]))
+        assert offsets[-1] < 1_000_000
+    assert_strictly_increasing(out)
+    assert off_length_errors(caplog) == []
+    assert problems(caplog) == []
+
+
+def test_full_rate_rows_close_each_second(tmp_path, caplog):
+    # Literal values: 99 996 samples end at 999 990 us (the old 10 us grid left
+    # a 50 us gap before the next edge), 100 002 also end at 999 990 (the old
+    # code merged the first two pairs), and a nominal period keeps the 10 us grid.
+    periods = [SECOND, 99_996, 100_002, SECOND]
+    values = [FIRST + k for k in range(len(periods))]
+    out = tmp_path / "out.csv"
+    with caplog.at_level(logging.INFO, logger="Data collector"):
+        data_collector(str(out), FULL_RATE, _FakeDevice(),
+                       _FakeQueue(valued_stream(periods, frames_at_edges(periods, values))))
+
+    rows = _rows(out)
+    per_label = {}
+    for second, offset, _ in rows:
+        per_label.setdefault(second, []).append(offset)
+    assert [len(per_label[label]) for label in values] == periods
+    assert first_difference(per_label[FIRST], range(0, 1_000_000, 10)) is None
+    assert first_difference(per_label[FIRST + 3], range(0, 1_000_000, 10)) is None
+    assert per_label[FIRST + 1][:3] == [0, 10, 20]
+    assert per_label[FIRST + 1][-3:] == [999_970, 999_980, 999_990]
+    assert per_label[FIRST + 2][-3:] == [999_970, 999_980, 999_990]
+    # Mid-second, each period's own N sets the offsets: half of 99 996 samples
+    # (49 998) and of 100 002 (50 001) at exactly .500000, the 10 us grid's
+    # sample 50 000 elsewhere (500 020 and 499 990).
+    assert per_label[FIRST + 1][49_998] == 500_000
+    assert per_label[FIRST + 1][50_000] == 500_020
+    assert per_label[FIRST + 2][50_001] == 500_000
+    assert per_label[FIRST + 2][50_000] == 499_990
+    # The 100 002-sample period: its first rows are single samples, not pairs.
+    edge = LEAD_IN + SECOND + 99_996
+    assert [current for second, _, current in rows if second == FIRST + 2][:2] == [
+        float(f"{sample_value(edge) / 1000:.4f}"), float(f"{sample_value(edge + 1) / 1000:.4f}")]

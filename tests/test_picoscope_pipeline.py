@@ -17,6 +17,7 @@ the real collectors decode it through the device's ``decode()``, the real
 runs in this process.
 """
 
+import bisect
 import logging
 import pickle
 import signal
@@ -29,6 +30,8 @@ import pytest
 import monitor
 from data_collector.data_collector import data_collector, data_collector_noptp
 from drivers import spawn_helper
+from period_spread_support import bucket_starts, first_difference
+from period_spread_support import offset_us as spread_offset
 from picoscope_mso.tests.fake_picosdk import FakePicoSDK, FakeUnit, Poll
 from reader import reader
 from serialize import rs232_serialize
@@ -70,18 +73,28 @@ def expected_mA(k: int) -> float:
 
 
 class Wiring:
-    """PORT0's word at the k-th sample: the PPS on D0, the Unix time on D1."""
+    """PORT0's word at the k-th sample: the PPS on D0, the Unix time on D1.
 
-    def __init__(self, first_second: int) -> None:
+    ``periods`` are the samples between consecutive edges (a unit's clock is
+    not the PPS's: ADR 0026); past the last one, the stream goes on at SECOND.
+    """
+
+    def __init__(self, first_second: int, periods: list[int]) -> None:
         self.frames = [rs232_serialize(first_second + second, data_bits=32, parity="even",
                                        stop_bits=1)
-                       for second in range(SECONDS + 1)]
+                       for second in range(len(periods) + 1)]
+        self.edges = edges_of(periods)
 
     def __call__(self, k: int) -> int:
         word = OTHER_LINES | 0b10  # D1 idles high
         if k < FIRST_EDGE:
             return word
-        second, offset = divmod(k - FIRST_EDGE, SECOND)
+        if k >= self.edges[-1]:
+            extra, offset = divmod(k - self.edges[-1], SECOND)
+            second = len(self.edges) - 1 + extra
+        else:
+            second = bisect.bisect_right(self.edges, k) - 1
+            offset = k - self.edges[second]
         if offset < PPS_SAMPLES:
             word |= 0b01
         bit = (offset - FRAME_DELAY) // BIT
@@ -91,9 +104,17 @@ class Wiring:
         return word
 
 
-def polls() -> list[Poll]:
+def edges_of(periods: list[int]) -> list[int]:
+    """The sample of each PPS edge: the first, then one closing each period."""
+    edges = [FIRST_EDGE]
+    for length in periods:
+        edges.append(edges[-1] + length)
+    return edges
+
+
+def polls(periods: list[int]) -> list[Poll]:
     """The blocks the unit streams: every sample up to the last edge, and a block past it."""
-    total = FIRST_EDGE + SECONDS * SECOND + BLOCK
+    total = edges_of(periods)[-1] + BLOCK
     blocks = -(-(total - FIRST_BLOCK) // BLOCK)
     return [Poll(FIRST_BLOCK), Poll(0), *[Poll(BLOCK)] * blocks]
 
@@ -136,15 +157,21 @@ def restore_sigalrm():
 
 
 @pytest.fixture
-def scope(monkeypatch):
+def periods() -> list[int]:
+    """The samples of each PPS period streamed; a test parametrizes it to change them."""
+    return [SECOND] * SECONDS
+
+
+@pytest.fixture
+def scope(monkeypatch, periods):
     """The fake unit, streaming the synthetic lines; the helper process runs here."""
     sdk = FakePicoSDK()
     sdk.install(monkeypatch)
     monkeypatch.setattr(spawn_helper, "call", lambda function, *args: function(*args))
     monkeypatch.delitem(sys.modules, "drivers.picoscope_adapter", raising=False)
     first_second = int(time.time())
-    unit = FakeUnit(SERIAL, maximum_value=MAXIMUM_VALUE, port0_word=Wiring(first_second),
-                    polls=polls())
+    unit = FakeUnit(SERIAL, maximum_value=MAXIMUM_VALUE,
+                    port0_word=Wiring(first_second, periods), polls=polls(periods))
     sdk.library.units.append(unit)
     yield unit, first_second
     sdk.uninstall()
@@ -234,6 +261,40 @@ class TestPpsPtp:
                          for i in range(1000))
                     for second in range(SECONDS) for row in range(100)]
         assert [row[2] for row in output] == pytest.approx(expected, abs=6e-5)
+
+    # ADR 0026: a period's N samples are spread over its second, whatever N.
+    SPREAD = [99_996, 100_002, 99_500, 100_500]
+
+    @pytest.mark.parametrize("periods", [SPREAD], ids=["off-nominal"])
+    @pytest.mark.parametrize("samples", [SECOND, 100, 7])
+    def test_each_period_is_spread_over_its_second(self, run, periods, samples, caplog):
+        output, first_second = run(samples)
+
+        expected_stamps = []
+        expected_mA_values = []
+        for second, (edge, n) in enumerate(zip(edges_of(periods), periods)):
+            starts = bucket_starts(n, samples) + [n]
+            for start, end in zip(starts, starts[1:]):
+                expected_stamps.append((str(first_second + second), spread_offset(start, n)))
+                expected_mA_values.append(mean(expected_mA(edge + i) for i in range(start, end)))
+        assert first_difference([(row[0], row[1]) for row in output], expected_stamps) is None
+        assert [row[2] for row in output] == pytest.approx(expected_mA_values, abs=6e-5)
+        # The rows per second: N at the full rate, else min(R, N).
+        per_second = [sum(1 for row in output if row[0] == str(first_second + second))
+                      for second in range(len(periods))]
+        assert per_second == [n if samples == SECOND else min(samples, n) for n in periods]
+        # Each second's last row, as literals: its last bucket's first sample,
+        # floor((R - 1) N / R), at that sample's position (the last sample at
+        # the full rate, 999 990 for every N here).
+        last = {}
+        for row in output:
+            last[row[0]] = row[1]
+        assert list(last.values()) == {
+            SECOND: [999_990, 999_990, 999_990, 999_990],
+            100: [990_000, 989_990, 990_000, 990_000],
+            7: [857_134, 857_143, 857_136, 857_134],
+        }[samples]
+        assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
 class TestNoPpsPtp:

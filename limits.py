@@ -22,8 +22,9 @@ VOLTAGE_MIN_MV = 800
 VOLTAGE_MAX_MV = 5000
 DEFAULT_VOLTAGE_MV = 5000
 
-# Output rows per second. The upper bound is the PPK2's full sampling rate; the
-# collector averages down to any lower value.
+# Requested output rows per second (-s). The upper bound is the PPK2's full
+# sampling rate, at which every sample is a row (in PPS/PTP mode, one per sample
+# of the PPS period: ADR 0026); the collector averages down to any lower value.
 SAMPLES_MIN = 1
 SAMPLES_MAX = 100_000
 DEFAULT_SAMPLES = 100_000
