@@ -41,14 +41,14 @@ As of 2026-11-06.
 | Current through the nominal sensor (0.025 ohm, gain 12) | - | fails: about 8.3 times a PPK2's reading on the same DUT, plus 0.19 A (A19); under debugging | monitor A across the 4 modules within spec over 30 min: 0.59 % on I, 0.17 % on P, the 1 % term alone (P5, H7) |
 | Over-range warning | - | pass (A3) | - |
 | D0/D1 levels, edge counts, CH B/D0 alignment, PPS periods | wired, in use | pass (A7) | not applicable: no digital input |
-| PPS/PTP timestamps | pass (`-s 100`, A10, A11), through the service (A15), on `wifi-sut-1` through its tunnel at 1000 S/s (A19); fails at full rate on `wifi-sut-1` inside a hold: a skipped Unix second labelled the rest of the run a second early (A20); reproduced, the sender's `verbose` log write blocked by the node's SD card writing back rows recorded on the node, none with no rows on the card or at 10 kS/s (A21); sender fixed (`e38b32d`), pass under SD stalls up to 5.1 s (A22); collector: labels from the PPS count (ADR 0015, `e72eb26`), pass at full rate under SD stalls and under A20's load (A22) | pass at full rate and `-s 100` (A8, A11), through the service (A9, A15), at 10 kS/s and full rate through an SSH tunnel (A16), with CH A on the current sensor at 1000 S/s (A17), in its container (A13, A14) | not applicable: host clock (ADR 0021); rates and latency on the host (driver P2), through monitoring on the host and in the container (P5) |
+| PPS/PTP timestamps | pass (`-s 100`, A10, A11), through the service (A15), on `wifi-sut-1` through its tunnel at 1000 S/s (A19); fails at full rate on `wifi-sut-1` inside a hold: a skipped Unix second labelled the rest of the run a second early (A20); reproduced, the sender's `verbose` log write blocked by the node's SD card writing back rows recorded on the node, none with no rows on the card or at 10 kS/s (A21); sender fixed (`e38b32d`), pass under SD stalls up to 5.1 s (A22); collector: labels from the PPS count (ADR 0015, `e72eb26`), pass at full rate under SD stalls and under A20's load (A22); each PPS period spread over its second (ADR 0026, `2ae6070`): pass at full rate, `-s 100` and `-s 1000` on `custom-22` and `custom-23` (ADR 0026, bench check) | pass at full rate and `-s 100` (A8, A11), through the service (A9, A15), at 10 kS/s and full rate through an SSH tunnel (A16), with CH A on the current sensor at 1000 S/s (A17), in its container (A13, A14) | not applicable: host clock (ADR 0021); rates and latency on the host (driver P2), through monitoring on the host and in the container (P5) |
 | `--no-pps-ptp` | pass (`-s 1000`, A10) | pass at full rate and `-s 1000` (A5, A6), in the service's container (A13, A14) | not applicable |
 | `--power-only`, `--stop` | pass (A10); `power_only`, `stop` through the service (A19); both before ADR 0020; since ADR 0020, `--stop` refused and `--power-off` ending `--power-only`, and `power_only`, a stale `stop`, `power_off` refused mid-run then `powered_off`, through the service on `custom-22` (ADR 0020, bench validation) | not applicable: no DUT power control | `--power-only` refused; the service's `stop` mid-run: pass, the summary and every row received (P5) |
 | DUT power held across acquisitions (`power_only`, then `start`/`stop`) | pass on `wifi-sut-1` at 1000 S/s and 10 kS/s, PPS/PTP, the card as a passive load (ADR 0014, bench validation), and again after the tech-debt fixes (A1), both with the node's PTP client masterless; with the card associated and under load (an unlimited UDP flood and a phased load) across 12 starts and stops in one hold (ADR 0014 A2); again across three acquisitions up to full rate, with a consumer on the node (A20); on `custom-22` through its tunnel at 1000 S/s and 10 kS/s (A23); runs inside a hold start on their own samples since `fdcdc9e`, on the PPK2's queue before (A24) | not applicable: no DUT power control | not applicable: no DUT power control |
 | Every row of a run reaches a consumer behind a slow link (`last_run.rows`) | pass on `custom-22` at full rate, PPS/PTP, through an SSH forward and through a 1 MB/s link (ADR 0018, bench validation) | lost 8 s of rows through `wifi-sut-1`'s tunnel at full rate before ADR 0018 (A17); not run since | every service run's rows all received on the dev PC, 2384631 in the 30-min soak (P5); no slow link tried |
 | Unplugged mid-run: clean teardown | - | pending: someone at the bench | the driver's capture ends on the lost port, exit 1 (P5, H17, master off); through monitoring: not run |
 | Next run after a SIGKILLed reader | - | pass (A5) | pending: not in H2-H19 |
-| Golden master | pass (default tier, A10); the collector's file on a 60 s capture from `wifi-sut-1` with its read times (A22) | pending: `convert.py`'s, after the DC reference | the driver's replay fixtures, against an independent decoder (default tier) |
+| Golden master | pass (default tier, A10); the collector's file on a 60 s capture from `wifi-sut-1` with its read times (A22); regenerated for ADR 0026's rows, pass on arm64 on `custom-22` and `custom-23` | pending: `convert.py`'s, after the DC reference | the driver's replay fixtures, against an independent decoder (default tier) |
 | V3, both drivers on one host | pending: no host carries both devices | | - |
 
 MCP39F status (2026-12-11):
@@ -341,8 +341,9 @@ cut -d. -f1 run.csv | uniq -c
 cut -d. -f1 run.csv | uniq | awk 'NR > 1 && $1 != p + 1 {print "gap after", p} {p = $1}'
 # Strictly increasing, unique timestamps
 cut -d' ' -f1 run.csv | LC_ALL=C sort -c -u && echo increasing
-# Offsets on the grid of a reduced rate: 1 000 000 / -s us (10000 for -s 100)
-awk -F'[. ]' -v grid=10000 '$2 % grid {bad++} END {print bad + 0, "off the grid"}' run.csv
+# Offsets at a reduced rate -s that divides 1 000 000: row i of each second at
+# i * 1 000 000 / -s us or up to 10 us before it (ADR 0026; grid 10000 for -s 100)
+awk -F'[. ]' -v grid=10000 '$1 != s {s = $1; i = 0} {g = i++ * grid} $2 > g || g - $2 > 10 {bad++} END {print bad + 0, "off the grid"}' run.csv
 # PPS periods, in samples
 grep -oE '^INFO.*PPS period = [0-9]+' run.log | grep -oE '[0-9]+$' | sort -n | uniq -c
 # Timestamp faults: anything but the startup ones below is a failure
@@ -380,9 +381,13 @@ drift`):
   that is the detector's threshold, not a fault. The criterion is V2's
   100 000 +/- 10.
 - At a reduced rate (`-s` below 100 000), exactly `-s` rows in each whole
-  second that holds more than `-s` samples. **At full rate a second holds one row per sample, at most
-  100 000** (A8): a second of 99 998 samples gives 99 998 rows on the
-  `1 000 000 // 99 998` = 10 us grid, a longer one is averaged into 100 000.
+  second that holds more than `-s` samples, row i at `i * 1 000 000 / -s` us
+  or up to 10 us before it. **At full rate a second holds one row per sample of its
+  PPS period** (ADR 0026, which supersedes A8's "at most 100 000"): the rows
+  per whole second are the `PPS period` values of the log, sample j of N at
+  `j * 1 000 000 / N` us rounded half up. A second of 99 998 samples gives 99 998 rows,
+  one of 100 003 gives 100 003, both ending at `.999990`; the offsets leave the
+  10 us grid unless the period holds exactly 100 000 samples.
 
 ## V1 -- PPK2 regression
 
@@ -402,7 +407,8 @@ on `custom-22` and `custom-23`, in ampere-meter mode.
 4. **PPS/PTP, `-s 100`, 20 s**:
    `python monitor.py -t 20 -s 100 -V -f run.csv 2> run.log`.
    Pass: 19 contiguous whole seconds (18 when the gate rejects the first
-   frame), exactly 100 rows in each, on the 10 000 us grid, strictly
+   frame), exactly 100 rows in each, on the 10 000 us grid or up to 10 us
+   before it (ADR 0026), strictly
    increasing, the epoch near now, faults only at startup. On these benches
    a PPS period holds 99 996 to 100 004 samples (ADR 0013, 2.6).
 5. **`--no-pps-ptp -s 1000`**: `python monitor.py -t 10 -s 1000 -npps -f run.csv`.
@@ -501,7 +507,7 @@ PICO -t 60 -s 100 -V -f s100.csv 2> s100.log
 
 Pass ([Checking the output](#checking-the-output)): every PPS
 period 100 000 +/- 10 samples; contiguous seconds, `-s` rows in each at
-`-s 100`, one row per sample (at most 100 000) at full rate; the first frame
+`-s 100`, one row per sample of the PPS period at full rate (ADR 0026); the first frame
 passes the ADR 0005 gate and every later decode is the previous plus one.
 `-t` counts from the reader's start, which includes the unit's 3.5 s open, so
 `-t 60` writes about 55 whole seconds. Pass on the PS2206B MSO (A8: periods

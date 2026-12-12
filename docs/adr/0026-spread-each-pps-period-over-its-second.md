@@ -1,6 +1,7 @@
 # ADR 0026 -- Spread each PPS period's samples over its second (amends 0003, 0013)
 
-Status: Accepted (maintainer, 2026-12-12); implemented 2026-12-12
+Status: Accepted (maintainer, 2026-12-12); implemented 2026-12-12 (`2ae6070`);
+bench-validated on `custom-22` and `custom-23` (below)
 
 ## Context
 
@@ -119,3 +120,24 @@ it.
 - **A dropped long period.** A period of up to 10^6 samples (a PPS missing for
   up to 10 s, ADR 0017) is spread like any other before the labeller drops it:
   about 10^6 rows built and discarded, where `split_list` built 100 000.
+
+## Bench check (2026-12-12)
+
+V1 on `custom-22` and `custom-23` (CM4, PPK2 in ampere-meter mode, host PTP
+units), run from a checkout beside the idle service container, with
+`2ae6070`'s collector, after the same runs on `3226282`:
+
+- Default tier on arm64, the modules this decision touches (collector,
+  decoders, golden master, `--no-pps-ptp`, PicoScope pipeline): 446 passed,
+  1 skipped on each node; device tier, ampere-safe: 5 passed, 2 skipped;
+  `--check` names each PPK2; `--no-pps-ptp -s 1000`: rows 1 ms apart.
+- PPS/PTP, 30 s at full rate and 20 s at `-s 100` and `-s 1000` on each node:
+  contiguous, strictly increasing seconds (28 and 29 at full rate, 18 or 19
+  at the reduced rates), PPS periods of 99 997 to 100 003 samples. At full
+  rate each second held exactly its period's N rows (99 998 to 100 002), each
+  offset `j * 10^6 / N` rounded half up, the last at `.999990`. At the reduced
+  rates each second held exactly `-s` rows, each 0 to 10 us before its grid
+  point. The only timestamp faults were at startup (`unable to find first
+  unix time`, `Ignoring first Unix time`), as in the runs on `3226282`.
+- The runs on `3226282` met the previous rule exactly: 99 998 and 99 999 rows
+  for the short periods, 100 000 for the others, all on the 10 us grid.
