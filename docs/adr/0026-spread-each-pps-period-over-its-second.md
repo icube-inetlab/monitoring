@@ -1,7 +1,8 @@
 # ADR 0026 -- Spread each PPS period's samples over its second (amends 0003, 0013)
 
 Status: Accepted (maintainer, 2026-12-12); implemented 2026-12-12 (`2ae6070`);
-bench-validated on `custom-22` and `custom-23` (below)
+bench-validated on `custom-22` and `custom-23` (below); amendment 1
+(maintainer, 2026-12-12)
 
 ## Context
 
@@ -65,7 +66,8 @@ it.
    front-loaded and the old grid was `i * (10^6 // R)`.
 5. Unchanged: the labels, the anchoring, the resync and the dropped periods
    (ADR 0015 and its amendments), the row format, the value of a one-sample
-   row, the bucket mean (`exact_mean`), the `not enough samples` warning, and
+   row, the bucket mean (`exact_mean`), the `not enough samples` warning
+   (amendment 1 drops it in PPS/PTP mode), and
    `--no-pps-ptp` mode (ADR 0008), whose rows keep their system-time
    timeline. The PicoScope goes through the same collector (ADR 0013, 2.1) and
    gets the same rule.
@@ -84,20 +86,23 @@ it.
   one sample (10.05 us at most) before it; for an R that divides 10^6 the
   row's offset is 0 to 10 us before the grid point. V1's check
   (`docs/hardware-validation.md`) allows that.
-- **Across nodes.** Two nodes' rows share timestamps when both periods hold the
-  same number of samples, not otherwise: at full rate, pair them by nearest
-  instant within half a sample (5 us); at a reduced rate, by second and row
-  index (row i covers the same fraction of the second on every node, its first
-  sample less than one sample before `i * 10^6 / R`), not by equal timestamps.
+- **Across nodes.** Two nodes' rows share every timestamp when both periods
+  hold the same number of samples; otherwise only some, `.000000` among them,
+  and a shared timestamp need not mean the same instant: at full rate, pair
+  them by nearest instant within half a sample (5 us); at a reduced rate, by
+  second and row index (row i covers the same fraction of the second on every
+  node, its first sample less than one sample before `i * 10^6 / R`), not by
+  equal timestamps.
   `monitoring-viz-rs`'s bench table joins nodes on equal whole-microsecond
   timestamps: its maintainers get a handoff request.
 - **What stays within a sample.** A real PPS edge falls anywhere in the 10 us
   before the period's first sample, so `.000000` is 0 to 10 us after the true
   edge, as before. The spread assumes a constant sample rate within each
   second; the device's clock rate changes far too slowly for that to matter.
-  A period that amendment 4 writes after a spurious edge within 500 samples of
-  a real one starts at that edge, up to 5 ms late, as before; its rows are now
-  spread over the whole second, so that error shrinks to nothing at its end.
+  A period that amendment 4 writes beside a spurious edge within 500 samples
+  of a real one starts or ends at that edge, up to 5 ms off, as before; its
+  rows are now spread over the whole second, so that error is largest at that
+  edge and shrinks to nothing at the real one.
 - **Reduced-rate values.** A row still averages N / R samples (+/- 1), but
   when N mod R != 0 the samples in each bucket change, and so do the means.
 - **Golden master.** The `collector` digests change: both captures hold periods
@@ -108,7 +113,8 @@ it.
   1000, 10 000, 99 999 and 100 000: the same labels at every R, every
   100 000-sample period unchanged at the R that divide 100 000, every row as
   rules 1-3 give.
-- **Cost.** One integer division per full-rate row, and no more merging. On
+- **Cost** (before amendment 1, which lowers it). One integer division per
+  full-rate row, and no more merging. On
   `custom-22` (CM4), building one second's full-rate rows took 71-75 ms for a
   period of up to 100 000 samples and 231-239 ms for a longer one (the
   `split_list` path); it now takes 95-105 ms for either. The benches give
@@ -119,7 +125,45 @@ it.
   (+5 %); reduced rates are unchanged.
 - **A dropped long period.** A period of up to 10^6 samples (a PPS missing for
   up to 10 s, ADR 0017) is spread like any other before the labeller drops it:
-  about 10^6 rows built and discarded, where `split_list` built 100 000.
+  about 10^6 rows built and discarded at full rate, where `split_list` built
+  100 000 (amendment 1 builds none).
+
+## Amendment 1 (maintainer, 2026-12-12): cached offsets, rows only for written periods
+
+Two of the review's open points, taken by the maintainer. The rows written
+do not change, byte for byte: the golden master's digests stay as they are.
+
+- **Offsets kept per period length.** When a period gets a row per sample,
+  its offsets, `sample_offset_us(j, N)` for every j, are looked up by its
+  length N, computed on a miss, and kept for the 16 lengths used last
+  (`FULL_RATE_OFFSET_CACHE_SIZE` in `data_collector/data_collector.py`): one
+  lookup per period instead of one division per row. The benches' nine
+  lengths (99 996 to 100 004) all stay kept once each has occurred; written
+  periods may hold 99 500 to 100 500 samples (ADR 0015, amendment 4), and a
+  run whose periods cycle through more than 16 lengths misses every time.
+  16 arrays of about 100 000 offsets keep about 12.9 MB on 64-bit Linux.
+  On `custom-22` (CM4), a microbenchmark building a second's full-rate rows
+  over the benches' mix of N took 94-95 ms with a division per row and takes
+  58-59 ms; with 17 lengths in rotation, all misses, 106-114 ms and
+  122-125 ms. `tests/tools/bench_collector_throughput.py`, whose exact
+  100 000-sample windows reuse their offsets after the first, gives 99-104 ms
+  for that stage, against 121.9 ms with a division per row and 79.5 ms with
+  the grid before this decision, and 1020-1040 ms of collector CPU per second
+  of data in all: still about real time at full rate.
+- **Rows only for written periods.** The collector asks the labeller for the
+  period's label first and builds the rows only when it gets one. A period
+  that is not written (before the anchor, off its length, spanning a missed
+  edge) builds none, where it built N rows at full rate and min(R, N) at a
+  reduced rate R: about 10^6 at full rate for a PPS lost for up to 10 s
+  (ADR 0017).
+- **The `not enough samples` warning goes in PPS/PTP mode.** It was logged
+  while building a row per sample for a period below 98 000 samples; a
+  written period holds at least 99 500, so the collector never logs it now,
+  not even for the partial period before the first edge at startup. A period
+  dropped once labelled keeps its own error (`PPS period off its length`,
+  `missed PPS edge`); a period closed before the anchor never had one.
+  `average_second_rows` still warns when it builds a row per sample for a
+  period below 98 000 samples.
 
 ## Bench check (2026-12-12)
 
