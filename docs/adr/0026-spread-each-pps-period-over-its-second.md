@@ -185,3 +185,33 @@ units), run from a checkout beside the idle service container, with
   unix time`, `Ignoring first Unix time`), as in the runs on `3226282`.
 - The runs on `3226282` met the previous rule exactly: 99 998 and 99 999 rows
   for the short periods, 100 000 for the others, all on the 10 us grid.
+- The whole default tier on arm64 on `custom-23`, with `0f330fc`'s code and
+  tests: 14 003 passed, 458 skipped, in 1 h 32 min.
+
+Amendment 1, on both nodes, from a checkout of `b67bfa7` (`201a4fa`'s
+collector, with `d498b58`'s kept offsets):
+
+- Seven modules (`test_data_collector`, `test_decoders`,
+  `test_golden_master`, `test_noptp`, `test_picoscope_pipeline`,
+  `test_pps_collector`, `test_pps_ptp`): 485 passed, 6 skipped on each node;
+  device tier, ampere-safe: 5 passed, 2 skipped. The whole tier, `--check`
+  and `--no-pps-ptp` were not run again.
+- PPS/PTP, 30 s at full rate and 20 s at `-s 100` and `-s 1000` on each
+  node: contiguous, strictly increasing seconds (29 and 28 at full rate, 18
+  or 19 at the reduced rates), PPS periods of 99 997 to 100 003 samples. At
+  full rate each second held exactly its period's N rows (99 997 to
+  100 002), each offset `j * 10^6 / N` rounded half up, the last at
+  `.999990`; at the reduced rates each second held exactly `-s` rows, each 0
+  to 10 us before its grid point. No `not enough samples` line in any log;
+  the only timestamp faults were at startup (`unable to find first unix
+  time`, `Ignoring first Unix time`).
+- Before those runs, the first full-rate attempt on each node, its first
+  PPS/PTP run after about two hours with the PPK2 idle, found no PPS edge on
+  D0: `no pps after 100050 samples`, then `no PPS edge on D0 for 10 s`, the
+  collector's exit status 2 (ADR 0017), no row. `custom-22` ran `b67bfa7`'s
+  code; `custom-23` still ran `0f330fc`'s (its checkout was not yet
+  updated). The runs that followed, the full-rate ones half a minute later,
+  had every edge; `ptp4l` showed no state change, and the USB events were
+  the usual re-enumerations at each run's end. The cause is not known. It
+  is not this amendment: no edge was ever found, and the amendment acts
+  only once an edge closes a period.
