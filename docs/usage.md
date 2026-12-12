@@ -112,9 +112,12 @@ stdout, `"\n"` on the data endpoint. A records driver's rich lines end with
 - **PPS/PTP mode (the default).** The PPS edge on D0 marks each second inside
   the sample stream, and the D1 frames give the seconds their Unix time; a
   row's timestamp is `epoch.offset_us`, at the resolution of one sample, 10 us,
-  for both drivers. At a reduced rate (`-s` below 100 000) each whole second
-  that holds more than `-s` samples has exactly `-s` rows; at full rate, one
-  row per sample, at most 100 000. Nothing is written before the first second
+  for both drivers. The PPS edges bound each second and its samples are
+  spread over it (ADR 0026): at full rate, one row per sample of the PPS
+  period (about 100 000, not always exactly), sample j of N at
+  `j * 1 000 000 / N` us rounded half up; at a reduced rate (`-s` below 100 000) each
+  whole second that holds more than `-s` samples has exactly `-s` rows, each
+  stamped at its first sample. Nothing is written before the first second
   whose frame arrived on time, and each second is written as one block once
   the next PPS edge has arrived. A second whose PPS period is more than 0.5 %
   off 100 000 samples (a spurious PPS edge, a gap) is not written, with an

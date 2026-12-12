@@ -168,8 +168,10 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
   late, a second frame, or a mismatch (an error; the labels stay); three
   consecutive periods whose single frame is on time and off by one same offset
   move the labels by it from the next period on.
-- One second of samples is averaged into `--samples` evenly spaced rows
-  (`average_second_rows`) and written as `timestamp.offset_us ; current_mA`.
+- One PPS period's samples are spread over its second as `--samples` rows,
+  one per sample at full rate, each stamped at its first sample's position
+  (`average_second_rows`, ADR 0026), and written as
+  `timestamp.offset_us ; current_mA`.
 - `data_collector_noptp()` is the `--no-pps-ptp` variant: it stamps samples with
   system time on a continuous timeline anchored on the first read, and averages
   `PPK2_SAMPLE_RATE_HZ / --samples` consecutive raw samples per row (ADR 0008);
@@ -557,17 +559,18 @@ inside the sample stream, and the D1 frames give the seconds their Unix time
 host's PTP-disciplined clock, anchors the series; each later second is the
 anchor plus the PPS periods counted since, and later frames only check it
 (three on time agreeing on one offset move the labels). A decoder that lost
-the frame resynchronizes within one second (ADR 0012). Each second's samples
-are averaged into rows placed at
-`i * (1 000 000 // rows)` us, written as `epoch.offset_us ; current_mA`. The
+the frame resynchronizes within one second (ADR 0012). The PPS edges bound
+each second, and its N samples are spread over it (ADR 0026): sample j lies
+at `j * 1 000 000 / N` us rounded half up, and a row at a reduced rate R is the mean
+of samples `floor(i N / R)` to `floor((i + 1) N / R) - 1`, stamped at its
+first sample. Rows are written as `epoch.offset_us ; current_mA`. The
 resolution is one sample, 10 us, for both drivers.
 
 - **Rows per second.** At a reduced rate (`-s` below 100 000), exactly `-s` in
   each whole second that holds more than `-s` samples (one row per sample in
   a second that holds `-s` or fewer, as `-s 99999` can meet). At full rate (the default `-s 100000`), one row per
-  sample: a second holds at most 100 000 rows, fewer when its PPS period held
-  fewer samples (99 998 rows for 99 998 samples), and a longer second is
-  averaged into 100 000 rows. Both devices hold about 100 000 samples per PPS
+  sample of the PPS period, never merged: 99 998 rows for 99 998 samples,
+  100 003 for 100 003, the last at `.999990` in both. Both devices hold about 100 000 samples per PPS
   period: 99 996 to 100 004 on the PPK2 benches, 99 997 to 100 003 on the
   PicoScope's. A period more than 500 samples off 100 000 is not written: the
   output skips that second (ADR 0015, amendment 4).

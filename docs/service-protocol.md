@@ -375,10 +375,10 @@ Two properties surprise consumers. Both are by construction, not faults.
 ### 1. In PPS/PTP mode the data arrives in one-second blocks
 
 The collector holds a whole second of samples and emits it in a single write at
-the PPS edge. That is required by the timestamping scheme: rows are placed at
-`i * (1 s / rows per second)` within the second, and the partition cannot be
-computed until the second's actual sample count is known
-(`average_second_rows`). Nothing downstream re-batches, so the socket is silent
+the PPS edge. That is required by the timestamping scheme: the second's
+samples are spread over it, each row at its first sample's position, which
+cannot be computed until the second's actual sample count is known
+(`average_second_rows`, ADR 0026). Nothing downstream re-batches, so the socket is silent
 for about a second and then delivers the whole second at once.
 
 The cadence is **independent of the requested rate**: it is one block per
