@@ -6,6 +6,10 @@ Amended by [ADR 0023](0023-driver-neutral-configuration.md) (2026-11-16):
 independent configuration/channel capabilities and neutral settings, CLI and
 per-driver service configuration; the measurement pipelines are unchanged.
 
+Amended by [ADR 0026](0026-spread-each-pps-period-over-its-second.md)
+(2026-12-12): each PPS period's samples are spread over its second; A8's
+full-rate rule (at most 100 000 rows, a longer second averaged) is superseded.
+
 Reviewed and accepted by the maintainer. The work proceeds in the narrowly
 scoped sessions of section 6, on the `feat/multi-driver` branch. Findings that
 change a decision here (the S9 fork-safety spike, the verified model table) are
@@ -1425,6 +1429,8 @@ against the `-V` log.
 - **Maintainer decision (2026-10-13):** V2's "exactly `-s` rows per second"
   applies to reduced rates. At full rate a second holds one row per sample, at
   most 100 000; the output path is unchanged (ADR 0003).
+  *Superseded on 2026-12-12 by ADR 0026: at full rate a second holds one row
+  per sample of its PPS period, never merged, spread over the second.*
 - CH A: -2475 to +2615 mV at full rate, the sine; 51 to 69 mV at `-s 100`,
   where each row averages 1000 samples, ten periods, so it reads the offset.
 - `monitor.py` logs a PicoScope run under PPK2 names: its `PPK2 USB` logger,

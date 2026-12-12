@@ -12,7 +12,7 @@ repository; the public history starts at the publication commit.
 |-----|-------|--------|
 | [0001](0001-timestamping-via-ppk2-digital-channels.md) | Timestamping via the PPK2 digital channels | Accepted (its `--no-pps-ptp` rate: 0008) |
 | [0002](0002-ppk2-driver-as-gpl-submodule.md) | PPK2 driver as a separate GPL-2.0 submodule | Accepted (phase 1), amended 2026-11-12 (the license position); phase 2: 0025 |
-| [0003](0003-freeze-measurement-core.md) | Freeze the measurement core; optimize only the output path | Accepted (amended by 0010) |
+| [0003](0003-freeze-measurement-core.md) | Freeze the measurement core; optimize only the output path | Accepted (amended by 0010, 0026) |
 | [0004](0004-opt-in-hardware-test-tiers.md) | Opt-in hardware test tiers | Accepted, amended 2026-10-22 (bench validation by V1); CI platform: 0025 |
 | [0005](0005-validate-first-unix-timestamp.md) | Validate the first decoded Unix time against the local clock | Accepted (revised by 0015) |
 | [0006](0006-containerized-socket-service.md) | Containerized socket service wrapping the CLI | Accepted (amended by 0011) |
@@ -22,7 +22,7 @@ repository; the public history starts at the publication commit.
 | [0010](0010-bind-decode-constants-per-buffer.md) | Allow non-arithmetic optimization of the decode path, gated by a golden master | Accepted (amends 0003) |
 | [0011](0011-power-only-as-a-control-command.md) | Power-only as a control command | Accepted (amends 0006; amended by 0014, 0020) |
 | [0012](0012-frame-the-unix-time-decoder-from-the-protocol.md) | Frame the Unix-time decoder from the protocol, not from chunk shape | Accepted |
-| [0013](0013-multi-driver-monitoring-architecture.md) | Multi-driver monitoring architecture (PPK2, PicoScope MSO) | Accepted (amended by 0021, 0023) |
+| [0013](0013-multi-driver-monitoring-architecture.md) | Multi-driver monitoring architecture (PPK2, PicoScope MSO) | Accepted (amended by 0021, 0023, 0026) |
 | [0014](0014-hold-dut-power-across-acquisitions.md) | Hold DUT power across acquisitions | Accepted (amends 0011; amended by 0020) |
 | [0015](0015-label-seconds-from-the-pps-count.md) | Label each second from the PPS count, judge frames by their read time | Accepted, implemented (revises 0005, supersedes 0009) |
 | [0016](0016-archive-install-and-one-ptp-stack.md) | Install from an archive; the PPS/PTP stack on the host or in the container, never split | Accepted, implemented (amended by 0022) |
@@ -35,3 +35,4 @@ repository; the public history starts at the publication commit.
 | [0023](0023-driver-neutral-configuration.md) | Driver-neutral configuration and channel selection | Accepted, implemented (amends 0013, 0021) |
 | [0024](0024-mcp39f-accumulation-interval-parameter.md) | MCP39F511N: the accumulation interval as a parameter | Accepted, implemented in the driver and monitoring, bench-validated (reverses the MCP39F driver's read-only policy for one register; addendum A1: N picked by `-s`; A2: monitoring's run start) |
 | [0025](0025-publish-on-github.md) | Publish on GitHub: a fresh history, GitHub Actions on a self-hosted runner, the release's `.run` | Accepted, workflows in place (completes 0002's phase 2; CI of 0004) |
+| [0026](0026-spread-each-pps-period-over-its-second.md) | Spread each PPS period's samples over its second | Accepted, implemented (amends 0003, 0013) |

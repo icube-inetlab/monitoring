@@ -1,6 +1,7 @@
 # ADR 0003 -- Freeze the measurement core; optimize only the output path
 
 Status: Accepted, amended by [ADR 0010](0010-bind-decode-constants-per-buffer.md)
+and [ADR 0026](0026-spread-each-pps-period-over-its-second.md)
 
 > **Amendment (ADR 0010).** The arithmetic below is still frozen. What ADR 0010
 > relaxes is the rule that *nothing* in those functions may change: obtaining the
@@ -8,6 +9,11 @@ Status: Accepted, amended by [ADR 0010](0010-bind-decode-constants-per-buffer.md
 > rather than once per sample) is now allowed, provided the golden-master test
 > proves the output bit-identical. The "residual ~1.7x real time" recorded below
 > was measured before that change.
+
+> **Amendment (ADR 0026).** The output path's rows change on purpose: each
+> PPS period's samples are spread over its second instead of placed on a fixed
+> grid. The golden master was regenerated for that decision; the frozen core
+> and the rule for the output path's optimizations are unchanged.
 
 ## Context
 
