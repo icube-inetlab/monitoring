@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import logging
 import sys
+from array import array
+from functools import lru_cache
 from multiprocessing.queues import Queue
 from statistics import mean
 
@@ -62,6 +64,11 @@ NO_PPS_TIMEOUT_S = 10
 # The collector's exit status for that end, which monitor.py reports by name;
 # 1 stays the generic failure (an uncaught error, an output that cannot open).
 NO_PPS_EXIT_CODE = 2
+# Period lengths whose full-rate row offsets are kept (ADR 0026, amendment 1). A
+# run's written periods hold a few samples either side of PPK2_SAMPLE_RATE_HZ
+# (99 996 to 100 004 on the benches, 99 500 to 100 500 at most: ADR 0015,
+# amendment 4); each kept length costs N offsets of 8 bytes.
+FULL_RATE_OFFSET_CACHE_SIZE = 16
 
 logger = logging.getLogger("Data collector")
 
@@ -76,6 +83,22 @@ def sample_offset_us(index: int, period_samples: int) -> int:
     """
     return ((2 * MICROSECONDS_PER_SECOND * index + period_samples)
             // (2 * period_samples))
+
+
+@lru_cache(maxsize=FULL_RATE_OFFSET_CACHE_SIZE)
+def _row_offsets_us(period_samples: int) -> array:
+    """``sample_offset_us`` of every sample of a ``period_samples``-sample period.
+
+    Computed once per period length and kept: the same few lengths recur
+    second after second, and a lookup costs less than a division per row
+    (ADR 0026, amendment 1). Callers only read the array.
+    """
+    # sample_offset_us(j, period_samples), inlined: a call per sample would
+    # cost ~100k calls for each new length.
+    numerator_step = 2 * MICROSECONDS_PER_SECOND
+    denominator = 2 * period_samples
+    return array("l", [(j * numerator_step + period_samples) // denominator
+                       for j in range(period_samples)])
 
 
 def exact_mean(values: list[float]) -> float:
@@ -157,14 +180,9 @@ def average_second_rows(one_sec_samples: list[float],
     if period_samples < PPK2_SAMPLE_RATE_HZ * SAMPLE_LOSS_WARNING_RATIO:
         logger.warning(f"not enough samples: one sec sample len = {period_samples}")
 
-    # sample_offset_us(j, period_samples), inlined: a call per sample would
-    # cost ~100k calls/s at full rate.
-    numerator_step = 2 * MICROSECONDS_PER_SECOND
-    denominator = 2 * period_samples
     return [
-        ((j * numerator_step + period_samples) // denominator,
-         sample / MICROAMPS_PER_MILLIAMP)
-        for j, sample in enumerate(one_sec_samples)
+        (offset_us, sample / MICROAMPS_PER_MILLIAMP)
+        for offset_us, sample in zip(_row_offsets_us(period_samples), one_sec_samples)
     ]
 
 def _check_sample_rate(device: Device) -> None:

@@ -10,14 +10,18 @@ states the rule with exact fractions; the cases a regression would most likely
 hit are also pinned as literals.
 """
 
+import functools
+import gc
 import logging
 import random
+import tracemalloc
 from fractions import Fraction
 from statistics import mean
 
 import pytest
 
 from data_collector.data_collector import (
+    FULL_RATE_OFFSET_CACHE_SIZE,
     PPK2_SAMPLE_RATE_HZ,
     SAMPLE_LOSS_WARNING_RATIO,
     average_second_rows,
@@ -263,6 +267,177 @@ class TestReducedRateSpread:
         assert len(rows) == 99_999
         assert rows[:3] == [(0, 0.0), (10, 0.001), (20, 0.002)]
         assert rows[-1] == (999_980, 99_998.5 / 1000)
+
+
+@functools.cache
+def exact_offsets(n):
+    """Every sample's offset in an n-sample period, from the exact positions."""
+    if n == 1_000_000:
+        return tuple(range(n))  # one sample a microsecond, exactly
+    return tuple(exact_offset_us(j, n) for j in range(n))
+
+
+def row_per_sample(samples):
+    """The rows of a period written a row per sample (ADR 0026 rule 1)."""
+    return list(zip(exact_offsets(len(samples)), [sample / 1000 for sample in samples]))
+
+
+class TestFullRateOffsetCache:
+    """ADR 0026 amendment 1: a speed change, the rows identical whatever the call order.
+
+    The row-per-sample offsets may be kept per period length, but no call may
+    see another length's offsets, a stale value, or a list another call returned.
+    Each call below gets fresh samples (its own seed), so rows carried over from
+    an earlier call of the same length show as wrong currents.
+    """
+
+    def check(self, n, seed, rate=FULL):
+        samples = samples_of(n, seed=seed)
+        rows = average_second_rows(samples, rate)
+        assert len(rows) == n, (n, seed, rate)
+        assert first_difference(rows, row_per_sample(samples)) is None, (n, seed, rate)
+        return rows
+
+    def test_the_cache_size_is_sixteen_lengths(self):
+        assert FULL_RATE_OFFSET_CACHE_SIZE == 16
+
+    def test_the_same_length_repeated(self):
+        for seed in range(4):
+            self.check(99_997, seed)
+
+    def test_interleaved_lengths(self):
+        for seed, n in enumerate([99_997, 100_003, 99_997, 100_003, FULL, 99_997, FULL,
+                                  100_003]):
+            self.check(n, seed)
+
+    def test_more_lengths_than_the_cache_then_the_first_ones_again(self):
+        # 18 distinct lengths, the small ones 16 apart (equal modulo 16, 8, ...),
+        # then the first ones after they have been pushed out, then all again in
+        # reverse order: each call's rows are its own period's, by the rule.
+        lengths = [99_997, 100_003] + [1_000 + 16 * k for k in range(FULL_RATE_OFFSET_CACHE_SIZE)]
+        assert len(set(lengths)) > FULL_RATE_OFFSET_CACHE_SIZE
+        seed = 0
+        for n in lengths + [99_997, 100_003, 1_000, 1_016] + lengths[::-1]:
+            seed += 1
+            self.check(n, seed)
+
+    def test_an_evicted_length_is_recomputed(self):
+        self.check(99_996, 1)
+        for k in range(FULL_RATE_OFFSET_CACHE_SIZE + 1):
+            self.check(500 + k, k + 2)
+        rows = self.check(99_996, 100)
+        # Literal anchors for this length, besides the rule's every offset.
+        assert offsets(rows)[:3] == [0, 10, 20]
+        assert offsets(rows)[49_998] == 500_000
+        assert offsets(rows)[-1] == 999_990
+
+    def test_tiny_and_huge_periods_interleaved(self):
+        for seed, n in enumerate([1, 1_000_000, 2, 128, 1, 2, 1_000_000, 128, 1]):
+            rows = self.check(n, seed)
+            if n == 1:
+                assert offsets(rows) == [0]
+            elif n == 2:
+                assert offsets(rows) == [0, 500_000]
+            elif n == 128:
+                assert offsets(rows)[:6] == [0, 7813, 15_625, 23_438, 31_250, 39_063]
+                assert offsets(rows)[-1] == 992_188  # 127 * 7812.5 = 992 187.5: up
+            else:
+                assert offsets(rows)[-1] == 999_999
+
+    def test_a_rate_at_or_above_the_period_shares_the_rule(self):
+        # R >= N writes a row per sample too: the same rows as the full rate, in
+        # any order with the full rate and with a reduced rate on the same N.
+        self.check(50, 1, rate=100)
+        self.check(50, 2)
+        self.check(50, 3, rate=50)
+        self.check(50, 4)
+        self.check(99_997, 5, rate=99_999)
+        self.check(99_997, 6)
+        self.check(99_997, 7, rate=99_997)
+
+    @pytest.mark.parametrize("rate", [1000, 99_999, 7])
+    def test_the_reduced_rate_is_unchanged_between_full_rate_calls(self, rate):
+        n = 100_003
+        self.check(n, 1)
+        for seed in (2, 3):
+            samples = samples_of(n, seed=seed)
+            rows = average_second_rows(samples, rate)
+            assert len(rows) == rate
+            assert first_difference(rows, spread_rows(samples, rate)) is None
+            self.check(n, seed + 10)
+
+    @pytest.mark.parametrize("rate", [FULL, 99_999])
+    def test_each_call_returns_a_new_list(self, rate):
+        n = 99_998
+        samples = samples_of(n, seed=1)
+        expected = row_per_sample(samples)
+        first = average_second_rows(samples, rate)
+        second = average_second_rows(samples, rate)
+        assert first is not second
+        # Mutating or clearing one call's result changes no later call's rows.
+        first[0] = (123, 4.5)
+        first.append((1_000_000, 0.0))
+        second.clear()
+        assert first_difference(average_second_rows(samples, rate), expected) is None
+        third = average_second_rows(samples, rate)
+        third.reverse()
+        del third[:10]
+        other = samples_of(n, seed=2)
+        assert first_difference(average_second_rows(other, rate), row_per_sample(other)) is None
+        assert first_difference(average_second_rows(samples, rate), expected) is None
+
+    @pytest.mark.parametrize("rate", [1, 7, 99_999, FULL])
+    def test_an_empty_period_still_gives_no_row(self, rate):
+        self.check(99_997, 1)
+        self.check(1, 2)
+        assert average_second_rows([], rate) == []
+        self.check(99_997, 3)
+
+    def test_the_lengths_kept_stay_bounded(self, caplog):
+        # More distinct lengths than are kept (a run whose periods vary widely):
+        # once FULL_RATE_OFFSET_CACHE_SIZE lengths have been seen, what the row
+        # builder keeps stops growing, and it costs about 8 bytes an offset (ADR
+        # 0026 amendment 1: 16 lengths of 100 000 offsets keep about 13 MB).
+        # 40 odd lengths of 4 001 to 4 079 samples, none an earlier test's: the
+        # first 16 kept cost 16 * 4 031 * 8 = 516 KB (tracemalloc counts the
+        # bytes asked for, the same on every allocator, platform and load); a
+        # 17th kept length adds 32 KB, all 40 kept add 768 KB, and 16 kept as
+        # Python ints cost about 2.3 MB. tracemalloc only counts what is
+        # allocated while it traces: an earlier test's kept offsets, freed when
+        # pushed out, do not lower the count.
+        lengths = range(4_001, 4_081, 2)
+        assert len(lengths) == 40
+        per_offset = 8  # bytes, the ADR's figure
+        source = [1.0] * lengths[-1]
+        # No log record (each would be a short period's warning) in the count.
+        caplog.set_level(logging.ERROR, logger="Data collector")
+        already = tracemalloc.is_tracing()
+        gc.collect()
+        if not already:
+            tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            for k, n in enumerate(lengths):
+                rows = average_second_rows(source[:n], FULL)
+                assert len(rows) == n
+                del rows
+                if k == FULL_RATE_OFFSET_CACHE_SIZE - 1:
+                    gc.collect()
+                    full = tracemalloc.get_traced_memory()[0] - before
+            gc.collect()
+            grown = tracemalloc.get_traced_memory()[0] - before
+        finally:
+            if not already:
+                tracemalloc.stop()
+        assert grown < 4_000_000, grown
+        # Bounded: the 24 lengths after the 16th keep less than one more length
+        # (each kept length grows by 16 samples, 128 bytes, over them: 3 KB).
+        assert grown - full < per_offset * lengths[0], (full, grown)
+        # About 8 bytes an offset: at most 16 lengths, a 10 % margin.
+        assert grown < FULL_RATE_OFFSET_CACHE_SIZE * lengths[-1] * per_offset * 1.1, grown
+        # Still the rule's rows, for the first length and the last.
+        self.check(lengths[0], 1)
+        self.check(lengths[-1], 2)
 
 
 class TestSampleOffsetUs:
