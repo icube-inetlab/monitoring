@@ -588,9 +588,12 @@ printf '{"action":"start","params":{"time":10,"voltage":3300,"samples":100}}\n' 
 
 ## Shutting down
 
-`docker stop` sends `SIGTERM` to the service, which stops the active acquisition
-gracefully (the reader gets `SIGALRM` -> DUT power off, stop measuring) before
-exiting, so the PPK2 is left in a clean state.
+`docker stop` sends `SIGTERM` to the service, which stops the active session
+gracefully before exiting: `SIGALRM` to the process `monitor.py` recorded in
+its PID file (an acquisition's reader, or a power-only session's hold), its
+own stop path: the acquisition or the hold ends, and a PPK2 powers its DUT
+off. A session that does not end in time is escalated to `SIGTERM`, then
+`SIGKILL`, of its process group.
 
 That shutdown can take about 30 s: the acquisition's backlog drains for up to
 10 s, then each escalation step waits 5 s, and an acquisition inside a
