@@ -268,13 +268,16 @@ def data_collector(file_value: str | None, samples_per_sec: int, device: Device,
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(f"{labeller.label} - PPS count: {pps_detector.ppscount} - Average {len(one_sec_samples)} samples: {mean(one_sec_samples)/MICROAMPS_PER_MILLIAMP:.2f}mA")
 
-            rows = average_second_rows(one_sec_samples, samples_per_sec)
             # The closing period's label; None before the anchor, for a period
             # that spans a missed edge and for one off its nominal length.
             label = labeller.close_period(len(one_sec_samples))
 
             if label is not None:
-                # Only output if we have a valid timestamp. WARNING: output is in mA.
+                # Only output if we have a valid timestamp, and build the rows
+                # only then: a dropped period of up to 10^6 samples (ADR 0017)
+                # would build as many rows for nothing (ADR 0026, amendment 1).
+                # WARNING: output is in mA.
+                rows = average_second_rows(one_sec_samples, samples_per_sec)
                 # The sink owns the line terminator and batching (the file sink
                 # still writes the whole second in a single call); the body is
                 # unchanged, so file/stdout output stays byte-for-byte identical.

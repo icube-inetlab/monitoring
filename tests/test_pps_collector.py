@@ -22,6 +22,7 @@ PPS edge, a corrupt frame, a resync, a frame left over from a previous run; and
 ADR 0017's, a D0 without a PPS edge (A19, A23).
 """
 
+import importlib
 import logging
 
 import pytest
@@ -785,3 +786,237 @@ def test_full_rate_rows_close_each_second(tmp_path, caplog):
     edge = LEAD_IN + SECOND + 99_996
     assert [current for second, _, current in rows if second == FIRST + 2][:2] == [
         float(f"{sample_value(edge) / 1000:.4f}"), float(f"{sample_value(edge + 1) / 1000:.4f}")]
+
+
+# ADR 0026 amendment 1: the rows of a period are built only when it is written.
+# A period the labeller drops (before the anchor, off its length, spanning a
+# missed edge, up to ~10**6 samples for a PPS lost for several seconds) writes
+# nothing and the row builder is never asked for it; written periods' rows are
+# unchanged. The partial period before the first edge no longer logs `not enough
+# samples`; the labeller's own errors for dropped periods still are.
+
+dc_module = importlib.import_module("data_collector.data_collector")
+NOT_ENOUGH = "not enough samples"
+LONG_GAP = NO_PPS_LIMIT - 1_000  # 9.99 s without an edge: under the no-PPS limit
+
+
+@pytest.fixture
+def row_builds(monkeypatch):
+    """The lengths of the periods the collector asks the row builder for, in order."""
+    real = dc_module.average_second_rows
+    calls = []
+
+    def spy(one_sec_samples, samples_per_sec):
+        calls.append(len(one_sec_samples))
+        return real(one_sec_samples, samples_per_sec)
+
+    monkeypatch.setattr(dc_module, "average_second_rows", spy)
+    return calls
+
+
+def missed_edge(samples, first, last):
+    return f"missed PPS edge: a period of {samples} samples; seconds {first} to {last} dropped"
+
+
+# name: (the stream's periods; {period index: the second of the frame sent
+# FRAME_DELAY samples after its opening edge, as an offset from FIRST}; {index of
+# a written period: its label's offset from FIRST}; the ERROR messages logged).
+DROPS = {
+    "split-second": ([SECOND, 99_996, 49_000, 51_000, 100_002],
+                     {0: 0, 1: 1, 2: 2, 4: 3},
+                     {0: 0, 1: 1, 4: 3},
+                     [off_length(49_000, FIRST + 2), off_length(51_000, FIRST + 2)]),
+    "off-bound": ([SECOND, 99_996, 100_501, 100_002],
+                  {0: 0, 1: 1, 2: 2, 3: 3},
+                  {0: 0, 1: 1, 3: 3},
+                  [off_length(100_501, FIRST + 2)]),
+    "missed-edge": ([SECOND, 99_996, 2 * SECOND, 100_002],
+                    {0: 0, 1: 1, 2: 2, 3: 4},
+                    {0: 0, 1: 1, 3: 4},
+                    [missed_edge(2 * SECOND, FIRST + 2, FIRST + 3)]),
+    "pps-lost-for-seconds": ([SECOND, 99_996, LONG_GAP, 100_002],
+                             {0: 0, 1: 1, 2: 2, 3: 12},
+                             {0: 0, 1: 1, 3: 12},
+                             [missed_edge(LONG_GAP, FIRST + 2, FIRST + 11)]),
+    # Dropped at the end of the run: the sentinel follows the closing edge.
+    "split-at-the-end": ([SECOND, 99_996, 49_000, 51_000],
+                         {0: 0, 1: 1, 2: 2},
+                         {0: 0, 1: 1},
+                         [off_length(49_000, FIRST + 2), off_length(51_000, FIRST + 2)]),
+    "off-bound-at-the-end": ([SECOND, 99_996, 99_499],
+                             {0: 0, 1: 1, 2: 2},
+                             {0: 0, 1: 1},
+                             [off_length(99_499, FIRST + 2)]),
+    "missed-edge-at-the-end": ([SECOND, 99_996, 2 * SECOND],
+                               {0: 0, 1: 1, 2: 2},
+                               {0: 0, 1: 1},
+                               [missed_edge(2 * SECOND, FIRST + 2, FIRST + 3)]),
+}
+
+
+def edges_of(periods, lead_in=LEAD_IN):
+    edges = [lead_in]
+    for length in periods:
+        edges.append(edges[-1] + length)
+    return edges
+
+
+def drop_case(name):
+    periods, frame_at, written, errors = DROPS[name]
+    edges = edges_of(periods)
+    frames = [(edges[index] + FRAME_DELAY,
+               rs232_serialize(FIRST + value, data_bits=32, parity="even", stop_bits=1))
+              for index, value in frame_at.items()]
+    return periods, frames, {index: FIRST + k for index, k in written.items()}, errors
+
+
+def run_collector(tmp_path, caplog, rate, items):
+    out = tmp_path / "out.csv"
+    with caplog.at_level(logging.INFO, logger="Data collector"):
+        data_collector(str(out), rate, _FakeDevice(), _FakeQueue(items))
+    return out
+
+
+def error_messages(caplog):
+    """The ERROR messages but the detector's per-100 000-samples `no pps after`."""
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR
+            and not r.getMessage().startswith("no pps after")]
+
+
+def traced_sample_type():
+    """A float type counting the uses a row makes of a sample, whatever builds it.
+
+    A row per sample divides the sample (`sample / 1000`); a bucket's mean reads
+    each sample's exact ratio (`as_integer_ratio`, as `exact_mean` and
+    `statistics.mean` do). Any other use is a plain float's.
+    """
+
+    class Traced(float):
+        uses = 0
+
+        def __truediv__(self, other):
+            type(self).uses += 1
+            return float(self) / other
+
+        def as_integer_ratio(self):
+            type(self).uses += 1
+            return float(self).as_integer_ratio()
+
+    return Traced
+
+
+def traced_stream(periods, frames, written):
+    """`valued_stream()` with the samples no written period holds traced.
+
+    Returns the items, the type of those samples (before the first edge, in a
+    dropped period, after the last edge) and the type of the written period
+    FIRST+1's, a control that a row build shows in the count.
+    """
+    assert 1 in written
+    dropped_type, control_type = traced_sample_type(), traced_sample_type()
+    kinds = [dropped_type] * LEAD_IN
+    for index, length in enumerate(periods):
+        kinds += [control_type if index == 1 else float if index in written
+                  else dropped_type] * length
+    kinds += [dropped_type] * CHUNK
+    items = []
+    begin = 0
+    for (samples, d0, d1), read_time in valued_stream(periods, frames):
+        traced = [kind(value) for kind, value in zip(kinds[begin:begin + len(samples)], samples)]
+        items.append(((traced, d0, d1), read_time))
+        begin += len(samples)
+    assert begin == len(kinds)
+    return items, dropped_type, control_type
+
+
+@pytest.mark.parametrize("rate", [FULL_RATE, 7])
+@pytest.mark.parametrize("name", list(DROPS))
+def test_a_dropped_period_builds_no_row(tmp_path, caplog, row_builds, name, rate):
+    # Each period carries its own samples: the written ones are exactly the
+    # rule's lines from their own samples, under their labels, and nothing of a
+    # dropped period reaches the file or the row builder. The spy sees
+    # `average_second_rows` only; the traced samples see any other path that
+    # makes rows of a dropped period's samples.
+    periods, frames, written, errors = drop_case(name)
+    items, dropped_type, control_type = traced_stream(periods, frames, written)
+    out = run_collector(tmp_path, caplog, rate, items)
+
+    assert dropped_type.uses == 0
+    assert control_type.uses > 0
+    edges = edges_of(periods)
+    expected = []
+    for index, label in written.items():
+        expected += spread_lines(label, [sample_value(k) for k in
+                                         range(edges[index], edges[index + 1])], rate)
+    assert first_difference(out.read_text().split("\n"),
+                            [f"{line} " for line in expected] + [""]) is None
+    assert row_builds == [periods[index] for index in written]
+    assert error_messages(caplog) == errors
+    assert not [m for m in caplog.messages if m.startswith(NOT_ENOUGH)]
+
+
+def test_written_rows_keep_their_labels_around_a_dropped_period(tmp_path, caplog, row_builds):
+    # Negative case: one period dropped between two written ones changes
+    # neither, whatever its length; the run goes on.
+    periods = [99_996, 100_002, LONG_GAP, 100_004, 99_998]
+    values = [FIRST, FIRST + 1, FIRST + 2, FIRST + 12, FIRST + 13]
+    frames = frames_at_edges(periods, values)
+    out = run_collector(tmp_path, caplog, FULL_RATE, valued_stream(periods, frames))
+
+    rows = _rows(out)
+    per_label = {}
+    for second, offset, _ in rows:
+        per_label.setdefault(second, []).append(offset)
+    assert list(per_label) == [FIRST, FIRST + 1, FIRST + 12, FIRST + 13]
+    assert [len(per_label[label]) for label in per_label] == [99_996, 100_002, 100_004, 99_998]
+    for label in per_label:
+        assert per_label[label][0] == 0
+        assert per_label[label][-1] == 999_990
+    # The written period right after the gap starts on its own edge's sample.
+    after = LEAD_IN + 99_996 + 100_002 + LONG_GAP
+    first_after = [current for second, _, current in rows if second == FIRST + 12][:2]
+    assert first_after == [float(f"{sample_value(after) / 1000:.4f}"),
+                           float(f"{sample_value(after + 1) / 1000:.4f}")]
+    assert_strictly_increasing(out)
+    assert row_builds == [99_996, 100_002, 100_004, 99_998]
+    assert error_messages(caplog) == [missed_edge(LONG_GAP, FIRST + 2, FIRST + 11)]
+    assert NO_PPS_END not in caplog.messages
+
+
+@pytest.mark.parametrize("rate", [FULL_RATE, 99_999, 5_000])
+def test_the_partial_period_before_the_first_edge_is_not_built(tmp_path, caplog, row_builds,
+                                                               rate):
+    # Its 5 000 samples were spread, warned about as `not enough samples` at a
+    # rate of a row per sample, and dropped; now they are only dropped.
+    out = run_collector(tmp_path, caplog, rate, stream([SECOND] * 3, normal_frames(3)))
+
+    assert [second for second, _, _ in _rows(out)][::min(rate, SECOND)] == [
+        FIRST, FIRST + 1, FIRST + 2]
+    assert row_builds == [SECOND] * 3
+    assert not [m for m in caplog.messages if m.startswith(NOT_ENOUGH)]
+    assert error_messages(caplog) == []
+
+
+def test_a_period_before_the_anchor_is_not_built(tmp_path, caplog, row_builds):
+    # The first frame fails parity: FIRST's period closes before any anchor.
+    frames = normal_frames(4)
+    frames[0] = frame(FIRST, bits=corrupt_parity(FIRST))
+    out = run_collector(tmp_path, caplog, RATE, stream([SECOND] * 4, frames))
+
+    assert [second for second, _, _ in _rows(out)][::RATE] == [FIRST + 1, FIRST + 2, FIRST + 3]
+    assert row_builds == [SECOND] * 3
+
+
+@pytest.mark.parametrize("name", ["split-second", "missed-edge", "pps-lost-for-seconds"])
+def test_dropped_periods_rows_are_never_built_at_a_reduced_rate(tmp_path, caplog, row_builds,
+                                                                 name):
+    # The labels and ten rows of each written second, through the `run`-like
+    # checks of a nominal output, at the rate of the earlier tests.
+    periods, frames, written, errors = drop_case(name)
+    out = run_collector(tmp_path, caplog, RATE, stream(periods, frames))
+
+    rows = _rows(out)
+    assert [second for second, _, _ in rows] == [
+        label for label in written.values() for _ in range(RATE)]
+    assert row_builds == [periods[index] for index in written]
+    assert error_messages(caplog) == errors
