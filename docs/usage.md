@@ -121,7 +121,7 @@ stdout, `"\n"` on the data endpoint. A records driver's rich lines end with
   whose frame arrived on time, and each second is written as one block once
   the next PPS edge has arrived. A second whose PPS period is more than 0.5 %
   off 100 000 samples (a spurious PPS edge, a gap) is not written, with an
-  error: the output skips it.
+  error; the other part of a split second may still be, under its label.
 - **`--no-pps-ptp` mode.** No PPS or D1 is needed: the timeline starts at the
   system time of the first read and advances 10 us per sample, the first 0.5 s
   of samples skipped; `-s` averages consecutive samples into each row (ADR

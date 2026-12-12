@@ -572,12 +572,13 @@ resolution is one sample, 10 us, for both drivers.
   sample of the PPS period, never merged: 99 998 rows for 99 998 samples,
   100 003 for 100 003, the last at `.999990` in both. Both devices hold about 100 000 samples per PPS
   period: 99 996 to 100 004 on the PPK2 benches, 99 997 to 100 003 on the
-  PicoScope's. A period more than 500 samples off 100 000 is not written: the
-  output skips that second (ADR 0015, amendment 4).
+  PicoScope's. A period more than 500 samples off 100 000 is not written
+  (ADR 0015, amendment 4); the other part of a split second may still be,
+  under its label.
 - **Start.** Nothing is written before the anchor: the partial
-  second before the first PPS edge is dropped (a `not enough samples` warning
-  at full rate), and a frame that is not on time (late, corrupt, a previous
-  run's leftover) never anchors.
+  second before the first PPS edge is dropped, and a frame that is not on
+  time (late, corrupt, a previous run's leftover) never anchors. The rows of
+  a period that is not written are never built (ADR 0026, amendment 1).
 - **Delivery.** Each second is written as one block, once the next PPS edge
   has arrived.
 - **Current and time.** On the PPK2 the current and the digital bits share one

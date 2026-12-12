@@ -335,7 +335,9 @@ The same checks serve V1 and V2, with `run.csv` the output (`-f`) and `run.log`
 the stderr of a `-V` run:
 
 ```sh
-# Rows per whole second (the first and last seconds may be partial)
+# Rows per second: each written PPS period gives N rows at full rate (99 500
+# to 100 500), else min(-s, N); uniq -c adds up two periods written under one
+# label (as after a resync by -1)
 cut -d. -f1 run.csv | uniq -c
 # Contiguous seconds: prints nothing when there is no gap
 cut -d. -f1 run.csv | uniq | awk 'NR > 1 && $1 != p + 1 {print "gap after", p} {p = $1}'
@@ -354,15 +356,18 @@ Expected (ADR 0015's log lines, from `e72eb26`, and its amendment 4's; older
 runs log ADR 0005's and 0009's, `corrected value` and `possible timestamp
 drift`):
 
-- The first second written is the anchor, `FIRST Unix time found: <epoch>`:
+- The first second written is the anchor, `FIRST Unix time found: <epoch>`
+  (the next one when that line adds `before the first PPS edge`):
   a frame read during the second it carries, near `date +%s` at the start.
   Each later second is the previous plus one, counted from the PPS edges,
   and each is confirmed by `UNIX time (IN): <that second>`.
-- At startup only: `not enough samples` at full rate (the partial second
-  before the first PPS edge, which is never written), and `Ignoring first
-  Unix time <v> read at <t>: not on time` when the first frame decodes wrong,
-  late or from before the start, or `unable to find first unix time` when it
+- At startup only: `Ignoring first Unix time <v> read at <t>: not on time`
+  when the first frame decodes wrong, late or from before the start, or
+  `unable to find first unix time` when it
   does not deserialize at all (the next on-time frame anchors; A10, A11).
+  Before ADR 0026's amendment 1, also `not enough samples` at full rate when
+  the partial second before the first PPS edge, never written, held fewer
+  than 98 000 samples.
   Up to `e72eb26`, a run inside a hold that followed a full-rate run also
   logged up to about 130 `no pps after` lines around its first PPS edges: it
   started on about 0.4 s the PPK2 had queued before it, at times with one of
@@ -381,8 +386,8 @@ drift`):
   that is the detector's threshold, not a fault. The criterion is V2's
   100 000 +/- 10.
 - At a reduced rate (`-s` below 100 000), exactly `-s` rows in each whole
-  second that holds more than `-s` samples, row i at `i * 1 000 000 / -s` us
-  or up to 10 us before it. **At full rate a second holds one row per sample of its
+  second that holds more than `-s` samples; for an `-s` that divides
+  1 000 000, row i at `i * 1 000 000 / -s` us or up to 10 us before it. **At full rate a second holds one row per sample of its
   PPS period** (ADR 0026, which supersedes A8's "at most 100 000"): the rows
   per whole second are the `PPS period` values of the log, sample j of N at
   `j * 1 000 000 / N` us rounded half up. A second of 99 998 samples gives 99 998 rows,
