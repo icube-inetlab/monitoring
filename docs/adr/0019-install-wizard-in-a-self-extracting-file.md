@@ -723,6 +723,13 @@ Finding: `install-docker.sh` printed a Bash diagnostic ending in
 GPIO extra none); decision 15 (`4a26a9d`) fixes it. The deployment was
 removed afterwards. See [hardware validation](../hardware-validation.md#status).
 
+Dry run (2026-12-12, same PC, checkout at `3226282`): `sudo ./setup.sh
+--dry-run` with the MCP39F511N showed every screen as expected and the
+command with `--ptp none` (below the summary box's fold), exited 0, and
+installed and wrote nothing: the two deployment directories kept on the PC
+stayed byte-identical. The Adecwatts MV2's dry run waits for access to the
+machine that now holds it.
+
 Tests (default tier, by the test agents, on each changed behavior and on
 the behavior it keeps, such as a real run's whiptail prompt or a
 same-project rerun; the `--ptp none` cases of decision 2 pin earlier

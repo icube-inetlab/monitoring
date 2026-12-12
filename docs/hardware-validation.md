@@ -51,7 +51,7 @@ As of 2026-11-06.
 | Golden master | pass (default tier, A10); the collector's file on a 60 s capture from `wifi-sut-1` with its read times (A22); regenerated for ADR 0026's rows, pass on arm64 on `custom-22` and `custom-23` | pending: `convert.py`'s, after the DC reference | the driver's replay fixtures, against an independent decoder (default tier) |
 | V3, both drivers on one host | pending: no host carries both devices | | - |
 
-MCP39F status (2026-12-11):
+MCP39F status (2026-12-12):
 
 | Check | MCP39F511N (V5) |
 |-------|-----------------|
@@ -61,7 +61,7 @@ MCP39F status (2026-12-11):
 | Comparison with the MV2 (M4) | recorded: U -1.71 %, I +4.28 % and +4.09 %, P -1.87 % and -1.75 %; U and I outside the summed percentage terms; which meter is off is not known |
 | Docker deployment | pass on an x86_64 dev PC (Ubuntu 24.04) on 2026-11-18 at `d7d55ff`. `install-docker.sh` deployed `monitoring-mcp39f` beside the MV2's container, unprivileged, its port mapped; `--check` and a 20 s rich run through its service at the same time as the MV2's, every row received. On 2026-12-11 at `ae37756`, beside the PPK2 in one privileged container (`docker-compose.mcp39f-privileged.yml`), installed through the wizard (below) |
 | Accumulation interval N=0..3 (ADR 0024) | pass on the x86_64 dev PC (2026-11-19 and 2026-11-20, the driver's M14 to M16): every `-s` at the N it picks through the driver, `monitor.py` and a host-run service, the start's write only when the chip held another N, none from a check; a 30-min N=0 soak through the service with 0 failed polls, every line received and 3 false losses; a mains cut at N=0 (M15): N written back on the restoring reading, in a new segment; finding: the chip's first results after its start-up out of range (396 V, then 272 V) |
-| Wizard | pass on the x86_64 dev PC on 2026-12-11 at `ae37756`: a Docker install of the MCP39F beside the PPK2, PPS/PTP `none` (below) |
+| Wizard | pass on the x86_64 dev PC on 2026-12-11 at `ae37756`: a Docker install of the MCP39F beside the PPK2, PPS/PTP `none`; its dry run with the MCP39F on 2026-12-12 at `3226282` (below) |
 
 On 2026-12-11 the maintainer ran the install wizard on the x86_64 dev PC from
 a checkout at `ae37756`
@@ -86,6 +86,14 @@ Finding: `install-docker.sh` printed a Bash diagnostic ending in
 `/proc/device-tree/model: No such file or directory` (harmless: GPIO extra
 none), fixed in `4a26a9d`. The
 deployment was removed afterwards.
+
+On 2026-12-12 the maintainer ran the wizard's dry run (`sudo ./setup.sh
+--dry-run`) on the same PC from a checkout at `3226282`, with the MCP39F511N
+(its outlets empty): every screen as expected, the summary showing the
+command with `--ptp none` (below the summary box's fold: scroll to see it),
+exit 0; nothing was installed or written, and the two deployment directories
+kept on the PC stayed byte-identical. The Adecwatts MV2's dry run waits for
+access to the machine that now holds it.
 
 V1 ran after S6 on both PPK2 nodes (2026-10-12), and after S12, which changed
 how the reader reports errors to the parent, on `custom-22` (A10, 2026-10-13).
