@@ -83,7 +83,7 @@ Maintainer decisions of 2026-10-20:
 8. **Other wizard steps:**
    - drivers, preselected from the USB devices present (PPK2 `1915:c00a`, Pico vendor `0ce9`), never excluded;
    - a warning for the PicoScope on bare metal without `libps2000a`;
-   - adding the `sudo` user to the existing groups among `dialout` and `gpio`;
+   - on bare metal only, adding the non-root user who ran `sudo` to the existing groups among `dialout` and `gpio` that it is not in yet;
    - for Docker, the image, container and project names, the deployment directory and the endpoints (ADR 0016 s4), so that a test deployment leaves another one's files alone;
    - warnings for ports already in use and download hosts that do not answer;
    - installing `curl`, which the installers use and never install.

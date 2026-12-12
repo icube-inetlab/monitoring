@@ -42,8 +42,9 @@ its units', even when they are not all active; a new install gets
 `container`, or `none` with records drivers only on Docker, never the PTP
 container nor the `host` whose units the wizard would install), the TCP
 service as a systemd unit on bare metal, the Docker names and endpoints, the
-Adecwatts MV2's and the MCP39F511N's TOML and serial port, and adding the
-`sudo` user to `dialout` and `gpio`. With the MV2 on Docker it asks for its
+Adecwatts MV2's and the MCP39F511N's TOML and serial port, and, on bare
+metal only, adding the non-root user who ran `sudo` to those of `dialout` and
+`gpio` that exist and it is not in yet. With the MV2 on Docker it asks for its
 TOML (a readable file on this host) and its port, among the CP2102 links of
 `/dev/serial/by-id` (the TOML must name the port that way); on bare metal it
 asks for the TOML only with the TCP unit, which reads it. The MCP39F511N's
