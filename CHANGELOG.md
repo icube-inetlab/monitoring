@@ -24,11 +24,19 @@ Fixed:
   point.
 
 Changed:
-- A full-rate second holds one row per sample of its PPS period, 99 500 to
+- Each written PPS period gives one full-rate row per sample, 99 500 to
   100 500 rows, no longer at most 100 000. A period of exactly 100 000
   samples gives the same rows as before at full rate and at an `-s` that
   divides 100 000. Labels and the row format are unchanged; the PicoScope
   gets the same rule.
+- The rows of a PPS period that is not written (before the anchor, off its
+  length, spanning a missed edge) are no longer built, nor its
+  `not enough samples` warning logged: that warning no longer appears in
+  PPS/PTP mode, at startup included (ADR 0026, amendment 1).
+- Full-rate rows take their offsets from those kept for the last 16 period
+  lengths instead of a division per row: a CM4 microbenchmark builds a
+  second's rows for periods of 99 996 to 100 004 samples in 58-59 ms instead
+  of 94-95 ms (ADR 0026, amendment 1).
 
 ## 0.1.0 (2026-12-05)
 
