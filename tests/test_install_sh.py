@@ -37,6 +37,7 @@ from archive_download_support import (
     write_curl_stub,
 )
 from ci_support import skip_unless_ci
+from device_tree_support import fake_device_tree
 from drivers.registry import DRIVERS
 from service_support import service_stop_worst_case_s
 from shellcheck_support import shellcheck_at_error_level
@@ -127,7 +128,7 @@ def _logical_lines(path):
     return joined
 
 
-def call(statements, env=None, model="", stdin=subprocess.DEVNULL, real=(), cwd=None):
+def call(statements, env=None, model="", stdin=subprocess.DEVNULL, real=(), cwd=None, prefix=()):
     """Source install.sh, stub what would change the system, then run ``statements``.
 
     Each stub prints the command it stands for as ``+ <command>``, ``uv`` with
@@ -138,12 +139,13 @@ def call(statements, env=None, model="", stdin=subprocess.DEVNULL, real=(), cwd=
     FORCE_EXTRA, ... do not. Its standard
     input is ``stdin``, ``/dev/null`` by default, and it starts in ``cwd`` (the
     test's by default). Bounded: a prompt left unanswered fails the test
-    instead of hanging the suite. Returns the completed process and the stubbed
-    commands in order.
+    instead of hanging the suite. bash runs under the command ``prefix`` (none
+    by default; ``device_tree_support``'s bwrap). Returns the completed process
+    and the stubbed commands in order.
     """
     # Without a terminal the prompts (choose_ptp_stack) take their defaults,
     # even when pytest runs in one.
-    result = subprocess.run(["bash", "-c", _script(statements, model, real)],
+    result = subprocess.run([*prefix, "bash", "-c", _script(statements, model, real)],
                             env={"PATH": os.environ["PATH"], **(env or {})},
                             stdin=stdin, capture_output=True, text=True, check=False,
                             timeout=60, cwd=cwd)
@@ -3809,6 +3811,73 @@ def require_no_device_tree() -> None:
     """Skip (fail in CI) when this host has a device tree: the cases need its absence."""
     if DEVICE_TREE_MODEL.exists():
         skip_unless_ci(f"{DEVICE_TREE_MODEL} exists on this host")
+
+
+def _kernel_model(model: str) -> bytes:
+    """A device-tree model file as the kernel writes it: the model, then a NUL."""
+    return model.encode() + b"\0"
+
+
+# (test-hardener) Other models of the same classes, a Pi 5 and a compute module
+# of neither (tests/test_setup_sh.py's board classes): "Compute Module 4" or "5"
+# anywhere in the model decides, whatever the revision or variant.
+CM4_REV_1_0 = "Raspberry Pi Compute Module 4 Rev 1.0"
+CM5_LITE = "Raspberry Pi Compute Module 5 Lite Rev 1.0"
+CM3_PLUS = "Raspberry Pi Compute Module 3 Plus Rev 1.0"
+PI5 = "Raspberry Pi 5 Model B Rev 1.0"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestDeviceTreeModel:
+    """With /proc/device-tree/model present, install.sh's own board_model reads it, its
+    NUL dropped, and the uv extra follows it (C17: the read unchanged). The file is
+    faked for the child alone (``device_tree_support``, bwrap)."""
+
+    @pytest.mark.parametrize("model", [CM4, CM5, PI4B])
+    def test_its_board_model_prints_the_model_without_its_nul(self, tmp_path, model):
+        result = subprocess.run(
+            [*fake_device_tree(tmp_path, _kernel_model(model)), "bash", "-c",
+             f"source {shlex.quote(str(INSTALL_SH))}; board_model; "
+             'echo "|status=$?"'],
+            env={"PATH": os.environ["PATH"]}, stdin=subprocess.DEVNULL, capture_output=True,
+            check=False, timeout=60)
+        assert (result.returncode, result.stdout, result.stderr) == (
+            0, model.encode() + b"|status=0\n", b"")
+
+    @pytest.mark.parametrize(("model", "sync"), [
+        (CM4, ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
+        (CM5, ["ensure_swig", "uv sync --extra cm5 --extra ppk2"]),
+        (PI4B, ["uv sync --extra ppk2"]),
+        (CM4_REV_1_0, ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
+        (CM5_LITE, ["ensure_swig", "uv sync --extra cm5 --extra ppk2"]),
+        (CM3_PLUS, ["uv sync --extra ppk2"]),
+        (PI5, ["uv sync --extra ppk2"]),
+        ("", ["uv sync --extra ppk2"]),
+    ], ids=["cm4", "cm5", "rpi4", "cm4-rev-1.0", "cm5-lite", "cm3-plus", "pi5", "empty-model"])
+    def test_an_install_syncs_the_extra_of_the_model(self, tmp_path, model, sync):
+        prefix = fake_device_tree(tmp_path, _kernel_model(model))
+        install_dir = tmp_path
+        result, commands = call(f"INSTALL_DIR={install_dir}; main", {"INSTALL_SERVICES": "0"},
+                                model=None, prefix=prefix)
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == "", result.stderr
+        assert f"Detected model: {model or 'unknown'}" in result.stdout.splitlines()
+        assert commands == [
+            f"git clone {REPO_URL} {install_dir}",
+            f"git -C {install_dir} submodule update --init --recursive -- ppk2",
+            *sync,
+            "install_cli",
+        ]
+
+    def test_an_empty_force_extra_leaves_a_cm4_model_unread(self, tmp_path):
+        # The Docker build's case (FORCE_EXTRA="${GPIO_EXTRA}" empty) on a host
+        # whose model is a CM4's: no GPIO extra, no lgpio build tools.
+        prefix = fake_device_tree(tmp_path, _kernel_model(CM4))
+        result, commands = call(f"INSTALL_DIR={tmp_path}; resolve_drivers; setup_python_env",
+                                {"FORCE_EXTRA": ""}, model=None, prefix=prefix)
+        assert result.returncode == 0, result.stderr
+        assert commands == ["uv sync --extra ppk2"]
+        assert "Detected model" not in result.stdout
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")

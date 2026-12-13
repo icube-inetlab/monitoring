@@ -44,6 +44,7 @@ from archive_download_support import (
     write_curl_stub,
 )
 from ci_support import skip_unless_ci
+from device_tree_support import fake_device_tree
 from docker_stub_support import container, container_id, read_table, table_line, write_docker_stub
 from drivers.registry import DRIVERS
 from service_support import service_stop_worst_case_s
@@ -112,7 +113,7 @@ def test_install_docker_sh_syntax_is_valid():
 
 
 def call(tmp_path, statements, env=None, active=(), enabled=(), stdin=subprocess.DEVNULL,
-         containers=()):
+         containers=(), prefix=()):
     """Source install-docker.sh with stubs, then run ``statements``.
 
     Each stub is a script on PATH that prints ``+ <command>``; the docker stub
@@ -125,8 +126,10 @@ def call(tmp_path, statements, env=None, active=(), enabled=(), stdin=subprocess
     leaves its container ``exited``). ``mktemp`` hands out ``src``, a
     stand-in for the clone, whose docker/ files hold ``stand_in(name)``. Every
     stub also logs its call (``stub_calls``). Only PATH and ``env`` reach the
-    script; its standard input is ``stdin``, ``/dev/null`` by default. Returns
-    the completed process, the stubbed commands in order, and ``src``.
+    script; its standard input is ``stdin``, ``/dev/null`` by default. bash runs
+    under the command ``prefix`` (none by default; ``device_tree_support``'s
+    bwrap). Returns the completed process, the stubbed commands in order, and
+    ``src``.
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -163,7 +166,7 @@ def call(tmp_path, statements, env=None, active=(), enabled=(), stdin=subprocess
     # Without a terminal the prompts take their defaults, even when pytest runs
     # in one. Bounded: a prompt the test did not answer on its terminal fails
     # the test instead of hanging the suite.
-    result = subprocess.run(["bash", "-c", script], env={"PATH": path, **(env or {})},
+    result = subprocess.run([*prefix, "bash", "-c", script], env={"PATH": path, **(env or {})},
                             stdin=stdin, capture_output=True, text=True, check=False,
                             timeout=60)
     commands = [line[2:].strip() for line in result.stdout.splitlines() if line.startswith("+ ")]
@@ -523,7 +526,10 @@ class TestGpioExtra:
     def test_the_build_receives_it(self, tmp_path, model, expected):
         probe = tmp_path / "probe-bin"
         probe.mkdir()
-        # (C12) Its queries (ps, inspect) find no container, as on a fresh host.
+        # Its queries find no container, as on a fresh host: the ps of C12's
+        # container names, of C13's projects and of C14's running containers.
+        # With none running, C14's container inspect is never reached (its
+        # cases are stubbed all the same).
         (probe / "docker").write_text(
             '#!/bin/sh\ncase "$1 $2" in ps*|inspect*|"container inspect"|"container ls") exit 0 ;; '
             'esac\necho "+ docker $* [GPIO=${MONITORING_GPIO_EXTRA-unset}]"\n')
@@ -557,6 +563,70 @@ def require_no_device_tree() -> None:
     """Skip (fail in CI) when this host has a device tree: the cases need its absence."""
     if DEVICE_TREE_MODEL.exists():
         skip_unless_ci(f"{DEVICE_TREE_MODEL} exists on this host")
+
+
+def _kernel_model(model: str) -> bytes:
+    """A device-tree model file as the kernel writes it: the model, then a NUL."""
+    return model.encode() + b"\0"
+
+
+# (test-hardener) Other models of the same classes, and a compute module of
+# neither (tests/test_setup_sh.py's board classes): "Compute Module 4" or "5"
+# anywhere in the model decides, whatever the revision or variant.
+CM4_REV_1_0 = "Raspberry Pi Compute Module 4 Rev 1.0"
+CM5_LITE = "Raspberry Pi Compute Module 5 Lite Rev 1.0"
+CM3_PLUS = "Raspberry Pi Compute Module 3 Plus Rev 1.0"
+
+
+class TestDeviceTreeModel:
+    """With /proc/device-tree/model present, install-docker.sh's own board_model reads
+    it, its NUL dropped, and the GPIO extra follows it (C17: the read unchanged). The
+    file is faked for the child alone (``device_tree_support``, bwrap)."""
+
+    @pytest.mark.parametrize("model", [CM4, CM5, PI4B])
+    def test_its_board_model_prints_the_model_without_its_nul(self, tmp_path, model):
+        result = subprocess.run(
+            [*fake_device_tree(tmp_path, _kernel_model(model)), "bash", "-c",
+             f"source {shlex.quote(str(INSTALL_DOCKER_SH))}; board_model; "
+             'echo "|status=$?"'],
+            env={"PATH": os.environ["PATH"]}, stdin=subprocess.DEVNULL, capture_output=True,
+            check=False, timeout=60)
+        assert (result.returncode, result.stdout, result.stderr) == (
+            0, model.encode() + b"|status=0\n", b"")
+
+    @pytest.mark.parametrize(("model", "env", "expected"), [
+        (CM4, {}, "cm4"), (CM5, {}, "cm5"), (PI4B, {}, ""), (PI5, {}, ""),
+        (CM4_REV_1_0, {}, "cm4"), (CM5_LITE, {}, "cm5"), (CM3_PLUS, {}, ""), ("", {}, ""),
+        (CM4, {"GPIO_EXTRA": ""}, ""), (CM5, {"GPIO_EXTRA": "cm4"}, "cm4"),
+        (PI4B, {"GPIO_EXTRA": "cm5"}, "cm5"),
+    ], ids=["cm4", "cm5", "pi4b", "pi5", "cm4-rev-1.0", "cm5-lite", "cm3-plus", "empty-model",
+            "cm4-given-empty", "cm5-given-cm4", "pi4b-given-cm5"])
+    def test_the_extra_follows_the_model_unless_given(self, tmp_path, model, env, expected):
+        result, _, _ = call(tmp_path, "resolve_gpio_extra; "
+                                      """sh -c 'echo "GPIO=${MONITORING_GPIO_EXTRA-unset}"'""",
+                            env, prefix=fake_device_tree(tmp_path, _kernel_model(model)))
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == "", result.stderr
+        assert result.stdout.splitlines() == [f"[INFO] GPIO extra: {expected or 'none'}",
+                                              f"GPIO={expected}"]
+
+    @pytest.mark.parametrize(("model", "expected"), [(CM4, "cm4"), (CM5, "cm5"), (PI4B, "")],
+                             ids=["cm4", "cm5", "pi4b"])
+    def test_an_install_builds_the_extra_of_the_model(self, tmp_path, model, expected):
+        prefix = fake_device_tree(tmp_path, _kernel_model(model))
+        probe = tmp_path / "probe-bin"
+        probe.mkdir()
+        (probe / "docker").write_text(
+            '#!/bin/sh\ncase "$1 $2" in ps*|inspect*|"container inspect"|"container ls") exit 0 ;; '
+            'esac\necho "+ docker $* [GPIO=${MONITORING_GPIO_EXTRA-unset}]"\n')
+        (probe / "docker").chmod(0o755)
+        result, commands, src = call(tmp_path, f"PATH={probe}:$PATH; main",
+                                     {"MONITORING_DOCKER_DIR": str(tmp_path / "deploy")},
+                                     prefix=prefix)
+        assert result.returncode == 0, result.stderr
+        assert f"[INFO] GPIO extra: {expected or 'none'}" in result.stdout.splitlines()
+        assert [c for c in commands if " build " in f"{c} "] == [
+            f"docker compose -f {src}/docker/docker-compose.yml build [GPIO={expected}]"]
 
 
 class TestNoDeviceTree:
@@ -5465,6 +5535,23 @@ DOLLARS = [
      "COMPOSE_PROJECT_NAME=p$x\nMONITORING_CONTAINER=$c\n", f"2: {_dollar('MONITORING_PTP_STACK')}"),
     ("smallest-line-container", "MONITORING_CONTAINER=$c\nCOMPOSE_PROJECT_NAME=p$x\n",
      f"1: {_dollar('MONITORING_CONTAINER')}"),
+    # A tie on one line (a statement after a closing quote): the first of the
+    # keys in their order (stack, container, project) is named, whichever comes
+    # first on the line.
+    *[(f"one-line-{first}-{second}", f'A=1\n{first}="$x" {second}="$y"\n', f"2: {_dollar(named)}")
+      for first, second, named in [
+          ("MONITORING_PTP_STACK", "MONITORING_CONTAINER", "MONITORING_PTP_STACK"),
+          ("MONITORING_CONTAINER", "MONITORING_PTP_STACK", "MONITORING_PTP_STACK"),
+          ("MONITORING_PTP_STACK", "COMPOSE_PROJECT_NAME", "MONITORING_PTP_STACK"),
+          ("COMPOSE_PROJECT_NAME", "MONITORING_PTP_STACK", "MONITORING_PTP_STACK"),
+          ("MONITORING_CONTAINER", "COMPOSE_PROJECT_NAME", "MONITORING_CONTAINER"),
+          ("COMPOSE_PROJECT_NAME", "MONITORING_CONTAINER", "MONITORING_CONTAINER"),
+      ]],
+    ("one-line-all-three", 'COMPOSE_PROJECT_NAME="p$x" MONITORING_CONTAINER="$c" '
+     'MONITORING_PTP_STACK="$s"\n', f"1: {_dollar('MONITORING_PTP_STACK')}"),
+    # Only the line's second key holds one: that one, not the line's first.
+    ("one-line-second-only", 'MONITORING_PTP_STACK="ok" MONITORING_CONTAINER="$c"\n',
+     f"1: {_dollar('MONITORING_CONTAINER')}"),
     ("syntax-first", "MONITORING_PTP_STACK=$x\nA B=1\n", f"2: {INVALID_NAME}"),
     ("unterminated-first", 'MONITORING_CONTAINER=$x\nA="y\n', f"2: {UNTERMINATED}"),
 ]
@@ -5573,8 +5660,12 @@ def test_the_shared_reader_block_is_the_same_in_both_installers():
     setup = _shared_reader(INSTALL_DOCKER_SH.parent / "setup.sh")
     installer = _shared_reader(INSTALL_DOCKER_SH)
     assert setup == installer
-    # The control: the block holds the reader, not a stray match.
-    for function in ("env_file_value() {", "env_file_refusal() {", "env_file_text() {"):
+    # The control: the block holds the reader, not a stray match; env_scan and
+    # the keys it refuses a '$' in (their order breaks a tie on one line) too.
+    for function in ("env_scan() {", "env_file_value() {", "env_file_refusal() {",
+                     "env_file_text() {",
+                     "ENV_READ_KEYS=(MONITORING_PTP_STACK MONITORING_CONTAINER "
+                     "COMPOSE_PROJECT_NAME)"):
         assert f"\n{function}\n" in installer, function
 
 
