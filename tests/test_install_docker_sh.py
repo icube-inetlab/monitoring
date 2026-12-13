@@ -3552,7 +3552,7 @@ class TestAdecwattsOverrides:
 
 # The PTP container's service (ADR 0022 s3), as its file gives it.
 PTP_ENVIRONMENT = {"PTP_IFACE": "eth0", "MONITORING_ROLE": "ptp"}
-PTP_KEYS = {"image", "container_name", "network_mode", "init", "restart", "cap_add", "devices",
+PTP_KEYS = {"image", "container_name", "network_mode", "restart", "cap_add", "devices",
             "environment"}
 # What would widen its privileges, never in its service once rendered.
 PTP_NEVER = ("privileged", "depends_on", "volumes", "pid", "ipc", "security_opt", "userns_mode",
@@ -3573,7 +3573,8 @@ class TestPtpCompose:
     """docker/docker-compose.ptp.yml: the service ptp, alone or beside the others (ADR 0022 s3).
 
     The monitoring image in role ptp, container ``${MONITORING_CONTAINER}-ptp``,
-    the host network, init, restart unless-stopped, not privileged: SYS_TIME and
+    the host network, no Compose init (the image's tini is PID 1), no entrypoint
+    of its own, restart unless-stopped, not privileged: SYS_TIME and
     NET_ADMIN only, the device /dev/ptp0 only; PTP_IFACE=eth0 and
     MONITORING_ROLE=ptp. It names no other service and depends on none, so it
     stands alone (--ptp-only); beside the manifest and an Adecwatts override,
@@ -3587,11 +3588,12 @@ class TestPtpCompose:
         service = compose["services"]["ptp"]
         # Not privileged: absent, or false.
         assert service.pop("privileged", "false") == "false"
+        # No init, not even false: the image's tini is PID 1 (absent means absent).
+        assert "init" not in service
         assert set(service) == PTP_KEYS
         assert service["image"] == "${MONITORING_IMAGE_NAME:-monitoring-service}"
         assert service["container_name"] == "${MONITORING_CONTAINER:-monitoring-service}-ptp"
-        assert (service["network_mode"], service["init"], service["restart"]) == (
-            "host", "true", "unless-stopped")
+        assert (service["network_mode"], service["restart"]) == ("host", "unless-stopped")
         assert sorted(service["cap_add"]) == ["NET_ADMIN", "SYS_TIME"]
         assert service["devices"] == ["/dev/ptp0:/dev/ptp0"]
         assert _environment(service["environment"]) == PTP_ENVIRONMENT
@@ -3600,8 +3602,11 @@ class TestPtpCompose:
     def _assert_ptp(service: dict, image: str = "monitoring-service",
                     container: str = "monitoring-service-ptp") -> None:
         assert (service["image"], service["container_name"]) == (image, container)
-        assert (service["network_mode"], service["init"], service["restart"]) == (
-            "host", True, "unless-stopped")
+        assert (service["network_mode"], service["restart"]) == ("host", "unless-stopped")
+        # No Compose init (rendered as a key when set, even false), the image's
+        # entrypoint (tini first) kept: compose renders an unset one as null.
+        assert "init" not in service
+        assert service.get("entrypoint") is None
         assert sorted(service["cap_add"]) == ["NET_ADMIN", "SYS_TIME"]
         assert [(device["source"], device["target"]) for device in service["devices"]] == [
             ("/dev/ptp0", "/dev/ptp0")]
@@ -4070,6 +4075,231 @@ class TestStopDeadline:
         verb = "up" if " up " in command else "stop"
         with pytest.raises(ValueError, match="not whole seconds"):
             _timeouts(command, verb)
+
+
+# Every compose file shipped under docker/ and the services each defines.
+COMPOSE_SERVICES = {
+    "docker-compose.yml": ["monitoring"], "docker-compose.deploy.yml": ["monitoring"],
+    PTP_FILE: ["ptp"], MV2_ALONE: ["monitoring"], MV2_BESIDE: ["monitoring"],
+    MCP39F_ALONE: ["monitoring"], MCP39F_BESIDE: ["monitoring"]}
+# The image's entrypoint: tini first, then the role dispatcher.
+IMAGE_ENTRYPOINT = ["/usr/bin/tini", "--", "/opt/monitoring/docker/entrypoint.sh"]
+# Every deployment install-docker.sh combines (the manifest as docker-compose.yml).
+DEPLOYMENTS = [
+    (), (MV2_ALONE,), (MV2_BESIDE,), (MCP39F_ALONE,), (MCP39F_BESIDE,),
+    (MV2_ALONE, MCP39F_ALONE), (MV2_BESIDE, MCP39F_BESIDE), (PTP_FILE,),
+    (MCP39F_ALONE, PTP_FILE), (MCP39F_BESIDE, PTP_FILE), (MV2_ALONE, PTP_FILE),
+    (MV2_BESIDE, PTP_FILE),
+    (MV2_ALONE, MCP39F_ALONE, PTP_FILE), (MV2_BESIDE, MCP39F_BESIDE, PTP_FILE)]
+DEPLOYMENT_IDS = ["manifest", "mv2", "mv2-beside", "mcp39f", "mcp39f-beside", "records",
+                  "records-beside", "ptp", "mcp39f-ptp", "mcp39f-beside-ptp", "mv2-ptp",
+                  "mv2-beside-ptp",
+                  "records-ptp", "records-beside-ptp"]
+
+
+def _compose_services(path: Path) -> list[str]:
+    """The service names directly under ``services:`` in a compose file."""
+    lines = [line for line in path.read_text().splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    top = lines.index("services:")
+    names, child = [], None
+    for line in lines[top + 1:]:
+        if _indent(line) == 0:
+            break
+        child = _indent(line) if child is None else child
+        if _indent(line) == child:
+            key, sep, value = line.strip().partition(":")
+            assert sep and not value.strip(), line
+            names.append(key.strip())
+    return names
+
+
+def _service_settings(path: Path, key: str) -> dict[str, list[str]]:
+    """Each service of a compose file setting ``key`` directly, with its values."""
+    found = {}
+    for name in _compose_services(path):
+        values = [value for setting, values in _service_keys(path, name).items()
+                  if setting.strip() == key for value in values]
+        if values:
+            found[name] = values
+    return found
+
+
+# Both manifests' monitoring service, each key with its inline value (a block
+# value as ""), the source manifest adding its build: as before the change, less
+# `init: true`, nothing else moved.
+MANIFEST_SETTINGS = {
+    "image": ["${MONITORING_IMAGE_NAME:-monitoring-service}"],
+    "container_name": ["${MONITORING_CONTAINER:-monitoring-service}"],
+    "network_mode": ["host"], "stop_grace_period": ["35s"], "privileged": ["true"],
+    "volumes": [""], "environment": [""], "restart": ["unless-stopped"]}
+# A plain block mapping key, as the line readers above take one.
+PLAIN_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
+
+
+def _outside_the_readers(path: Path) -> list[str]:
+    """The lines of a compose file in YAML the line readers above do not read and
+    Compose does: a tab, a document marker or directive, a key not plain (quoted,
+    a merge key ``<<``, a complex ``?`` key), a line that is neither a key nor a
+    list item, a value or item that is an anchor, alias, tag, flow collection or
+    block scalar. ``init`` set through one of them escapes ``_service_settings``."""
+    outside = []
+    for line in path.read_text().splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        stripped = line.split(" #", 1)[0].strip()
+        if not stripped:
+            continue
+        if "\t" in line or stripped.startswith(("---", "...", "%")):
+            outside.append(line)
+            continue
+        if stripped == "-" or stripped.startswith("- "):
+            value = stripped[1:].strip()
+        else:
+            key, sep, value = stripped.partition(":")
+            if not sep or not PLAIN_KEY.fullmatch(key.rstrip()):
+                outside.append(line)
+                continue
+            value = value.strip()
+        if value.startswith(("&", "*", "!", "{", "[", "|", ">", "?")):
+            outside.append(line)
+    return outside
+
+
+def _dockerfile_keyword(line: str) -> str:
+    """A Dockerfile logical line's instruction, upper case ("" for a blank or a
+    comment): Docker reads a keyword in any case, after leading blanks."""
+    stripped = line.strip()
+    return "" if not stripped or stripped.startswith("#") else stripped.split(None, 1)[0].upper()
+
+
+class TestImageInit:
+    """The image's tini is PID 1 in every role; Compose starts no init beside it.
+
+    docker/Dockerfile's ENTRYPOINT runs /usr/bin/tini, then docker/entrypoint.sh.
+    ``init: true`` in a compose file put Compose's docker-init in front of it,
+    and tini warned it was not PID 1: no compose file under docker/ sets
+    ``init`` on any service (not true, not false: absent) nor an entrypoint
+    replacing the image's, alone or merged with the overrides install-docker.sh
+    combines.
+    """
+
+    def test_the_dockerfile_starts_tini_first(self):
+        lines = _logical_lines(DOCKER_DIR / "Dockerfile")
+        # Docker reads `entrypoint [...]`, `  ENTRYPOINT [...]` and `from x` too.
+        keywords = [_dockerfile_keyword(line) for line in lines]
+        stages = [i for i, keyword in enumerate(keywords) if keyword == "FROM"]
+        entrypoints = [i for i, keyword in enumerate(keywords) if keyword == "ENTRYPOINT"]
+        assert stages, lines
+        # One, in the image's (last) stage, in exec form: tini is PID 1, no shell.
+        assert len(entrypoints) == 1, entrypoints
+        assert entrypoints[0] > stages[-1]
+        assert json.loads(lines[entrypoints[0]].removeprefix("ENTRYPOINT")) == IMAGE_ENTRYPOINT
+        # tini comes from the stage's packages; the dispatcher from the copied checkout.
+        installs = [line for line in lines[stages[-1]:entrypoints[0]]
+                    if line.startswith("RUN ") and "apt-get install" in line]
+        assert [line for line in installs if "tini" in line.split()], installs
+        assert "COPY . /opt/monitoring" in lines[stages[-1]:entrypoints[0]]
+        assert (DOCKER_DIR / "entrypoint.sh").is_file()
+
+    @pytest.mark.parametrize(("line", "keyword"), [
+        ('ENTRYPOINT ["/usr/bin/tini"]', "ENTRYPOINT"), ('entrypoint ["sh"]', "ENTRYPOINT"),
+        ('  Entrypoint\t["sh"]', "ENTRYPOINT"), ("from debian AS final", "FROM"),
+        ("RUN apt-get install tini", "RUN"), ("# ENTRYPOINT [\"sh\"]", ""),
+        ("  # FROM x", ""), ("", ""), ("   ", "")])
+    def test_the_keyword_reader(self, line, keyword):
+        assert _dockerfile_keyword(line) == keyword
+
+    def test_every_compose_file_is_checked(self):
+        assert sorted(path.name for path in DOCKER_DIR.glob("*.yml")) == sorted(COMPOSE_SERVICES)
+        assert sorted(path.name for path in DOCKER_DIR.glob("*.yaml")) == []
+
+    @pytest.mark.parametrize("name", sorted(COMPOSE_SERVICES))
+    def test_no_compose_file_sets_init_or_an_entrypoint(self, name):
+        path = DOCKER_DIR / name
+        assert _compose_services(path) == COMPOSE_SERVICES[name]
+        assert _service_settings(path, "init") == {}
+        assert _service_settings(path, "entrypoint") == {}
+
+    @pytest.mark.parametrize("name", sorted(COMPOSE_SERVICES))
+    def test_every_compose_file_is_yaml_the_reader_reads(self, name):
+        # Without the Docker CLI (the CI pytest job's container has none, so
+        # every rendered check below skips) the line reader is the only check:
+        # a quoted key, a merge key, an anchor or a flow mapping would carry
+        # init past it, and Compose reads them all.
+        assert _outside_the_readers(DOCKER_DIR / name) == []
+
+    @pytest.mark.parametrize("name", ["docker-compose.yml", "docker-compose.deploy.yml"])
+    def test_the_manifests_keep_every_other_setting(self, name):
+        # Every key of the monitoring service once, each inline value as before.
+        build = {"build": [""]} if name == "docker-compose.yml" else {}
+        assert _service_keys(DOCKER_DIR / name) == {**build, **MANIFEST_SETTINGS}
+
+    @pytest.mark.parametrize("line", [
+        '    "init": true', "    'init': true", "    <<: *base", "    <<: {init: true}",
+        "    <<: [*base]", "    init: !!bool true", "    x-base: &base", "    labels: {a: b}",
+        '    entrypoint: ["/bin/sh"]', "    command: >", "    ? init", "\tinit: true",
+        "    init", "---"])
+    def test_the_reader_s_yaml_refuses_what_it_does_not_read(self, tmp_path, line):
+        # Each spelling Compose reads (a merge key, quoted key, anchor, flow
+        # collection...) beside lines the reader reads: only it is outside.
+        path = tmp_path / "docker-compose.yml"
+        path.write_text("services:\n  monitoring:\n    image: x  # a comment\n"
+                        f"{line}\n    init : true\n    environment:\n      - A=\"b\" # c\n"
+                        "    # <<: *base\n")
+        assert _outside_the_readers(path) == [line]
+
+    def test_the_reader_finds_init_in_any_value(self, tmp_path):
+        # Negative cases: false is a setting too; nested or listed text is not one.
+        path = tmp_path / "docker-compose.yml"
+        path.write_text(
+            "services:\n"
+            "  on:\n    image: x\n    init: true\n"
+            "  off:\n    image: x\n    init: false   # absent means absent\n"
+            "  quoted:\n    image: x\n    init: \"false\"\n"
+            "  spaced:\n    image: x\n    init : true\n"
+            "  # nothing:\n"
+            "  none:\n    image: x\n    environment:\n      - init=true\n"
+            "    labels:\n      init: x\n"
+            "    # init: true\n"
+            "volumes:\n  init:\n")
+        assert _compose_services(path) == ["on", "off", "quoted", "spaced", "none"]
+        assert _service_settings(path, "init") == {
+            "on": ["true"], "off": ["false"], "quoted": ["false"], "spaced": ["true"]}
+
+    @pytest.mark.usefixtures("compose_cli")
+    def test_rendered_the_source_manifest_sets_none(self):
+        service = _service(_compose_config(DOCKER_DIR, "docker-compose.yml"))
+        assert "init" not in service
+        assert service.get("entrypoint") is None
+        # The rest as before.
+        assert (service["network_mode"], service["restart"]) == ("host", "unless-stopped")
+        assert service["stop_grace_period"] == f"{STOP_S}s"
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize("names", DEPLOYMENTS, ids=DEPLOYMENT_IDS)
+    def test_merged_no_deployment_sets_one(self, tmp_path, names):
+        services = TestMcp39fOverrides._render(
+            tmp_path, *names, env={"ADECWATTS_PORT": PORT, "MCP39F_PORT": METER_PORT,
+                                   "MONITORING_PTP_STACK": "ptp-container"})
+        assert sorted(services) == ["monitoring", *(["ptp"] if PTP_FILE in names else [])]
+        for service in services.values():
+            assert "init" not in service, service
+            assert service.get("entrypoint") is None, service
+            assert (service["network_mode"], service["restart"]) == ("host", "unless-stopped")
+        assert services["monitoring"]["stop_grace_period"] == f"{STOP_S}s"
+
+    @pytest.mark.usefixtures("compose_cli")
+    @pytest.mark.parametrize("value", ["false", "true"])
+    def test_merged_an_init_set_shows(self, tmp_path, value):
+        # The merged check's control: an override setting init, even false,
+        # renders the key, so the check above would see it.
+        shutil.copy(DOCKER_DIR / "docker-compose.deploy.yml", tmp_path / "docker-compose.yml")
+        (tmp_path / "docker-compose.init.yml").write_text(
+            f"services:\n  monitoring:\n    init: {value}\n")
+        service = _service(_compose_config(tmp_path, "docker-compose.yml",
+                                           "docker-compose.init.yml"))
+        assert service["init"] is (value == "true")
 
 
 # ------------------------------- ADR 0019 amendment 4: the old stack, the export ----

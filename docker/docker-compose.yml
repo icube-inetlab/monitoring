@@ -26,7 +26,6 @@ services:
     image: ${MONITORING_IMAGE_NAME:-monitoring-service}
     container_name: ${MONITORING_CONTAINER:-monitoring-service}
     network_mode: host
-    init: true
     # docker stop / compose down: SIGTERM, then SIGKILL after this. The service's
     # own shutdown can take about 30 s (an acquisition inside a power-only
     # session: service/stopping.py's drain and escalation steps); Docker's 10 s

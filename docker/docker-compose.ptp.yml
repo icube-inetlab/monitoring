@@ -15,7 +15,6 @@ services:
     image: ${MONITORING_IMAGE_NAME:-monitoring-service}
     container_name: ${MONITORING_CONTAINER:-monitoring-service}-ptp
     network_mode: host
-    init: true
     cap_add:
       - SYS_TIME
       - NET_ADMIN
