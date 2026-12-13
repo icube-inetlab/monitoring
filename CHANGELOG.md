@@ -9,6 +9,20 @@ kept in the laboratory's internal repository.
 
 ## Unreleased
 
+### Installers and Docker: bounded archive downloads, one tini
+
+Fixed:
+- `install.sh` and `install-docker.sh` bound an `http(s)` archive's download
+  (three retries for transient errors, a 10 s connection timeout, 600 s per
+  transfer, a 900 s retry budget, redirects to `http(s)` only) and accept it
+  only on curl's exit 0 and a final HTTP 2xx; a long `Retry-After` used to
+  block the install, and Debian 13's curl 8.14.1 can exit 0 when it gives up
+  on a 503 whose `Retry-After` exceeds the remaining retry budget. A refused download names the URL, the final
+  HTTP status and curl's exit code, and nothing is unpacked.
+- The Compose files no longer set `init: true` beside the image's tini
+  entrypoint, which started a second tini and a "not PID 1" warning
+  (ADR 0022, amendment 1).
+
 ### PPS/PTP rows spread over each second (ADR 0026)
 
 Fixed:
