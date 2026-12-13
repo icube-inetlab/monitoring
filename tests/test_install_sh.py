@@ -16,6 +16,26 @@ from pathlib import Path
 
 import pytest
 
+from archive_download_support import (
+    CURL_RAN_TO_STDOUT,
+    FAILURE,
+    FAILURE_IDS,
+    FAILURES,
+    NO_RESPONSE,
+    NOT_2XX,
+    SCRIPTED_URL,
+    SUCCESSES,
+    TRANSIENT,
+    assert_announced_before_curl,
+    assert_bounded_download,
+    closed_port,
+    curl_calls,
+    expected_error,
+    installer_lines,
+    option,
+    serve,
+    write_curl_stub,
+)
 from ci_support import skip_unless_ci
 from drivers.registry import DRIVERS
 from service_support import service_stop_worst_case_s
@@ -3830,3 +3850,220 @@ class TestNoDeviceTree:
             + (" --group dev" if env.get("INSTALL_DEV") else ""),
             "install_cli",
         ]
+
+
+# ---------------------------------------------- the archive URL's download ----
+
+# What main runs after the download that would change the host: each logged to
+# a file (a command substitution cannot hide one).
+DOWNLOAD_LATER = ("git", "uv", "ensure_swig", "install_cli", "install_testptp", "install_service",
+                  "install_ptp_client_services", "install_tcp_service", "runuser", "apt-get",
+                  "apt", "systemctl", "docker", "ln")
+ARCHIVE_HOW = {"option": lambda url: ["--archive", url],
+               "option-equals": lambda url: [f"--archive={url}"],
+               "variable": lambda url: []}
+
+
+@dataclass
+class DownloadRun:
+    """install.sh's main with an archive URL: what it did."""
+
+    result: subprocess.CompletedProcess
+    curl: list[list[str]]        # each curl call's argv
+    later: list[list[str]]       # each later system-changing call's argv, in order
+    tmpdir: Path                 # TMPDIR: the installer's temporary directories go there
+    install_dir: Path
+    before: dict[str, bytes | str]
+
+    def tree(self) -> dict[str, bytes | str]:
+        return _files_of(self.install_dir)
+
+
+def _files_of(root: Path) -> dict[str, bytes | str]:
+    """Every entry under ``root``: a file's bytes, ``<dir>`` for a directory."""
+    return {str(path.relative_to(root)): "<dir>" if path.is_dir() else path.read_bytes()
+            for path in sorted(root.rglob("*"))}
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+class TestArchiveDownload:
+    """An http(s) ARCHIVE is downloaded bounded and checked (commit C1).
+
+    curl ``--fail --location --retry 3 --connect-timeout 10 --max-time 600
+    --retry-max-time 900``, the body into a file of the installer's temporary
+    directory, ``--write-out '%{http_code}'``, the URL last. Success needs curl's
+    exit 0 AND a final 2xx, then the archive is unpacked as before; any other
+    outcome exits 1 with ``[ERROR] Archive <reason> (URL: <url>, HTTP: <status>,
+    curl exit: <rc>).`` and nothing after it runs: no install directory change,
+    no uv/apt/systemctl/docker/git call (as when curl is missing). A local path
+    never calls curl. install-docker.sh's: TestArchiveDownload there.
+    """
+
+    def _run(self, t: Path, url: str, *, how: str = "option", **curl) -> DownloadRun:
+        log, later = t / "curl.log", t / "later.log"
+        write_curl_stub(t / "curl-bin", log, **curl)
+        opt = t / "opt"
+        opt.mkdir()
+        (opt / "stale.py").write_text("an earlier version's\n")
+        (opt / "bin").mkdir()
+        (opt / "bin" / "uv").write_text("uv")
+        tmpdir = t / "tmpdir"
+        tmpdir.mkdir()
+        before = _files_of(opt)
+        record = ('_record() { local arg; { printf %s "$1"; shift; for arg in "$@"; do '
+                  'printf " %q" "$arg"; done; echo; } >> ' + shlex.quote(str(later)) + "; }")
+        env = {"PATH": f"{t / 'curl-bin'}{os.pathsep}{os.environ['PATH']}",
+               "INSTALL_SERVICES": "0", "TMPDIR": str(tmpdir),
+               **({"ARCHIVE": url} if how == "variable" else {})}
+        result, _ = call("\n".join([
+            CURL_RAN_TO_STDOUT,
+            record, *[f'{name}() {{ _record {name} "$@"; }}' for name in DOWNLOAD_LATER],
+            f"INSTALL_DIR={shlex.quote(str(opt))}",
+            f"main {shlex.join(ARCHIVE_HOW[how](url))}"]), env)
+        calls = ([shlex.split(line) for line in later.read_text().splitlines()]
+                 if later.exists() else [])
+        return DownloadRun(result, curl_calls(log), calls, tmpdir, opt, before)
+
+    @staticmethod
+    def _archive(t: Path) -> Path:
+        source = t / "source"
+        _tree(source / "monitoring")
+        return _pack(source, t / "m.tar.gz")
+
+    @staticmethod
+    def _installed(run: DownloadRun) -> None:
+        """Unpacked and installed as before: the tree replaced (bin/ kept), uv then the CLI."""
+        assert run.result.returncode == 0, run.result.stdout + run.result.stderr
+        assert run.result.stderr == "", run.result.stderr
+        assert run.tree() == {"bin": "<dir>", "bin/uv": b"uv", "install.sh": b"#!/bin/sh\n",
+                              "monitor.py": b"# monitor\n", "ppk2": "<dir>",
+                              "ppk2/ppk2.py": b"# driver\n"}
+        assert run.later == [["uv", "sync", "--extra", "ppk2"], ["install_cli"]]
+
+    @staticmethod
+    def _failed(run: DownloadRun, error: str) -> None:
+        """Exit 1, ``error`` the installer's only stderr line (curl's own one aside),
+        one download, then nothing: no later call, the install directory as it was."""
+        assert run.result.returncode == 1, run.result.stdout + run.result.stderr
+        assert installer_lines(run.result.stderr) == [error], run.result.stderr
+        assert len(run.curl) == 1, run.curl
+        assert run.later == [], run.later
+        assert run.tree() == run.before
+        assert "Installing" not in run.result.stdout, run.result.stdout
+        # Nothing unpacked either: in the temporary directory at most the download.
+        output = Path(option(run.curl[0], "--output", "-o"))
+        left = sorted(run.tmpdir.rglob("*"))
+        assert [p for p in left if not p.is_dir()] in ([], [output]), left
+        assert [p for p in left if p.is_dir()] in ([], [output.parent]), left
+
+    def _policy(self, run: DownloadRun, url: str) -> None:
+        """One curl call with the bounded policy, its body into the temporary directory,
+        announced on stdout before it ran."""
+        assert len(run.curl) == 1, run.curl
+        assert_announced_before_curl(run.result.stdout, url)
+        output = assert_bounded_download(run.curl[0], url)
+        assert output.is_absolute(), output
+        assert output.is_relative_to(run.tmpdir), (output, run.tmpdir)
+
+    # ---- success: exit 0 AND a final 2xx
+
+    @pytest.mark.parametrize("how", list(ARCHIVE_HOW))
+    @pytest.mark.parametrize("status", SUCCESSES)
+    def test_a_final_2xx_with_curl_exit_0_installs(self, tmp_path, status, how):
+        run = self._run(tmp_path, SCRIPTED_URL, how=how, http=status,
+                        body=self._archive(tmp_path))
+        self._policy(run, SCRIPTED_URL)
+        self._installed(run)
+
+    def test_the_url_is_given_whole_and_last(self, tmp_path):
+        # A query string: the URL as given is curl's last argument (the
+        # format is read without it).
+        url = "https://127.0.0.1:9/m.tar.gz?token=a&x=1"
+        run = self._run(tmp_path, url, http="200", body=self._archive(tmp_path))
+        self._policy(run, url)
+        self._installed(run)
+
+    def test_a_local_path_never_calls_curl(self, tmp_path):
+        archive = self._archive(tmp_path)
+        run = self._run(tmp_path, str(archive), http="503", rc=22)
+        assert run.curl == []
+        assert "Downloading" not in run.result.stdout, run.result.stdout
+        self._installed(run)
+
+    # ---- failure: exit 1, one line, nothing after
+
+    @pytest.mark.parametrize(("rc", "status", "body", "reason", "shown"),
+                             [case[1:] for case in FAILURES], ids=FAILURE_IDS)
+    def test_a_failed_download_stops_before_any_change(self, tmp_path, rc, status, body, reason,
+                                                       shown):
+        run = self._run(tmp_path, SCRIPTED_URL, rc=rc, http=status,
+                        body=self._archive(tmp_path) if body else None)
+        self._policy(run, SCRIPTED_URL)
+        self._failed(run, expected_error(reason, SCRIPTED_URL, shown, rc))
+
+    @pytest.mark.parametrize("how", list(ARCHIVE_HOW))
+    @pytest.mark.parametrize(("rc", "status", "reason"), [
+        (22, "200", FAILURE), (0, "503", TRANSIENT), (0, "404", NOT_2XX)],
+        ids=["exit-22-2xx", "exit-0-503", "exit-0-404"])
+    def test_however_the_url_is_given(self, tmp_path, how, rc, status, reason):
+        run = self._run(tmp_path, SCRIPTED_URL, how=how, rc=rc, http=status,
+                        body=self._archive(tmp_path))
+        self._policy(run, SCRIPTED_URL)
+        self._failed(run, expected_error(reason, SCRIPTED_URL, status, rc))
+
+    # ---- a real curl against a loopback peer
+
+    def test_real_curl_follows_redirects_to_a_final_2xx(self, tmp_path):
+        body = self._archive(tmp_path).read_bytes()
+        with serve([(301, {"Location": "/moved/m.tar.gz"}, b"moved"),
+                    (302, {"Location": "/final/m.tar.gz"}, b"found"),
+                    (200, {}, body)]) as (base, requests):
+            run = self._run(tmp_path, f"{base}/m.tar.gz", real=True)
+        assert requests == ["/m.tar.gz", "/moved/m.tar.gz", "/final/m.tar.gz"]
+        self._policy(run, f"{base}/m.tar.gz")
+        self._installed(run)
+
+    @pytest.mark.parametrize(("responses", "requested", "rc", "shown", "reason"), [
+        ([(304, {}, b"")], 1, 0, "304", NOT_2XX),
+        ([(302, {}, b"no location")], 1, 0, "302", NOT_2XX),
+        ([(301, {"Location": "/gone/m.tar.gz"}, b""), (404, {}, b"not here")], 2, 22, "404",
+         FAILURE),
+        ([(403, {}, b"forbidden")], 1, 22, "403", FAILURE),
+    ], ids=["304", "302-without-location", "redirect-to-404", "403"])
+    def test_real_curl_final_status_decides(self, tmp_path, responses, requested, rc, shown,
+                                            reason):
+        with serve(responses) as (base, requests):
+            run = self._run(tmp_path, f"{base}/m.tar.gz", real=True)
+        assert len(requests) == requested, requests
+        self._policy(run, f"{base}/m.tar.gz")
+        self._failed(run, expected_error(reason, f"{base}/m.tar.gz", shown, rc))
+
+    def test_real_curl_exhausting_its_retries_is_transient(self, tmp_path):
+        with serve([(503, {"Retry-After": "0"}, b"busy")]) as (base, requests):
+            run = self._run(tmp_path, f"{base}/m.tar.gz", real=True)
+        assert requests == ["/m.tar.gz"] * 4
+        url = f"{base}/m.tar.gz"
+        # The exit curl gives when it gives up: 22, or 0 on curl 8.14.
+        line = installer_lines(run.result.stderr)
+        assert line in ([expected_error(TRANSIENT, url, "503", 22)],
+                        [expected_error(TRANSIENT, url, "503", 0)]), run.result.stderr
+        self._policy(run, url)
+        self._failed(run, line[0])
+
+    def test_real_curl_without_a_peer_has_no_http_response(self, tmp_path):
+        url = f"http://127.0.0.1:{closed_port()}/m.tar.gz"
+        run = self._run(tmp_path, url, real=True)
+        self._policy(run, url)
+        self._failed(run, expected_error(FAILURE, url, NO_RESPONSE, 7))
+
+    def test_real_curl_never_follows_a_redirect_out_of_http(self, tmp_path):
+        # --proto-redir =http,https: a redirect to another scheme (FTP, whose
+        # 226 would read as a 2xx; file://, here the archive itself) is
+        # refused by curl, never fetched.
+        archive = self._archive(tmp_path)
+        with serve([(302, {"Location": archive.as_uri()}, b"elsewhere")]) as (base, requests):
+            run = self._run(tmp_path, f"{base}/m.tar.gz", real=True)
+        assert requests == ["/m.tar.gz"]
+        self._policy(run, f"{base}/m.tar.gz")
+        # curl: exit 1 (unsupported protocol), the 302 its last response.
+        self._failed(run, expected_error(FAILURE, f"{base}/m.tar.gz", "302", 1))

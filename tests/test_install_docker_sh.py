@@ -24,6 +24,25 @@ from pathlib import Path
 
 import pytest
 
+from archive_download_support import (
+    CURL_RAN_TO_STDOUT,
+    FAILURE,
+    FAILURE_IDS,
+    FAILURES,
+    NO_RESPONSE,
+    NOT_2XX,
+    SCRIPTED_URL,
+    SUCCESSES,
+    TRANSIENT,
+    assert_announced_before_curl,
+    assert_bounded_download,
+    closed_port,
+    curl_calls,
+    expected_error,
+    installer_lines,
+    serve,
+    write_curl_stub,
+)
 from ci_support import skip_unless_ci
 from docker_stub_support import container, container_id, read_table, table_line, write_docker_stub
 from drivers.registry import DRIVERS
@@ -752,6 +771,182 @@ class TestArchive:
         result, commands, _ = call(tmp_path, f"ARCHIVE={archive}; resolve_drivers; fetch_source")
         assert (result.returncode, commands) == (1, [])
         assert "does not contain the Docker support" in result.stderr
+
+
+ARCHIVE_HOW = {"option": lambda url: ["--archive", url],
+               "option-equals": lambda url: [f"--archive={url}"],
+               "variable": lambda url: []}
+
+
+@dataclass
+class DownloadRun:
+    """install-docker.sh's main with an archive URL: what it did."""
+
+    result: subprocess.CompletedProcess
+    commands: list[str]          # the stubs' ``+ <command>`` lines
+    curl: list[list[str]]        # each curl call's argv
+    calls: list[str]             # every stubbed call (stub_calls), curl's included, in order
+    src: Path                    # the temporary directory mktemp handed out
+    deploy_dir: Path
+    before: dict[str, bytes] | None  # the deployment directory before (None: none)
+
+    def after_curl(self) -> list[str]:
+        """The stubbed calls after the (first) download."""
+        index = next(i for i, line in enumerate(self.calls) if line.startswith("curl "))
+        return self.calls[index + 1:]
+
+
+class TestArchiveDownload:
+    """An http(s) ARCHIVE is downloaded bounded and checked (commit C1), as install.sh's
+    (test_install_sh.py's TestArchiveDownload): the same curl policy, reasons and line
+    (through err), the body into the installer's temporary directory. On a failure,
+    exit 1 and nothing after it: no build, no deployment directory or .env written or
+    changed, no docker/git/apt/systemctl call after the download.
+    """
+
+    def _run(self, tmp_path: Path, url: str, *, how: str = "option", earlier: bool = False,
+             **curl) -> DownloadRun:
+        log = tmp_path / "curl.log"
+        write_curl_stub(tmp_path / "curl-bin", log, calls_log=tmp_path / CALLS_LOG, **curl)
+        deploy_dir = tmp_path / "deploy"
+        before = _env_deployment(deploy_dir, ["OTHER_SETTING=1"]) if earlier else None
+        result, commands, src = call(
+            tmp_path, f"{CURL_RAN_TO_STDOUT}; "
+                      f"PATH={shlex.quote(str(tmp_path / 'curl-bin'))}:$PATH; "
+                      f"main {shlex.join(ARCHIVE_HOW[how](url))}",
+            {"MONITORING_DOCKER_DIR": str(deploy_dir),
+             **({"ARCHIVE": url} if how == "variable" else {})})
+        return DownloadRun(result, commands, curl_calls(log), stub_calls(tmp_path), src,
+                           deploy_dir, before)
+
+    def _policy(self, run: DownloadRun, url: str) -> None:
+        """One curl call with the bounded policy, its body into mktemp's directory,
+        announced on stdout (through log) before it ran."""
+        assert len(run.curl) == 1, run.curl
+        assert_announced_before_curl(run.result.stdout, url)
+        output = assert_bounded_download(run.curl[0], url)
+        assert output.is_relative_to(run.src), (output, run.src)
+
+    @staticmethod
+    def _deployed(tmp_path, run: DownloadRun) -> None:
+        assert run.result.returncode == 0, run.result.stdout + run.result.stderr
+        assert run.commands == _deploy(tmp_path, run.src, run.deploy_dir,
+                                       build_from=run.src / "tree" / "monitoring")
+        assert (run.deploy_dir / ".env").is_file()
+
+    @staticmethod
+    def _failed(run: DownloadRun, error: str) -> None:
+        """Exit 1, ``error`` the installer's only stderr line (curl's own aside), one
+        download, nothing after it, the deployment directory as it was (or none)."""
+        assert run.result.returncode == 1, run.result.stdout + run.result.stderr
+        assert installer_lines(run.result.stderr) == [error], run.result.stderr
+        assert len(run.curl) == 1, run.curl
+        assert run.after_curl() == [], run.calls
+        assert run.commands == [], run.commands
+        # Before it only the checks' queries (``docker compose version``, ...).
+        assert not [line for line in run.calls
+                    if line.split()[0] in ("git", "apt-get", "apt")
+                    or line.startswith(("docker compose -", "docker build", "docker stop",
+                                        "docker run", "systemctl stop", "systemctl disable"))
+                    ], run.calls
+        if run.before is None:
+            assert not run.deploy_dir.exists()
+        else:
+            assert _tree(run.deploy_dir) == run.before
+
+    @pytest.mark.parametrize("how", list(ARCHIVE_HOW))
+    @pytest.mark.parametrize("status", SUCCESSES)
+    def test_a_final_2xx_with_curl_exit_0_deploys(self, tmp_path, status, how):
+        run = self._run(tmp_path, SCRIPTED_URL, how=how, http=status, body=_archive(tmp_path))
+        self._policy(run, SCRIPTED_URL)
+        self._deployed(tmp_path, run)
+
+    def test_the_url_is_given_whole_and_last(self, tmp_path):
+        url = "https://127.0.0.1:9/m.tar.gz?token=a&x=1"
+        run = self._run(tmp_path, url, http="200", body=_archive(tmp_path))
+        self._policy(run, url)
+        self._deployed(tmp_path, run)
+
+    def test_a_local_path_never_calls_curl(self, tmp_path):
+        run = self._run(tmp_path, str(_archive(tmp_path)), rc=22, http="503")
+        assert run.curl == []
+        assert not [line for line in run.calls if line.startswith("curl ")], run.calls
+        assert "Downloading" not in run.result.stdout, run.result.stdout
+        self._deployed(tmp_path, run)
+
+    @pytest.mark.parametrize("earlier", [False, True], ids=["no-deployment", "a-deployment"])
+    @pytest.mark.parametrize(("rc", "status", "body", "reason", "shown"),
+                             [case[1:] for case in FAILURES], ids=FAILURE_IDS)
+    def test_a_failed_download_stops_before_any_change(self, tmp_path, rc, status, body, reason,
+                                                       shown, earlier):
+        run = self._run(tmp_path, SCRIPTED_URL, rc=rc, http=status, earlier=earlier,
+                        body=_archive(tmp_path) if body else None)
+        self._policy(run, SCRIPTED_URL)
+        self._failed(run, expected_error(reason, SCRIPTED_URL, shown, rc))
+
+    @pytest.mark.parametrize("how", list(ARCHIVE_HOW))
+    @pytest.mark.parametrize(("rc", "status", "reason"), [
+        (22, "200", FAILURE), (0, "503", TRANSIENT), (0, "404", NOT_2XX)],
+        ids=["exit-22-2xx", "exit-0-503", "exit-0-404"])
+    def test_however_the_url_is_given(self, tmp_path, how, rc, status, reason):
+        run = self._run(tmp_path, SCRIPTED_URL, how=how, rc=rc, http=status,
+                        body=_archive(tmp_path))
+        self._policy(run, SCRIPTED_URL)
+        self._failed(run, expected_error(reason, SCRIPTED_URL, status, rc))
+
+    def test_real_curl_follows_redirects_to_a_final_2xx(self, tmp_path):
+        body = _archive(tmp_path).read_bytes()
+        with serve([(301, {"Location": "/moved/m.tar.gz"}, b"moved"),
+                    (302, {"Location": "/final/m.tar.gz"}, b"found"),
+                    (200, {}, body)]) as (base, requests):
+            run = self._run(tmp_path, f"{base}/m.tar.gz", real=True)
+        assert requests == ["/m.tar.gz", "/moved/m.tar.gz", "/final/m.tar.gz"]
+        self._policy(run, f"{base}/m.tar.gz")
+        self._deployed(tmp_path, run)
+
+    @pytest.mark.parametrize(("responses", "requested", "rc", "shown", "reason"), [
+        ([(304, {}, b"")], 1, 0, "304", NOT_2XX),
+        ([(302, {}, b"no location")], 1, 0, "302", NOT_2XX),
+        ([(301, {"Location": "/gone/m.tar.gz"}, b""), (404, {}, b"not here")], 2, 22, "404",
+         FAILURE),
+        ([(403, {}, b"forbidden")], 1, 22, "403", FAILURE),
+    ], ids=["304", "302-without-location", "redirect-to-404", "403"])
+    def test_real_curl_final_status_decides(self, tmp_path, responses, requested, rc, shown,
+                                            reason):
+        with serve(responses) as (base, requests):
+            run = self._run(tmp_path, f"{base}/m.tar.gz", real=True, earlier=True)
+        assert len(requests) == requested, requests
+        self._policy(run, f"{base}/m.tar.gz")
+        self._failed(run, expected_error(reason, f"{base}/m.tar.gz", shown, rc))
+
+    def test_real_curl_exhausting_its_retries_is_transient(self, tmp_path):
+        with serve([(503, {"Retry-After": "0"}, b"busy")]) as (base, requests):
+            run = self._run(tmp_path, f"{base}/m.tar.gz", real=True)
+        assert requests == ["/m.tar.gz"] * 4
+        url = f"{base}/m.tar.gz"
+        # The exit curl gives when it gives up: 22, or 0 on curl 8.14.
+        line = installer_lines(run.result.stderr)
+        assert line in ([expected_error(TRANSIENT, url, "503", 22)],
+                        [expected_error(TRANSIENT, url, "503", 0)]), run.result.stderr
+        self._policy(run, url)
+        self._failed(run, line[0])
+
+    def test_real_curl_without_a_peer_has_no_http_response(self, tmp_path):
+        url = f"http://127.0.0.1:{closed_port()}/m.tar.gz"
+        run = self._run(tmp_path, url, real=True)
+        self._policy(run, url)
+        self._failed(run, expected_error(FAILURE, url, NO_RESPONSE, 7))
+
+    def test_real_curl_never_follows_a_redirect_out_of_http(self, tmp_path):
+        # --proto-redir =http,https: a redirect to another scheme (FTP, whose
+        # 226 would read as a 2xx; file://, here the archive itself) is
+        # refused by curl (exit 1, the 302 its last response), never fetched.
+        archive = _archive(tmp_path)
+        with serve([(302, {"Location": archive.as_uri()}, b"elsewhere")]) as (base, requests):
+            run = self._run(tmp_path, f"{base}/m.tar.gz", real=True, earlier=True)
+        assert requests == ["/m.tar.gz"]
+        self._policy(run, f"{base}/m.tar.gz")
+        self._failed(run, expected_error(FAILURE, f"{base}/m.tar.gz", "302", 1))
 
 
 # ------------------------------------------------------ the Adecwatts MV2 ----

@@ -514,6 +514,37 @@ ensure_unzip() {
     fi
 }
 
+# Download the ARCHIVE URL into $1, or exit 1. Bounded like the testptp fetch
+# (three retries for transient errors, a 10 s connection timeout), with a
+# 600 s limit per transfer and a 900 s retry budget, so that a long Retry-After
+# cannot block the install. Success needs curl's exit 0 AND a final HTTP 2xx:
+# curl 8.14 exits 0 after a --fail error it gives up retrying.
+download_archive() {
+    local file="$1" status="" curl_rc=0 http reason
+    echo "[INFO] Downloading the archive ${ARCHIVE}..."
+    status="$(curl --fail --location --proto-redir =http,https --silent --show-error \
+        --retry 3 --connect-timeout 10 --max-time 600 --retry-max-time 900 \
+        --output "${file}" --write-out '%{http_code}' "${ARCHIVE}")" || curl_rc=$?
+    http="${status:-000}"
+    [ "${http}" != "000" ] || http="no HTTP response"
+    if [ "${curl_rc}" -ne 0 ]; then
+        case "${curl_rc}:${status}" in
+            28:*|22:408|22:429|22:500|22:502|22:503|22:504)
+                reason="transient download failure; retry count or time budget exhausted" ;;
+            *) reason="download failure" ;;
+        esac
+    else
+        case "${status}" in
+            2[0-9][0-9]) return 0 ;;
+            408|429|500|502|503|504)
+                reason="transient download failure; retry count or time budget exhausted" ;;
+            *) reason="download failure: expected final HTTP 2xx" ;;
+        esac
+    fi
+    echo "[ERROR] Archive ${reason} (URL: ${ARCHIVE}, HTTP: ${http}, curl exit: ${curl_rc})." >&2
+    exit 1
+}
+
 # Unpack ARCHIVE (a path, or an http(s) URL fetched with curl; .zip, .tar.gz or
 # .tgz) into the empty directory $1. ARCHIVE_ROOT is set to the directory that
 # holds the project: the archive's single top-level directory, or the unpacked
@@ -528,7 +559,7 @@ unpack_archive() {
                 exit 1
             fi
             file="${dest}/download"
-            curl -fL --retry 3 -o "${file}" "${ARCHIVE}" ;;
+            download_archive "${file}" ;;
     esac
     if [ ! -f "${file}" ]; then
         echo "[ERROR] Archive not found: ${ARCHIVE}" >&2
