@@ -188,3 +188,11 @@ so the image's tini is PID 1 in every role, as with a plain `docker run`
 (unless the Docker daemon itself is configured to add an init). `docker stop`'s
 `SIGTERM` reaches the entrypoint's process as before, from the one tini
 instead of through two; the services' stop grace periods are unchanged.
+
+Bench (2026-12-13, `custom-22` and `custom-23`, host PTP units and the
+service deployed at `fbf4bff` with `install-docker.sh --ptp host`): one
+tini as PID 1 (no `docker-init`, `HostConfig.Init` unset), the "not PID 1"
+warning gone from the log, and a PPS/PTP run through the service
+(`client_example --time 20 --samples 100`) of 1900 rows on each node; on
+`custom-23`, an idle `docker stop` in 0.34 s, exit status 0, the service
+logging its shutdown.
