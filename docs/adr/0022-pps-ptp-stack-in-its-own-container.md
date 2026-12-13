@@ -64,7 +64,7 @@ container).
 
 `docker/docker-compose.ptp.yml` defines the service `ptp`, beside `monitoring`
 in the same project: container `${MONITORING_CONTAINER}-ptp`, `network_mode: host`
-(the NIC), `init: true`, `restart: unless-stopped`, the device `/dev/ptp0`, and
+(the NIC), `init: true` (dropped by amendment 1), `restart: unless-stopped`, the device `/dev/ptp0`, and
 the capabilities `SYS_TIME` (`phc2sys` sets `CLOCK_REALTIME`) and `NET_ADMIN`
 (`ptp4l` turns on the NIC's hardware timestamping); `NET_RAW` and
 `NET_BIND_SERVICE` (ports 319/320) are in Docker's default set. Not
@@ -176,3 +176,15 @@ is removed first, as the monitoring container's stack today.
   deferred.
 - **The MV2 alone on the host units** (`--ptp host`): exists, but puts linuxptp
   and three units on the host, which is what a Docker install avoids.
+
+## Amendment 1 (2026-12-13): one tini
+
+The image's entrypoint already runs tini (`ENTRYPOINT ["/usr/bin/tini", "--",
+...]` in `docker/Dockerfile`), and Compose's `init: true` started a second one
+in front of it: the container log warned that tini was not PID 1 (harmless,
+zombies were reaped). The three Compose files (`docker-compose.yml`,
+`docker-compose.deploy.yml`, `docker-compose.ptp.yml`) no longer set `init`,
+so the image's tini is PID 1 in every role, as with a plain `docker run`
+(unless the Docker daemon itself is configured to add an init). `docker stop`'s
+`SIGTERM` reaches the entrypoint's process as before, from the one tini
+instead of through two; the services' stop grace periods are unchanged.

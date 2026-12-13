@@ -31,7 +31,7 @@ repository; the public history starts at the publication commit.
 | [0019](0019-install-wizard-in-a-self-extracting-file.md) | An install wizard in one self-extracting file, offering only what the host can use | Accepted, implemented; amendments 1 (2026-10-20), 2 (2026-11-06, not bench-validated), 3 (2026-12-03) and 4 (2026-12-06) |
 | [0020](0020-stop-ends-acquisitions-power-off-ends-dut-power.md) | `stop` ends an acquisition only; `power_off` ends the DUT power | Accepted, implemented (amends 0011, 0014) |
 | [0021](0021-record-drivers.md) | Record drivers: a driver that timestamps and formats its own lines | Accepted, implemented (amends 0013; addenda A1: the installers, A2: the first `-s` bucket; amended by 0023) |
-| [0022](0022-pps-ptp-stack-in-its-own-container.md) | The PPS/PTP stack in a container of its own | Accepted, implemented, not bench-validated (amends 0016) |
+| [0022](0022-pps-ptp-stack-in-its-own-container.md) | The PPS/PTP stack in a container of its own | Accepted, implemented, not bench-validated (amends 0016); amended 2026-12-13 (one tini) |
 | [0023](0023-driver-neutral-configuration.md) | Driver-neutral configuration and channel selection | Accepted, implemented (amends 0013, 0021) |
 | [0024](0024-mcp39f-accumulation-interval-parameter.md) | MCP39F511N: the accumulation interval as a parameter | Accepted, implemented in the driver and monitoring, bench-validated (reverses the MCP39F driver's read-only policy for one register; addendum A1: N picked by `-s`; A2: monitoring's run start) |
 | [0025](0025-publish-on-github.md) | Publish on GitHub: a fresh history, GitHub Actions on a self-hosted runner, the release's `.run` | Accepted, workflows in place (completes 0002's phase 2; CI of 0004) |
