@@ -717,6 +717,25 @@ Formats and limits:
   units: a reboot, then `restart pps-enable` once ptp4l was SLAVE (A23).
   `pps-enable` now does that re-arm by itself (ADR 0016 A1), whose bench saw
   a PPS armed before ptp4l's first PHC step survive it: the cause is unknown.
+- **The first open of an idle PPK2.** Sometimes the first acquisition after
+  the PPK2 has sat unused for hours misses D0 edges or gets no usable Unix
+  time from D1, with the PPS armed and PTP steady; the cause is open. On
+  2026-12-12, after about 2 h idle, both `custom-22` and `custom-23` ended
+  their first PPS/PTP run with `no PPS edge on D0 for 10 s`; the next runs
+  had every edge. On 2026-12-13, after about 2 h 50 min, `custom-23`'s first
+  run detected its 20 PPS edges, one about 1024 samples late (periods
+  101 022 then 98 973), but accepted no initial Unix time (frames failed to
+  decode or decoded to values rejected as not on time): it wrote no row and
+  still exited 0, so check the row count. On `custom-22` a raw stream as the
+  first open showed two PPS edges about 1024 samples late (periods 101 024
+  then 98 977, 101 027 then 98 975), while the PPK2's 6-bit sample counter
+  (bits 18-23 of each raw word) had no break over its 2 million samples: a
+  shift of 1024 samples (4096 bytes) does not break it. In every case the
+  next open was clean. Two later first opens on each node, after 2 h and
+  3 h idle, were clean (raw streams with a 500 Hz square wave on D1, and on
+  `custom-23` a PPS/PTP run), so the idle time alone does not explain it.
+  Plan a throw-away first run after an idle PPK2, and rerun once before
+  suspecting the code.
 - **PTP transients.** A PTP step (ptp4l rms in milliseconds) shifts PPS
   periods by hundreds of samples and can make the host's Unix time skip a
   second. A period more than 500 samples off 100 000 is dropped (`PPS period
