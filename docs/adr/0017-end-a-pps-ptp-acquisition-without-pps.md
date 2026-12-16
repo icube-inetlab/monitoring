@@ -148,3 +148,13 @@ benches a healthy start anchors within its first seconds (ADR 0026's bench
 runs wrote 18 or 19 seconds of a 20 s run). `--no-pps-ptp` and the records
 drivers are unchanged, and so is a run whose labels anchor in time: the golden
 master is identical.
+
+Bench (2026-12-16, `custom-22` and `custom-23`, the code of `9080231` synced
+to each node's checkout): healthy starts ended as before, with no code-3 end.
+PPS/PTP runs of 20 s at `-s 100` wrote 1900 and 1800 rows (100 per second)
+and of 30 s at full rate 2 800 002 and 2 800 013 rows, exit status 0. The
+first PPS/PTP run after about 3 h idle saw no PPS edge on either node and
+ended with code 2, `the acquisition ended: no PPS edge on D0 for 10 s
+(collector exit code 2)`, exit status 1: the first-open pitfall of
+[hardware-validation.md](../hardware-validation.md). No bench run reached
+the no-anchor limit; the tests cover it.
