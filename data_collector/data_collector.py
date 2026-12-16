@@ -102,7 +102,7 @@ def _row_offsets_us(period_samples: int) -> array:
 
 
 def exact_mean(values: list[float]) -> float:
-    """Arithmetic mean of a list of floats, bit-identical to ``statistics.mean``.
+    """Arithmetic mean of a list of floats: ``statistics.mean``'s value.
 
     ``statistics.mean`` sums exactly (as ``Fraction``s) and rounds once. That is
     the right answer, but almost all of its cost is object overhead: on a CM4 it
@@ -110,7 +110,7 @@ def exact_mean(values: list[float]) -> float:
     i.e. up to 40% of the collector's entire per-second budget, which is a large
     part of why the collector cannot keep up with the PPK2.
 
-    Same result, without the ``Fraction`` machinery. Every float is exactly
+    Same result, without the ``Fraction`` machinery. Every finite float is exactly
     ``numerator / 2**k``, so rescaling every numerator to the largest denominator
     in the bucket makes the sum an exact integer; ``int / int`` is correctly
     rounded in Python, so the single final rounding is precisely the one
@@ -118,13 +118,25 @@ def exact_mean(values: list[float]) -> float:
     and it is pinned by the golden master and by an explicit comparison against
     ``statistics.mean`` (see ``tests/test_data_collector.py``).
 
+    A NaN or an infinity has no integer ratio: a bucket holding one is
+    averaged by ``statistics.mean`` itself. A NaN, or both signs of infinity,
+    give NaN, written ``nan``; one sign of infinity among finite values gives
+    that infinity, written ``inf`` or ``-inf``. At full rate each such sample
+    is its own row (ADR 0026, amendment 2). Finite buckets never take that
+    path.
+
     Args:
         values: non-empty bucket of samples.
 
     Returns:
-        The mean, identical to ``statistics.mean(values)``.
+        The mean, ``statistics.mean(values)``; bit for bit when every value
+        is finite.
     """
-    ratios = [value.as_integer_ratio() for value in values]
+    try:
+        ratios = [value.as_integer_ratio() for value in values]
+    except (ValueError, OverflowError):
+        # NaN raises ValueError, an infinity OverflowError.
+        return mean(values)
     largest_denominator = max(denominator for _, denominator in ratios)
     # Exact: every denominator divides the largest one (all are powers of two).
     total = sum(numerator * (largest_denominator // denominator)

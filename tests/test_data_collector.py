@@ -12,7 +12,9 @@ hit are also pinned as literals.
 
 import functools
 import gc
+import importlib
 import logging
+import math
 import random
 import tracemalloc
 from fractions import Fraction
@@ -35,6 +37,18 @@ FULL = 100_000
 # The benches' periods (99 996 to 100 004), the nominal one, and the bounds of
 # the periods the collector writes (ADR 0015 amendment 4: 100 000 +- 500).
 PERIODS = [99_500, 99_996, 99_999, 100_000, 100_001, 100_002, 100_004, 100_500]
+# The package re-exports the `data_collector` function under the module's name:
+# the module itself, to monkeypatch the names it uses.
+dc_module = importlib.import_module("data_collector.data_collector")
+NAN = float("nan")
+INF = float("inf")
+
+
+def same_float(actual, expected):
+    """True when `actual` is `expected`: NaN for NaN, else equal (an infinity's sign too)."""
+    if math.isnan(expected):
+        return math.isnan(actual)
+    return not math.isnan(actual) and actual == expected
 
 
 def samples_of(n, seed=0):
@@ -267,6 +281,62 @@ class TestReducedRateSpread:
         assert len(rows) == 99_999
         assert rows[:3] == [(0, 0.0), (10, 0.001), (20, 0.002)]
         assert rows[-1] == (999_980, 99_998.5 / 1000)
+
+    # ADR 0026, amendment 2: a bucket holding a NaN averages to NaN, one holding
+    # an infinity to it (both infinities: NaN), as statistics.mean gives; every
+    # other row is the rule's, unchanged.
+    @pytest.mark.parametrize(("n", "rate", "bucket", "where", "poison", "expected"), [
+        (FULL, 100, 37, "middle", [NAN], NAN),
+        (FULL, 1000, 0, "first", [INF], INF),
+        (FULL, 1000, 999, "last", [-INF], -INF),
+        (99_996, 7, 3, "middle", [INF, -INF], NAN),
+        (100_002, 100, 99, "last", [NAN], NAN),
+        (99_500, 128, 64, "first", [NAN, INF], NAN),
+        (100_500, 3, 1, "middle", [-INF], -INF),
+        # A two-sample bucket among single ones (R = 99 999 < N = 100 002).
+        (100_002, 99_999, 33_332, "last", [INF], INF),
+        (100_002, 99_999, 33_332, "first", [NAN], NAN),
+        # A single-sample bucket, its sample the row.
+        (100_002, 99_999, 33_333, "first", [-INF], -INF),
+    ])
+    def test_a_non_finite_sample_is_its_buckets_row(self, n, rate, bucket, where, poison,
+                                                     expected):
+        samples = samples_of(n, seed=bucket)
+        clean = spread_rows(samples, rate)
+        start, end = bucket * n // rate, (bucket + 1) * n // rate
+        positions = {"first": range(start, start + len(poison)),
+                     "last": range(end - len(poison), end),
+                     "middle": range((start + end) // 2, (start + end) // 2 + len(poison))}[where]
+        assert len(positions) == len(poison) <= end - start
+        poisoned = list(samples)
+        for position, value in zip(positions, poison):
+            poisoned[position] = value
+
+        rows = average_second_rows(poisoned, rate)
+
+        assert len(rows) == len(clean) == min(rate, n)
+        assert offsets(rows) == offsets(clean)
+        assert same_float(rows[bucket][1], expected / 1000), rows[bucket]
+        assert first_difference(rows[:bucket], clean[:bucket]) is None
+        assert first_difference(rows[bucket + 1:], clean[bucket + 1:]) is None
+
+    def test_non_finite_samples_in_several_buckets(self):
+        # NaN in bucket 2, +inf in 5, -inf in 8; 100 000 samples, R = 10.
+        samples = samples_of(FULL, seed=3)
+        clean = spread_rows(samples, 10)
+        poisoned = list(samples)
+        poisoned[20_000] = NAN
+        poisoned[59_999] = INF
+        poisoned[80_500] = -INF
+        rows = average_second_rows(poisoned, 10)
+
+        assert offsets(rows) == [i * 100_000 for i in range(10)]
+        poisoned_rows = {2: NAN, 5: INF, 8: -INF}
+        for i, (offset, current) in enumerate(rows):
+            if i in poisoned_rows:
+                assert same_float(current, poisoned_rows[i]), (i, current)
+            else:
+                assert (offset, current) == clean[i]
 
 
 @functools.cache
@@ -609,3 +679,130 @@ class TestExactMean:
         rows = average_second_rows(samples, 250)
         expected = [mean(samples[i * n // 250:(i + 1) * n // 250]) / 1000 for i in range(250)]
         assert currents(rows) == expected
+
+    # ADR 0026, amendment 2: a non-finite sample is written, never ends the
+    # collector. exact_mean equals statistics.mean for every non-empty list,
+    # the non-finite ones included (NaN, or the infinity of the sum).
+    @pytest.mark.parametrize(("values", "expected"), [
+        ([NAN], NAN),
+        ([NAN, 1.0, 2.0], NAN),
+        ([1.0, NAN], NAN),
+        ([1.0, 2.0, INF], INF),
+        ([INF, 1.0, 2.0], INF),
+        ([1.0, -INF, 2.0], -INF),
+        ([-INF, 3.5], -INF),
+        ([INF, -INF], NAN),
+        ([1.0, INF, 2.0, -INF], NAN),
+        ([NAN, INF], NAN),
+        ([-INF, NAN], NAN),
+        ([INF], INF),
+        ([-INF], -INF),
+        ([INF, INF, 1.0], INF),
+        ([0.1, 0.2, 1e300, NAN, 5e-324], NAN),
+    ], ids=lambda value: repr(value).replace(" ", ""))
+    def test_non_finite_values_give_statistics_means_value(self, values, expected):
+        result = exact_mean(list(values))
+        assert same_float(mean(values), expected)  # the oracle's own value
+        assert type(result) is float
+        assert same_float(result, mean(values)), (result, mean(values))
+        assert same_float(result, expected), (result, expected)
+
+    @pytest.mark.parametrize("values", [
+        [1.0, 2.0],
+        [0.1, 0.2, 0.3],
+        [1e300, 1e300],
+        [5e-324, 5e-324, 5e-324],
+        [-1.5, 2.5],
+        [1.7976931348623157e308, -1.7976931348623157e308, 1.0],
+        [21_000.0] * 1000,
+    ])
+    def test_finite_buckets_never_reach_statistics_mean(self, monkeypatch, values):
+        # statistics.mean's Fraction cost is what exact_mean exists to avoid:
+        # with the module's `mean` made to raise, finite lists still give
+        # statistics.mean's value.
+        def refuse(_values):
+            raise AssertionError("statistics.mean reached for a finite bucket")
+
+        monkeypatch.setattr(dc_module, "mean", refuse)
+        assert exact_mean(values) == mean(values)
+
+    def test_finite_ppk2_range_buckets_never_reach_statistics_mean(self, monkeypatch):
+        def refuse(_values):
+            raise AssertionError("statistics.mean reached for a finite bucket")
+
+        monkeypatch.setattr(dc_module, "mean", refuse)
+        rng = random.Random(20261216)
+        for _ in range(500):
+            values = [rng.uniform(0, 10 ** rng.uniform(-1, 6))
+                      for _ in range(rng.randrange(2, 200))]
+            assert exact_mean(values) == mean(values)
+
+    @pytest.mark.parametrize("values", [[1.0, NAN], [INF, 2.0], [3.0, -INF], [INF, -INF]],
+                             ids=["nan", "inf", "-inf", "inf-and--inf"])
+    def test_a_non_finite_bucket_is_averaged_by_statistics_mean(self, monkeypatch, values):
+        # The module's `mean` is reached, with the bucket's values, and its
+        # result is what exact_mean returns.
+        calls = []
+        marker = 12345.5
+
+        def spy(bucket):
+            calls.append(list(bucket))
+            return marker
+
+        monkeypatch.setattr(dc_module, "mean", spy)
+        assert exact_mean(values) == marker
+        assert len(calls) == 1
+        assert [repr(value) for value in calls[0]] == [repr(value) for value in values]
+
+    # The cost rule at the row builder (amendment 2): statistics.mean averages
+    # the buckets holding a NaN or an infinity, each once, and no other bucket,
+    # not even one of the same second. A fallback taken per second (or for
+    # every bucket) gives the same rows, so only the calls tell it apart.
+    @pytest.mark.parametrize(("n", "rate"), [(FULL, 10), (FULL, 1000), (99_996, 7),
+                                             (100_002, 99_999)])
+    def test_finite_periods_never_reach_statistics_mean(self, monkeypatch, n, rate):
+        def refuse(_values):
+            raise AssertionError("statistics.mean reached for a finite bucket")
+
+        samples = samples_of(n, seed=11)
+        expected = spread_rows(samples, rate)
+        monkeypatch.setattr(dc_module, "mean", refuse)
+        assert first_difference(average_second_rows(samples, rate), expected) is None
+
+    def test_only_the_non_finite_buckets_reach_statistics_mean(self, monkeypatch):
+        # 100 000 samples, R = 10: NaN in bucket 2, +inf in 5 (its last
+        # sample), -inf in 8; buckets 0, 1, 3, 4, 6, 7 and 9 are finite.
+        samples = samples_of(FULL, seed=3)
+        poisoned = list(samples)
+        poisoned[20_000] = NAN
+        poisoned[59_999] = INF
+        poisoned[80_500] = -INF
+        calls = []
+
+        def spy(bucket):
+            calls.append([repr(value) for value in bucket])
+            return mean(bucket)
+
+        monkeypatch.setattr(dc_module, "mean", spy)
+        rows = average_second_rows(poisoned, 10)
+
+        assert calls == [[repr(value) for value in poisoned[start:start + 10_000]]
+                         for start in (20_000, 50_000, 80_000)]
+        assert offsets(rows) == [i * 100_000 for i in range(10)]
+        assert [repr(current) for current in currents(rows)[2::3]] == ["nan", "inf", "-inf"]
+
+    def test_a_non_finite_single_sample_bucket_never_reaches_statistics_mean(self,
+                                                                             monkeypatch):
+        # N = 100 002, R = 99 999: bucket 33 333 holds sample 33 334 alone; its
+        # row is the sample itself, without any averaging.
+        def refuse(_values):
+            raise AssertionError("statistics.mean reached for a single-sample bucket")
+
+        samples = samples_of(100_002, seed=4)
+        poisoned = list(samples)
+        poisoned[33_334] = -INF
+        monkeypatch.setattr(dc_module, "mean", refuse)
+        rows = average_second_rows(poisoned, 99_999)
+
+        assert rows[33_333] == (333_333, -INF)
+        assert first_difference(rows[:33_333], spread_rows(samples, 99_999)[:33_333]) is None

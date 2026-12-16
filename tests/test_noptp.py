@@ -273,3 +273,211 @@ def test_noptp_an_output_that_fails_to_open_leaves_process_pid(tmp_path, monkeyp
     assert exc.value.code == 1
     assert "Unable to open monitoring output" in caplog.text
     assert (tmp_path / "process.pid").read_text() == "4242"
+
+
+# --- ADR 0026 amendment 2: non-finite samples are written --------------------
+# A NaN or an infinity in a bucket makes its row `nan`, `inf` or `-inf` (both
+# infinities: `nan`), as statistics.mean gives; the other rows are unchanged and
+# the run goes on to its normal end.
+
+NAN = float("nan")
+INF = float("inf")
+T0 = 100.0
+
+
+def _stamp(index):
+    return f"{T0 + index * INTERVAL:.6f}"
+
+
+def _run(tmp_path, rate, chunks):
+    """Run the collector on `chunks` of samples, read at T0 then each 1 ms later."""
+    out = tmp_path / "out.csv"
+    items = [(chunk, T0 + k * 0.001) for k, chunk in enumerate(chunks)]
+    data_collector_noptp(str(out), rate, _FakeDevice(), _FakeQueue(items))
+    return out.read_text()
+
+
+# -s 25000: D = 4. Twelve samples in three chunks (a bucket straddles two): rows
+# at samples 0, 4 and 8; the clean means are 2.5, 6.5 and 10.5 mA.
+D4_RAW = [1000.0, 2000.0, 3000.0, 4000.0, 5000.0, 6000.0,
+          7000.0, 8000.0, 9000.0, 10000.0, 11000.0, 12000.0]
+D4_CLEAN = ["2.5000", "6.5000", "10.5000"]
+
+
+def _d4_chunks(raw):
+    return [raw[0:5], raw[5:7], raw[7:]]
+
+
+@pytest.mark.parametrize(("poison", "row", "text"), [
+    ({5: NAN}, 1, "nan"),
+    ({6: INF}, 1, "inf"),
+    ({2: -INF}, 0, "-inf"),
+    ({9: INF, 10: -INF}, 2, "nan"),
+    ({4: NAN, 7: INF}, 1, "nan"),
+    # A bucket's first sample, then its last.
+    ({4: INF}, 1, "inf"),
+    ({7: NAN}, 1, "nan"),
+    ({0: NAN}, 0, "nan"),
+    ({11: -INF}, 2, "-inf"),
+], ids=["nan", "inf", "-inf", "inf-and--inf", "nan-and-inf", "inf-first", "nan-last",
+        "nan-first-sample", "-inf-last-sample"])
+def test_noptp_a_non_finite_sample_is_its_buckets_row(tmp_path, monkeypatch, caplog,
+                                                     poison, row, text):
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    raw = list(D4_RAW)
+    for index, value in poison.items():
+        raw[index] = value
+    with caplog.at_level(logging.INFO, logger="Data collector"):
+        written = _run(tmp_path, 25000, _d4_chunks(raw))
+
+    values = list(D4_CLEAN)
+    values[row] = text
+    assert written == "".join(f"{_stamp(4 * k)} ; {value} \n" for k, value in enumerate(values))
+    assert "Total samples read during acquisition: 12" in caplog.messages
+
+
+def test_noptp_non_finite_samples_in_consecutive_buckets(tmp_path, monkeypatch):
+    # Every bucket after the first a different one; the last full bucket clean.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    raw = [1000.0] * 4 + [NAN, 1.0, 1.0, 1.0] + [1.0, INF, 1.0, 1.0] + [-INF] * 4 + [3000.0] * 4
+    written = _run(tmp_path, 25000, [raw[:7], raw[7:13], raw[13:]])
+    assert written == "".join(f"{_stamp(4 * k)} ; {value} \n" for k, value in
+                              enumerate(["1.0000", "nan", "inf", "-inf", "3.0000"]))
+
+
+@pytest.mark.parametrize(("tail", "text"), [
+    ([5000.0, NAN], "nan"),
+    ([INF, 7000.0], "inf"),
+    ([5000.0, 6000.0, -INF], "-inf"),
+    ([INF, -INF], "nan"),
+    ([NAN], "nan"),
+    ([INF], "inf"),
+    ([-INF], "-inf"),
+], ids=["nan-last", "inf-first", "-inf-of-three", "inf-and--inf", "single-nan",
+        "single-inf", "single--inf"])
+def test_noptp_the_final_partial_bucket_with_a_non_finite_sample(tmp_path, monkeypatch,
+                                                                tail, text):
+    # The run stops mid-bucket: the flushed tail's row is written like a full one.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    raw = D4_RAW[:8] + tail
+    written = _run(tmp_path, 25000, [raw[:6], raw[6:]])
+    assert written == "".join(f"{_stamp(4 * k)} ; {value} \n" for k, value in
+                              enumerate(["2.5000", "6.5000", text]))
+
+
+@pytest.mark.parametrize("value", [NAN, INF, -INF], ids=["nan", "inf", "-inf"])
+@pytest.mark.parametrize("index", [0, 1])
+def test_noptp_a_non_finite_sample_in_the_warm_up_is_discarded(tmp_path, monkeypatch,
+                                                               value, index):
+    # Warm-up of 2 samples: whatever they hold, the rows are those of samples
+    # 2 onwards, stamped on the absolute timeline (D = 2).
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 2 / PPK2_SAMPLE_RATE_HZ)
+    raw = [10.0, 20.0, 30.0, 50.0, 70.0, 90.0, 110.0]
+    raw[index] = value
+    written = _run(tmp_path, 50000, [raw[:3], raw[3:]])
+    assert written == (f"{_stamp(2)} ; 0.0400 \n"
+                       f"{_stamp(4)} ; 0.0800 \n"
+                       f"{_stamp(6)} ; 0.1100 \n")
+
+
+def test_noptp_the_first_sample_after_the_warm_up_may_be_non_finite(tmp_path, monkeypatch):
+    # Control of the warm-up's edge: sample 2 is kept, its bucket reads nan.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 2 / PPK2_SAMPLE_RATE_HZ)
+    raw = [10.0, 20.0, NAN, 50.0, 70.0, 90.0]
+    written = _run(tmp_path, 50000, [raw])
+    assert written == f"{_stamp(2)} ; nan \n{_stamp(4)} ; 0.0800 \n"
+
+
+@pytest.mark.parametrize("rate", [1000, 14286])  # D = 100, and D = 7 (a non-divisor)
+def test_noptp_non_finite_rows_are_statistics_means(tmp_path, monkeypatch, rate):
+    # As test_noptp_reduced_rate_writes_statistics_mean_rows, with NaN and
+    # infinities in some buckets, the final partial one included (its last
+    # sample -inf).
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    rng = random.Random(rate + 1)
+    raw = [rng.uniform(0.0, 50_000.0) for _ in range(2_515)]
+    for index, value in [(0, NAN), (333, INF), (700, -INF), (701, INF), (1_499, NAN),
+                         (2_514, -INF)]:
+        raw[index] = value
+    chunks = [raw[i:i + 256] for i in range(0, len(raw), 256)]
+    written = _run(tmp_path, rate, chunks)
+
+    decimation = round(PPK2_SAMPLE_RATE_HZ / rate)
+    expected = "".join(
+        f"{_stamp(start)} ; {statistics.mean(raw[start:start + decimation]) / 1000:.4f} \n"
+        for start in range(0, len(raw), decimation)
+    )
+    assert written == expected
+    for marker in (" ; nan \n", " ; inf \n", " ; -inf \n"):
+        assert marker in written
+
+
+def test_noptp_full_rate_writes_non_finite_samples_as_is(tmp_path, monkeypatch):
+    # The control: the full rate already wrote them.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    raw = [1000.0, NAN, 2000.0, INF, -INF, 3000.0]
+    written = _run(tmp_path, 100000, [raw[:3], raw[3:]])
+    assert written == "".join(f"{_stamp(k)} ; {value} \n" for k, value in enumerate(
+        ["1.0000", "nan", "2.0000", "inf", "-inf", "3.0000"]))
+
+
+# The cost rule (amendment 2): statistics.mean averages only the buckets holding
+# a NaN or an infinity, each once; every finite bucket, before or after one, and
+# a finite final partial bucket, take exact_mean. A fallback kept for the rest of
+# the run, or taken for every bucket, writes the same file: only the calls tell.
+
+
+def _mean_spy(monkeypatch):
+    calls = []
+
+    def spy(values):
+        calls.append([repr(value) for value in values])
+        return statistics.mean(values)
+
+    monkeypatch.setattr(dc, "mean", spy)
+    return calls
+
+
+def test_noptp_only_non_finite_buckets_reach_statistics_mean(tmp_path, monkeypatch):
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    raw = ([1000.0] * 4 + [NAN, 1.0, 1.0, 1.0] + [2000.0] * 4 + [1.0, INF, 1.0, 1.0]
+           + [3000.0] * 4 + [5000.0, -INF])
+    calls = _mean_spy(monkeypatch)
+    written = _run(tmp_path, 25000, [raw[:7], raw[7:13], raw[13:]])
+
+    assert written == "".join(f"{_stamp(4 * k)} ; {value} \n" for k, value in enumerate(
+        ["1.0000", "nan", "2.0000", "inf", "3.0000", "-inf"]))
+    assert calls == [["nan", "1.0", "1.0", "1.0"], ["1.0", "inf", "1.0", "1.0"],
+                     ["5000.0", "-inf"]]
+
+
+@pytest.mark.parametrize("tail", [[5000.0, 6000.0], [5000.0, 6000.0, 7000.0]],
+                         ids=["two", "three"])
+def test_noptp_finite_buckets_after_a_non_finite_one_never_reach_statistics_mean(
+        tmp_path, monkeypatch, tail):
+    # The non-finite bucket first; every later bucket, the final partial one
+    # included, is finite.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    raw = [INF, 1.0, 1.0, 1.0] + [2000.0] * 4 + [3000.0] * 4 + tail
+    calls = _mean_spy(monkeypatch)
+    written = _run(tmp_path, 25000, [raw[:5], raw[5:]])
+
+    last = {2: "5.5000", 3: "6.0000"}[len(tail)]
+    assert written == "".join(f"{_stamp(4 * k)} ; {value} \n" for k, value in enumerate(
+        ["inf", "2.0000", "3.0000", last]))
+    assert calls == [["inf", "1.0", "1.0", "1.0"]]
+
+
+def test_noptp_a_finite_reduced_rate_run_never_reaches_statistics_mean(tmp_path,
+                                                                       monkeypatch):
+    # D = 7, a final partial bucket of 4 samples.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    rng = random.Random(77)
+    raw = [rng.uniform(0.0, 50_000.0) for _ in range(1_404)]
+    calls = _mean_spy(monkeypatch)
+    written = _run(tmp_path, 14286, [raw[i:i + 256] for i in range(0, len(raw), 256)])
+
+    assert calls == []
+    assert written == "".join(
+        f"{_stamp(start)} ; {statistics.mean(raw[start:start + 7]) / 1000:.4f} \n"
+        for start in range(0, len(raw), 7))

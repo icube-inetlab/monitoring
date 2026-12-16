@@ -22,8 +22,10 @@ PPS edge, a corrupt frame, a resync, a frame left over from a previous run; and
 ADR 0017's, a D0 without a PPS edge (A19, A23).
 """
 
+import functools
 import importlib
 import logging
+import statistics
 
 import pytest
 
@@ -1020,3 +1022,209 @@ def test_dropped_periods_rows_are_never_built_at_a_reduced_rate(tmp_path, caplog
         label for label in written.values() for _ in range(RATE)]
     assert row_builds == [periods[index] for index in written]
     assert error_messages(caplog) == errors
+
+
+# ADR 0026 amendment 2: a non-finite current sample (NaN, +inf, -inf) is written
+# at every rate, never ends the collector. At a reduced rate the row of the
+# bucket holding it reads `nan`, `inf` or `-inf` (both infinities: `nan`), as
+# statistics.mean gives; every other row of that second and of the later ones is
+# the one the run without it writes, and the run goes on to its normal end.
+
+NAN = float("nan")
+INF = float("inf")
+# Every period written, FIRST to FIRST + 3; the third one off the nominal length,
+# so that no reduced rate divides it.
+POISON_PERIODS = [SECOND, SECOND, 99_996, SECOND]
+POISON_LABELS = [FIRST + k for k in range(len(POISON_PERIODS))]
+
+
+def poisoned_stream(periods, frames, poison):
+    """`valued_stream()` with sample k (counted from the stream's start) set to
+    `poison[k]` where given."""
+    items = []
+    begin = 0
+    for (samples, d0, d1), read_time in valued_stream(periods, frames):
+        values = [poison.get(begin + i, value) for i, value in enumerate(samples)]
+        items.append(((values, d0, d1), read_time))
+        begin += len(samples)
+    return items
+
+
+@functools.cache
+def clean_lines(periods, labels, rate):
+    """The rule's lines for `valued_stream`'s samples, period index: label."""
+    edges = edges_of(list(periods))
+    lines = []
+    for index, label in labels:
+        lines += spread_lines(label, [sample_value(k) for k in
+                                      range(edges[index], edges[index + 1])], rate)
+    return tuple(lines)
+
+
+def run_poisoned(tmp_path, caplog, rate, poison, changed, periods=POISON_PERIODS,
+                 frames=None, labels=None):
+    """Run the collector on `periods` with `poison` = {(period index, sample in it):
+    value}; check its file is the clean run's but for the rows `changed` =
+    {(label, offset_us): "nan" | "inf" | "-inf"}, and that the run ended normally.
+    """
+    if frames is None:
+        frames = frames_at_edges(periods, POISON_LABELS[:len(periods)])
+    if labels is None:
+        labels = dict(enumerate(POISON_LABELS[:len(periods)]))
+    edges = edges_of(periods)
+    at = {edges[index] + j: value for (index, j), value in poison.items()}
+    assert len(at) == len(poison)
+
+    clean = list(clean_lines(tuple(periods), tuple(labels.items()), rate))
+    expected = list(clean)
+    for (label, offset), text in changed.items():
+        stamp = f"{label}.{offset:06d} ; "
+        hits = [i for i, line in enumerate(clean) if line.startswith(stamp)]
+        assert len(hits) == 1, stamp
+        expected[hits[0]] = f"{stamp}{text}"
+    # The rule itself (statistics.mean on the poisoned samples) agrees with the
+    # literals, period by period.
+    clean_set = set(clean)
+    for index, label in labels.items():
+        samples = [at.get(k, sample_value(k)) for k in range(edges[index], edges[index + 1])]
+        own = spread_lines(label, samples, rate)
+        assert [line for line in own if line not in clean_set] == [
+            line for line in expected if line.startswith(f"{label}.") and line not in clean_set]
+
+    out = run_collector(tmp_path, caplog, rate, poisoned_stream(periods, frames, at))
+
+    assert first_difference(out.read_text().split("\n"),
+                            [f"{line} " for line in expected] + [""]) is None
+    assert error_messages(caplog) == []
+    assert NO_PPS_END not in caplog.messages
+    assert f"Total samples read during acquisition: {edges[-1] + CHUNK}" in caplog.messages
+    return out
+
+
+# (rate, {(period index, sample in the period): value}, {(label, offset): text})
+REDUCED_RATE_POISONS = {
+    "nan-mid-bucket-s100": (100, {(1, 12_345): NAN}, {(FIRST + 1, 120_000): "nan"}),
+    "inf-mid-bucket-s1000": (1000, {(1, 54_321): INF}, {(FIRST + 1, 543_000): "inf"}),
+    "-inf-mid-bucket-s100": (100, {(1, 77_777): -INF}, {(FIRST + 1, 770_000): "-inf"}),
+    "inf-and--inf-s100": (100, {(1, 40_010): INF, (1, 40_020): -INF},
+                          {(FIRST + 1, 400_000): "nan"}),
+    "nan-and-inf-s1000": (1000, {(1, 3_005): NAN, (1, 3_050): INF},
+                          {(FIRST + 1, 30_000): "nan"}),
+    # The bucket's first sample, then its last (buckets of 100 samples).
+    "nan-first-of-bucket": (1000, {(1, 7_000): NAN}, {(FIRST + 1, 70_000): "nan"}),
+    "inf-last-of-bucket": (1000, {(1, 7_099): INF}, {(FIRST + 1, 70_000): "inf"}),
+    # The PPS edge's own sample (first of the period), the period's last one.
+    "nan-at-the-edge": (100, {(1, 0): NAN}, {(FIRST + 1, 0): "nan"}),
+    "-inf-last-of-the-period": (100, {(1, 99_999): -INF}, {(FIRST + 1, 990_000): "-inf"}),
+    # 99 996 samples: R = 7 and R = 1000 do not divide them.
+    "inf-s7": (7, {(2, 50_000): INF}, {(FIRST + 2, 428_567): "inf"}),
+    "nan-last-of-bucket-s7": (7, {(2, 14_284): NAN}, {(FIRST + 2, 0): "nan"}),
+    "-inf-first-of-bucket-s7": (7, {(2, 14_285): -INF}, {(FIRST + 2, 142_856): "-inf"}),
+    "nan-last-of-the-period-s1000": (1000, {(2, 99_995): NAN}, {(FIRST + 2, 999_000): "nan"}),
+    "inf-s100-off-length": (100, {(2, 60_000): INF}, {(FIRST + 2, 599_994): "inf"}),
+    # Two consecutive seconds, a NaN in a different bucket of each.
+    "two-seconds": (100, {(1, 10): NAN, (2, 60_000): NAN},
+                    {(FIRST + 1, 0): "nan", (FIRST + 2, 599_994): "nan"}),
+    # The run's first written second, and its last one.
+    "first-second": (1000, {(0, 500): INF}, {(FIRST, 5_000): "inf"}),
+    "last-second": (100, {(3, 99_000): NAN}, {(FIRST + 3, 990_000): "nan"}),
+}
+
+
+@pytest.mark.parametrize(("rate", "poison", "changed"), list(REDUCED_RATE_POISONS.values()),
+                         ids=list(REDUCED_RATE_POISONS))
+def test_a_non_finite_sample_is_written_at_a_reduced_rate(tmp_path, caplog, rate, poison,
+                                                          changed):
+    run_poisoned(tmp_path, caplog, rate, poison, changed)
+
+
+FULL_RATE_POISONS = {
+    "nan": (FULL_RATE, {(1, 12_345): NAN}, {(FIRST + 1, 123_450): "nan"}),
+    "inf": (FULL_RATE, {(1, 0): INF}, {(FIRST + 1, 0): "inf"}),
+    "-inf": (FULL_RATE, {(2, 99_995): -INF}, {(FIRST + 2, 999_990): "-inf"}),
+    "neighbours": (FULL_RATE, {(1, 50_000): INF, (1, 50_001): -INF},
+                   {(FIRST + 1, 500_000): "inf", (FIRST + 1, 500_010): "-inf"}),
+    # R >= N: a row per sample of the 99 996-sample period.
+    "row-per-sample-inf": (99_999, {(2, 49_998): INF}, {(FIRST + 2, 500_000): "inf"}),
+    "row-per-sample-nan": (99_999, {(2, 0): NAN}, {(FIRST + 2, 0): "nan"}),
+    "row-per-sample--inf": (99_999, {(2, 99_995): -INF}, {(FIRST + 2, 999_990): "-inf"}),
+}
+
+
+@pytest.mark.parametrize(("rate", "poison", "changed"), list(FULL_RATE_POISONS.values()),
+                         ids=list(FULL_RATE_POISONS))
+def test_a_non_finite_sample_is_written_at_a_row_per_sample(tmp_path, caplog, rate, poison,
+                                                             changed):
+    # The control: written as is already before amendment 2.
+    run_poisoned(tmp_path, caplog, rate, poison, changed)
+
+
+@pytest.mark.parametrize(("poison", "changed"), [
+    # R = 99 999 below N = 100 002: bucket 33 333 holds sample 33 334 alone,
+    # bucket 33 332 the two samples 33 332 and 33 333.
+    ({(1, 33_334): -INF}, {(FIRST + 1, 333_333): "-inf"}),
+    ({(1, 33_333): INF}, {(FIRST + 1, 333_313): "inf"}),
+    ({(1, 33_332): NAN, (1, 33_334): -INF},
+     {(FIRST + 1, 333_313): "nan", (FIRST + 1, 333_333): "-inf"}),
+], ids=["-inf-alone", "inf-in-a-pair", "both"])
+def test_a_non_finite_sample_in_a_reduced_rate_single_sample_bucket(tmp_path, caplog, poison,
+                                                                     changed):
+    # A reduced rate just under the period's length: most buckets hold one
+    # sample, whose value is the row as is, a non-finite one included.
+    run_poisoned(tmp_path, caplog, 99_999, poison, changed, periods=[SECOND, 100_002, SECOND])
+
+
+@pytest.mark.parametrize("rate", [100, FULL_RATE])
+def test_a_non_finite_sample_no_written_period_holds_writes_no_row(tmp_path, caplog, rate):
+    # The first frame fails parity: FIRST's period closes before the anchor and
+    # is not written, nor is the partial period before the first edge. NaN and
+    # infinities there change no row, and the run goes on.
+    frames = frames_at_edges(POISON_PERIODS, POISON_LABELS)
+    frames[0] = (frames[0][0], corrupt_parity(FIRST))
+    poison = {k: value for k, value in
+              [(10, NAN), (LEAD_IN - 1, INF), (LEAD_IN, NAN), (LEAD_IN + 500, -INF),
+               (LEAD_IN + 50_000, INF), (LEAD_IN + SECOND - 1, NAN)]}
+    labels = {1: FIRST + 1, 2: FIRST + 2, 3: FIRST + 3}
+    out = run_collector(tmp_path, caplog, rate,
+                        poisoned_stream(POISON_PERIODS, frames, poison))
+
+    expected = clean_lines(tuple(POISON_PERIODS), tuple(labels.items()), rate)
+    assert first_difference(out.read_text().split("\n"),
+                            [f"{line} " for line in expected] + [""]) is None
+    assert NO_PPS_END not in caplog.messages
+    assert (f"Total samples read during acquisition: {LEAD_IN + sum(POISON_PERIODS) + CHUNK}"
+            in caplog.messages)
+
+
+# The cost rule (amendment 2): in a run, statistics.mean averages only the
+# buckets holding a NaN or an infinity, each once; the other buckets of the same
+# second and of every other second take exact_mean. A fallback taken for the
+# whole second, or for every bucket, writes the same file: only the calls tell.
+# name: ((rate, poison, changed) as in REDUCED_RATE_POISONS; the buckets
+# reaching statistics.mean as (period index, first sample, end)).
+MEAN_CALLS = {
+    "inf-s7": (REDUCED_RATE_POISONS["inf-s7"], [(2, 42_855, 57_140)]),
+    "nan-and-inf-s1000": (REDUCED_RATE_POISONS["nan-and-inf-s1000"], [(1, 3_000, 3_100)]),
+    "two-seconds-s100": (REDUCED_RATE_POISONS["two-seconds"],
+                         [(1, 0, 1_000), (2, 59_997, 60_997)]),
+    "finite-s1000": ((1000, {}, {}), []),
+    "finite-s7": ((7, {}, {}), []),
+}
+
+
+@pytest.mark.parametrize(("case", "buckets"), list(MEAN_CALLS.values()), ids=list(MEAN_CALLS))
+def test_only_a_non_finite_bucket_reaches_statistics_mean(tmp_path, caplog, monkeypatch,
+                                                           case, buckets):
+    calls = []
+
+    def spy(values):
+        calls.append([repr(value) for value in values])
+        return statistics.mean(values)
+
+    monkeypatch.setattr(dc_module, "mean", spy)
+    rate, poison, changed = case
+    run_poisoned(tmp_path, caplog, rate, poison, changed)
+
+    edges = edges_of(POISON_PERIODS)
+    assert calls == [[repr(poison.get((index, j), sample_value(edges[index] + j)))
+                      for j in range(start, end)] for index, start, end in buckets]
