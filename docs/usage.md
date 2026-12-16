@@ -106,8 +106,9 @@ The codes are defined in
 Each row is `<unix time> ; <current in mA>`, e.g. `1785062959.001000 ; 84.1234`,
 the same text in a file, on stdout and on the service's data endpoint; only
 the line ending differs: `" \n"` (a trailing space) in a file, `"\r\n"` on
-stdout, `"\n"` on the data endpoint. A records driver's rich lines end with
-`"\n"` everywhere.
+stdout, `"\n"` on the data endpoint. The current reads `nan`, `inf` or `-inf`
+for a sample, or a bucket average, that is not finite (ADR 0026, amendment 2).
+A records driver's rich lines end with `"\n"` everywhere.
 
 - **PPS/PTP mode (the default).** The PPS edge on D0 marks each second inside
   the sample stream, and the D1 frames give the seconds their Unix time; a

@@ -346,6 +346,10 @@ run in `legacy` format, write:
 <unix timestamp> ; <current in mA>
 ```
 
+The current is `nan`, `inf` or `-inf` for a sample, or a bucket average, that
+is not finite ([ADR 0026](adr/0026-spread-each-pps-period-over-its-second.md),
+amendment 2).
+
 The timestamp is absolute Unix time in both modes, so a consumer does not need
 to know which mode is running:
 
