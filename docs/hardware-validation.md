@@ -357,7 +357,7 @@ awk -F'[. ]' -v grid=10000 '$1 != s {s = $1; i = 0} {g = i++ * grid} $2 > g || g
 # PPS periods, in samples
 grep -oE '^INFO.*PPS period = [0-9]+' run.log | grep -oE '[0-9]+$' | sort -n | uniq -c
 # Timestamp faults: anything but the startup ones below is a failure
-grep -E 'no Unix time frame|late in second|second frame in second|does not match|labels kept|missed PPS edge|off its length|labels resynced|no pps after|Ignoring first Unix time|unable to find first' run.log
+grep -E 'no Unix time frame|late in second|second frame in second|does not match|labels kept|missed PPS edge|off its length|labels resynced|no pps after|no on-time Unix time|Ignoring first Unix time|unable to find first' run.log
 ```
 
 Expected (ADR 0015's log lines, from `e72eb26`, and its amendment 4's; older
@@ -726,7 +726,8 @@ Formats and limits:
   run detected its 20 PPS edges, one about 1024 samples late (periods
   101 022 then 98 973), but accepted no initial Unix time (frames failed to
   decode or decoded to values rejected as not on time): it wrote no row and
-  still exited 0, so check the row count. On `custom-22` a raw stream as the
+  still exited 0 (since ADR 0017 amendment 1 such a run ends after 10 s
+  without an anchor, collector exit code 3). On `custom-22` a raw stream as the
   first open showed two PPS edges about 1024 samples late (periods 101 024
   then 98 977, 101 027 then 98 975), while the PPK2's 6-bit sample counter
   (bits 18-23 of each raw word) had no break over its 2 million samples: a

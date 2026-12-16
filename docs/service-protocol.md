@@ -329,6 +329,14 @@ edge on D0 for 10 s (collector exit code 2)`. Before, such a run stayed
 `running` with `data_lag_s` null and delivered nothing until its `time` or a
 `stop`.
 
+A PPS/PTP run whose PPS edges come but whose labels hold no anchor for 10 s
+of samples (no on-time Unix time on D1, at its start or after its anchor was
+dropped) ends the same way
+([ADR 0017](adr/0017-end-a-pps-ptp-acquisition-without-pps.md), amendment 1);
+the service's log says `the acquisition ended: no on-time Unix time on D1 for
+10 s (collector exit code 3)`. Before, it stayed `running` and delivered
+nothing until a frame anchored it, its `time` or a `stop`.
+
 A PicoScope that starts delivers its first line about 10 s after `start` (11 s
 with `pps_ptp`): the unit's detection and its 3.5 s open come first, and
 `status` reports `running` meanwhile

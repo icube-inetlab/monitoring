@@ -87,7 +87,10 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
   way, with exit code 2, logged as "the acquisition ended: no PPS edge on D0
   for 10 s (collector exit code 2)" (ADR 0017). Before, once the queue's
   pipe was full the reader could not even exit, so the run never ended, with
-  `-t` or without. After `-t` the teardown
+  `-t` or without. A PPS/PTP collector whose labels held no anchor for 10 s of
+  samples ends the same way too, with exit code 3, logged as "the acquisition
+  ended: no on-time Unix time on D1 for 10 s (collector exit code 3)" (ADR
+  0017, amendment 1). After `-t` the teardown
   watches the collector the same way while it waits for a reader still
   flushing its last reads (`_join_reader`, ADR 0014 A6).
 - `--hold` (`hold_until_ended`, ADR 0014), the service's power-only session:
@@ -100,9 +103,10 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
   stops. Its queue's feeder thread is joined before the next fork, and the
   `None` sentinel goes to a live collector only, so an aborted run leaves no
   thread in the hold. A collector that ends under a running reader (its
-  output failed, or it saw no PPS edge: ADR 0017) ends the run: the reader
-  and the timestamp sender are terminated, and `ended` carries the
-  collector's exit code, or the missing PPS by name. `stop` does the
+  output failed, or it saw no PPS edge or no Unix time to anchor on: ADR 0017
+  and its amendment 1) ends the run: the reader and the timestamp sender are
+  terminated, and `ended` carries the collector's exit code, or the missing
+  PPS or Unix time by name. `stop` does the
   same if the collector ends while it waits for the reader (`_stop_run`,
   ADR 0014 A6). A start the
   device fails is `rejected`, a teardown it fails ends the run with that
@@ -167,7 +171,12 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
   Each frame is judged against its period's label: confirmed (`UNIX time (IN)`),
   late, a second frame, or a mismatch (an error; the labels stay); three
   consecutive periods whose single frame is on time and off by one same offset
-  move the labels by it from the next period on.
+  move the labels by it from the next period on. Once more than 10 s of
+  samples (`NO_UNIX_TIME_TIMEOUT_S`) have passed with no anchor held, never
+  taken or dropped, the collector ends the run with exit code 3
+  (`NO_UNIX_TIME_EXIT_CODE`): no row can be labelled, and the rows already
+  written stay; any anchor taken starts the count over (ADR 0017, amendment
+  1).
 - One PPS period's samples are spread over its second as `--samples` rows,
   one per sample at full rate, each stamped at its first sample's position
   (`average_second_rows`, ADR 0026), and written as

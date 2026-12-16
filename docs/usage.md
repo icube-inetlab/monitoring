@@ -119,7 +119,9 @@ A records driver's rich lines end with `"\n"` everywhere.
   `j * 1 000 000 / N` us rounded half up; at a reduced rate (`-s` below 100 000) each
   whole second that holds more than `-s` samples has exactly `-s` rows, each
   stamped at its first sample. Nothing is written before the first second
-  whose frame arrived on time, and each second is written as one block once
+  whose frame arrived on time; a run whose labels hold no anchor for 10 s (no
+  on-time frame yet, or its anchor dropped) ends with an error (ADR 0017,
+  amendment 1). Each second is written as one block once
   the next PPS edge has arrived. A second whose PPS period is more than 0.5 %
   off 100 000 samples (a spurious PPS edge, a gap) is not written, with an
   error; the other part of a split second may still be, under its label.
