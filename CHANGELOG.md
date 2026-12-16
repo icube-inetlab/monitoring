@@ -9,6 +9,23 @@ kept in the laboratory's internal repository.
 
 ## Unreleased
 
+### PPS/PTP: non-finite samples written, a run that never anchors ends
+
+Fixed:
+- A NaN or infinite sample in a reduced-rate bucket of two or more samples no
+  longer ends the collector (exit status 1), in PPS/PTP and `--no-pps-ptp`
+  modes alike: the bucket's row reads `nan`, `inf` or `-inf`, as a row of a
+  single sample already did (ADR 0026, amendment 2). Finite rows are
+  unchanged.
+
+Changed:
+- A PPS/PTP run whose labels hold no anchor for 10 s of samples (no on-time
+  Unix time on D1, at its start or after its anchor was dropped) ends, logged
+  as `the acquisition ended: no on-time Unix time on D1 for 10 s (collector
+  exit code 3)`: a standalone run exits 1, a run inside a hold ends with that
+  error and the DUT stays powered (ADR 0017, amendment 1). Such a run used to
+  go on writing nothing until a frame anchored it, and exit 0 at `-t`.
+
 ### Installers and Docker: bounded archive downloads, one tini
 
 Fixed:
