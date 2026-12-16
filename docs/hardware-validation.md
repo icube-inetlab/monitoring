@@ -735,6 +735,16 @@ Formats and limits:
   next open was clean. Two later first opens on each node, after 2 h and
   3 h idle, were clean (raw streams with a 500 Hz square wave on D1, and on
   `custom-23` a PPS/PTP run), so the idle time alone does not explain it.
+  So were the first opens of 2026-12-16 on both nodes, after about
+  2 h 30 min idle: raw streams with every D0 period within 2 samples of
+  100 000 and every host read 1024 bytes, then PPS/PTP runs of 1900 rows each.
+  In `custom-22`'s raw stream of 2026-12-13 each late edge was exactly 1024
+  samples late and the next period as much short (their sum unchanged), with
+  no data repeated nearby. Later that day, about 3 h after those opens, the
+  PPK2 device tier passed on both nodes (its checks open each PPK2 and sample
+  briefly in ampere-meter mode); the first PPS/PTP run, 8 s later, saw no PPS
+  edge on either node and ended with `no PPS edge on D0 for 10 s` (collector
+  exit code 2), PTP steady; the next runs, 17 s later, had every edge.
   Plan a throw-away first run after an idle PPK2, and rerun once before
   suspecting the code.
 - **PTP transients.** A PTP step (ptp4l rms in milliseconds) shifts PPS
