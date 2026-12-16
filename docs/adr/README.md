@@ -26,7 +26,7 @@ repository; the public history starts at the publication commit.
 | [0014](0014-hold-dut-power-across-acquisitions.md) | Hold DUT power across acquisitions | Accepted (amends 0011; amended by 0020) |
 | [0015](0015-label-seconds-from-the-pps-count.md) | Label each second from the PPS count, judge frames by their read time | Accepted, implemented (revises 0005, supersedes 0009) |
 | [0016](0016-archive-install-and-one-ptp-stack.md) | Install from an archive; the PPS/PTP stack on the host or in the container, never split | Accepted, implemented (amended by 0022) |
-| [0017](0017-end-a-pps-ptp-acquisition-without-pps.md) | End a PPS/PTP acquisition that sees no PPS edge | Accepted, implemented |
+| [0017](0017-end-a-pps-ptp-acquisition-without-pps.md) | End a PPS/PTP acquisition that sees no PPS edge | Accepted, implemented; amended 2026-12-16 (also one whose labels never anchor on a D1 Unix time) |
 | [0018](0018-end-a-run-with-its-stream-and-count-its-rows.md) | A run ends with its stream; its row count tells a consumer it has every row | Accepted, implemented |
 | [0019](0019-install-wizard-in-a-self-extracting-file.md) | An install wizard in one self-extracting file, offering only what the host can use | Accepted, implemented; amendments 1 (2026-10-20), 2 (2026-11-06, not bench-validated), 3 (2026-12-03) and 4 (2026-12-06) |
 | [0020](0020-stop-ends-acquisitions-power-off-ends-dut-power.md) | `stop` ends an acquisition only; `power_off` ends the DUT power | Accepted, implemented (amends 0011, 0014) |

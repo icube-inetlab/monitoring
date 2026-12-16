@@ -1,6 +1,7 @@
 # ADR 0017 -- End a PPS/PTP acquisition that sees no PPS edge
 
-Status: Accepted (maintainer, 2026-10-20); implemented 2026-10-20
+Status: Accepted (maintainer, 2026-10-20); implemented 2026-10-20; amendment 1
+(maintainer, 2026-12-16)
 
 ## Context
 
@@ -97,3 +98,53 @@ and the PPK2's USB device number.
 Not benched: a run inside a hold (the node's service is the container's image,
 older than ADR 0013) and the PicoScope; both take the same paths, covered by
 the tests above.
+
+## Amendment 1 (maintainer, 2026-12-16): end a run whose labels never anchor
+
+A run can see its PPS edges and still write nothing. Without an on-time Unix
+time frame on D1 the labeller never anchors (ADR 0015) and closes every period
+unlabelled. On 2026-12-13, `custom-23`'s first PPS/PTP run after about
+2 h 50 min with its PPK2 idle detected its 20 PPS edges but accepted no Unix
+time (its frames failed to decode or decoded to values not on time): no row,
+and exit 0 at `-t` (`docs/hardware-validation.md`, "The first open of an idle
+PPK2"). A run without a timestamp sender, with D1 unwired, or whose frames are
+read too late to be on time would end the same way: as a success, as a run
+without PPS did before this decision.
+
+1. **End the run after 10 s without an anchor.** The collector counts the
+   samples it reads while the labels hold no anchor: none taken yet, or the
+   anchor dropped because its own period was off its length (ADR 0015,
+   amendment 4). It checks after each chunk's frames, and any anchor taken, a
+   frame before the first PPS edge included, starts the count over. Once more
+   than `NO_UNIX_TIME_TIMEOUT_S` (10) seconds of samples have passed, it logs
+   `no on-time Unix time on D1 for 10 s: ending the acquisition`, closes its
+   output (rows already written stay) and exits with `NO_UNIX_TIME_EXIT_CODE`
+   (3). A D1 lost after the anchor changes nothing: the labels go on counting
+   from the PPS edges.
+2. **Name the cause.** monitor.py reports `the acquisition ended: no on-time
+   Unix time on D1 for 10 s (collector exit code 3)`. As for code 2, a
+   standalone run exits 1; inside a hold the `ended` event's `error` carries
+   the text and the DUT stays powered; the service returns to `idle`, or to
+   `powering` inside a hold.
+
+The limit counts samples, as the no-PPS one does. The maintainer first chose
+10 PPS periods; the review of that rule found two faults, and the maintainer
+moved to samples. A D0 that misfires reports an edge in every chunk that holds
+a high sample, once more than 13 samples have passed since the last edge, so
+10 periods could pass in about 30 ms. And an on-time frame that anchored in
+the ninth period, whose period was then off its length, would have ended the
+run at once, blaming a valid frame.
+
+A run without any PPS edge reaches both limits in the same chunk and ends with
+code 2, the no-PPS check coming first; with on-time frames, a pre-edge anchor
+held, it ends with code 2 too. The count goes by whole reads, so the end comes
+within one read of the limit (256 samples for the PPK2, about 4 900 for a
+PicoScope). A run that ends at `-t` before reaching either limit ends as
+before: with no row and exit 0 if it never anchored, as can a PicoScope run
+whose 3.5 s open leaves less than 10 s of samples within `-t`. A first on-time
+frame completed after the read that crosses the limit used to anchor the run
+and let it write its later seconds; the run has ended by then. On the
+benches a healthy start anchors within its first seconds (ADR 0026's bench
+runs wrote 18 or 19 seconds of a 20 s run). `--no-pps-ptp` and the records
+drivers are unchanged, and so is a run whose labels anchor in time: the golden
+master is identical.
