@@ -2,7 +2,7 @@
 
 Status: Accepted (maintainer, 2026-12-12); implemented 2026-12-12 (`2ae6070`);
 bench-validated on `custom-22` and `custom-23` (below); amendment 1
-(maintainer, 2026-12-12)
+(maintainer, 2026-12-12); amendment 2 (maintainer, 2026-12-16)
 
 ## Context
 
@@ -215,3 +215,27 @@ collector, with `d498b58`'s kept offsets):
   the usual re-enumerations at each run's end. The cause is not known. It
   is not this amendment: no edge was ever found, and the amendment acts
   only once an edge closes a period.
+
+## Amendment 2 (maintainer, 2026-12-16): non-finite samples are written
+
+A sample can be NaN or infinite. The PPK2's conversion takes its calibration
+coefficients from the unit's metadata as given, and some of them can give such
+samples: a NaN or infinite offset, or a coefficient large enough for the final
+scaling to overflow (not every one: an infinite resistance gives a finite
+current). So does a PicoScope whose shunt and gain, both accepted, multiply to
+a value small enough to make the conversion factor infinite: its counts become
+infinities, and a zero count NaN. A row of a single sample, at full rate or in
+a single-sample bucket, wrote such a sample as is, `nan`, `inf` or `-inf`. A
+bucket of two or more samples holding one made `exact_mean` raise
+(`float.as_integer_ratio` has no ratio for a NaN or an infinity), and the
+collector ended with exit code 1, in PPS/PTP mode and in `--no-pps-ptp` mode
+alike: the rest of the run was lost.
+
+Such samples are now written in every bucket. `exact_mean` gives
+`statistics.mean`'s value for every non-empty bucket of floats: a bucket
+holding a NaN, or both signs of infinity, reads `nan`; one holding one sign of
+infinity among finite values reads `inf` or `-inf`. Finite buckets are
+averaged as before, bit for bit and without going through `statistics.mean`,
+so the golden master does not change. The row format, the timestamps and the
+other rows are unchanged; a consumer of the current column could already
+receive these three spellings at full rate.
