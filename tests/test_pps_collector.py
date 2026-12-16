@@ -29,7 +29,12 @@ import statistics
 
 import pytest
 
-from data_collector.data_collector import NO_PPS_EXIT_CODE, NO_PPS_TIMEOUT_S, data_collector
+from data_collector.data_collector import (
+    NO_PPS_EXIT_CODE,
+    NO_PPS_TIMEOUT_S,
+    data_collector,
+    data_collector_noptp,
+)
 from period_spread_support import bucket_starts, first_difference, spread_lines
 from period_spread_support import offset_us as spread_offset
 from serialize import rs232_deserialize, rs232_serialize
@@ -1228,3 +1233,488 @@ def test_only_a_non_finite_bucket_reaches_statistics_mean(tmp_path, caplog, monk
     edges = edges_of(POISON_PERIODS)
     assert calls == [[repr(poison.get((index, j), sample_value(edges[index] + j)))
                       for j in range(start, end)] for index, start, end in buckets]
+
+
+# ADR 0017 amendment 1: a run whose PPS edges come but whose labels never anchor
+# (no on-time Unix time frame on D1) wrote no row and ended as a success. It now
+# ends with its own exit code once more than 10 s of samples (1 000 000) have
+# been read with no anchor held: each chunk read after its edge and its frames
+# with neither a label nor a pending pre-edge label adds its samples, any other
+# chunk starts the count over. Counted in samples, as the no-PPS end is, so a D0
+# that misfires in every chunk cannot shorten it. The spec's literals, written
+# here rather than imported so the module's constants are checked against them.
+NO_TIME_TIMEOUT_S = 10
+NO_TIME_LIMIT = 1_000_000  # samples: 10 s at the PPK2 rate
+NO_TIME_EXIT_CODE = 3
+NO_TIME_END = "no on-time Unix time on D1 for 10 s: ending the acquisition"
+# The ways a run's D1 never anchors: no frame, frames that fail to deserialize,
+# frames that decode a second off the read clock either way.
+NEVER_ON_TIME = ["no-frame", "garbled", "one-second-ahead", "one-second-behind"]
+
+
+def never_on_time(kind, seconds):
+    """One frame per period for `seconds` periods, none of them on time."""
+    if kind == "no-frame":
+        return []
+    if kind == "garbled":
+        return [frame(FIRST + k, bits=corrupt_parity(FIRST + k)) for k in range(seconds)]
+    shift = 1 if kind == "one-second-ahead" else -1
+    return [frame(FIRST + k, value=FIRST + k + shift) for k in range(seconds)]
+
+
+def judged_first_frames(caplog, kind):
+    """The labeller's refusals of a first frame, by the kind of frame."""
+    prefix = {"garbled": "unable to find first unix time after",
+              "one-second-ahead": "Ignoring first Unix time",
+              "one-second-behind": "Ignoring first Unix time"}.get(kind)
+    return [m for m in caplog.messages if prefix and m.startswith(prefix)]
+
+
+def no_time_ends(caplog):
+    """How many times the run ended for want of a Unix time, each checked at ERROR."""
+    records = [r for r in caplog.records if r.getMessage() == NO_TIME_END]
+    assert [r.levelno for r in records] == [logging.ERROR] * len(records)
+    return len(records)
+
+
+def run_to_the_end(tmp_path, caplog, items):
+    """Run the collector on a stream it must end; (exit code, output, chunks read)."""
+    out = tmp_path / "out.csv"
+    q = _FakeQueue(items)
+    with caplog.at_level(logging.INFO, logger="Data collector"), \
+            pytest.raises(SystemExit) as exc:
+        data_collector(str(out), RATE, _FakeDevice(), q)
+    return exc.value.code, out, len(items) - len(q._items)
+
+
+# The chunks a run reads when the count starts with the chunk holding sample
+# `start`: that chunk and the ones after it, up to the first that takes the count
+# strictly past NO_TIME_LIMIT (all chunks of CHUNK samples).
+def chunks_to_the_limit(start):
+    return start // CHUNK + NO_TIME_LIMIT // CHUNK + 1
+
+
+def first_samples(items, total):
+    """The stream's items cut to its first `total` samples."""
+    cut = []
+    left = total
+    for (samples, d0, d1), read_time in items:
+        if left <= 0:
+            break
+        n = min(left, len(samples))
+        cut.append(((samples[:n], d0[:n], d1[:n]), read_time))
+        left -= n
+    assert left == 0, "the stream is shorter than asked"
+    return cut
+
+
+def raw_stream(d0, frames):
+    """Queue items for D0 as given and D1 carrying `frames`, read on the clock of
+    `stream()` (sample LEAD_IN read at FIRST)."""
+    total = len(d0)
+    d1 = [1] * total
+    for start, bits in frames:
+        for i, bit in enumerate(bits):
+            d1[start + i * BIT_SIZE:start + (i + 1) * BIT_SIZE] = [int(bit)] * BIT_SIZE
+    items = []
+    for begin in range(0, total, CHUNK):
+        end = min(begin + CHUNK, total)
+        read_time = FIRST + (end - LEAD_IN) / SECOND + READ_LATENCY_S
+        items.append((([CURRENT_UA] * (end - begin), d0[begin:end], d1[begin:end]), read_time))
+    return items
+
+
+def test_the_no_unix_time_limits_are_the_specs():
+    assert dc_module.NO_UNIX_TIME_TIMEOUT_S == NO_TIME_TIMEOUT_S
+    assert NO_TIME_TIMEOUT_S * SECOND == NO_TIME_LIMIT
+    assert dc_module.NO_UNIX_TIME_EXIT_CODE == NO_TIME_EXIT_CODE
+    # Its own code: not ADR 0017's no-PPS end, not the generic failure.
+    assert NO_TIME_EXIT_CODE not in (0, 1, NO_PPS_EXIT_CODE)
+
+
+def test_the_d1_limit_and_its_message_follow_their_own_constant(tmp_path, caplog, monkeypatch):
+    # The two 10 s limits are distinct settings that happen to be equal: set
+    # apart (D1 3 s, no-PPS 20 s), the run ends with the D1 code at the first
+    # chunk past 300 000 unanchored samples (the 1172nd, 300 032), and the
+    # message names 3 s.
+    monkeypatch.setattr(dc_module, "NO_UNIX_TIME_TIMEOUT_S", 3)
+    monkeypatch.setattr(dc_module, "NO_PPS_TIMEOUT_S", 20)
+    code, out, read = run_to_the_end(tmp_path, caplog, stream([SECOND] * 5, []))
+
+    assert code == NO_TIME_EXIT_CODE
+    assert read == 1172
+    assert out.read_text() == ""
+    assert caplog.messages[-1] == "no on-time Unix time on D1 for 3 s: ending the acquisition"
+    assert [r.levelno for r in caplog.records if r.getMessage() == caplog.messages[-1]] == [
+        logging.ERROR]
+
+
+@pytest.mark.parametrize("kind", NEVER_ON_TIME)
+def test_a_run_whose_labels_never_anchor_ends_after_ten_seconds(tmp_path, caplog, kind):
+    # Regular PPS edges, no anchor: the chunk that takes the samples read past
+    # 1 000 000 is the last one read, nothing is written, and the normal end is
+    # not taken.
+    periods = [SECOND] * 14
+    code, out, read = run_to_the_end(tmp_path, caplog,
+                                     stream(periods, never_on_time(kind, len(periods))))
+
+    assert code == NO_TIME_EXIT_CODE
+    assert out.read_text() == ""
+    assert read == chunks_to_the_limit(0)
+    assert no_time_ends(caplog) == 1
+    assert caplog.messages[-1] == NO_TIME_END
+    assert NO_PPS_END not in caplog.messages
+    assert not first_found(caplog)
+    assert not [m for m in caplog.messages if m.startswith("Total samples read")]
+    # Each frame completed in the first 10 s (FIRST to FIRST+9) reached the labeller.
+    assert len(judged_first_frames(caplog, kind)) == (0 if kind == "no-frame" else 10)
+
+
+@pytest.mark.parametrize("kind", NEVER_ON_TIME)
+def test_exactly_ten_seconds_unanchored_ends_normally_and_one_more_sample_ends_the_run(
+        tmp_path, caplog, kind):
+    # The limit is strict: a run of exactly 1 000 000 unanchored samples ends at
+    # its sentinel, no row, no SystemExit; one more sample, in one more chunk,
+    # ends it with code 3, every chunk read.
+    items = stream([SECOND] * 11, never_on_time(kind, 11))
+    out = run_collector(tmp_path, caplog, RATE, first_samples(items, NO_TIME_LIMIT))
+
+    assert out.read_text() == ""
+    assert no_time_ends(caplog) == 0
+    assert f"Total samples read during acquisition: {NO_TIME_LIMIT}" in caplog.messages
+
+    caplog.clear()
+    exact = first_samples(items, NO_TIME_LIMIT)
+    (samples, d0, d1), read_time = first_samples(items, NO_TIME_LIMIT + 1)[-1]
+    tail = len(exact[-1][0][0])  # 64: 1 000 000 is 3906 chunks and 64 samples
+    longer = exact + [((samples[tail:], d0[tail:], d1[tail:]), read_time)]
+    assert len(longer[-1][0][0]) == 1  # the extra sample is a chunk of its own
+    code, out, read = run_to_the_end(tmp_path, caplog, longer)
+
+    assert code == NO_TIME_EXIT_CODE
+    assert read == len(longer)
+    assert out.read_text() == ""
+    assert no_time_ends(caplog) == 1
+
+
+@pytest.mark.parametrize("kind", NEVER_ON_TIME)
+def test_a_run_shorter_than_ten_seconds_ends_normally(run, caplog, kind):
+    # Nine edges, never anchored, 905 256 samples: the run ends at its sentinel,
+    # no row, no SystemExit.
+    periods = [SECOND] * 8
+    labels = run(stream(periods, never_on_time(kind, len(periods))))
+
+    assert labels == []
+    assert no_time_ends(caplog) == 0
+    assert (f"Total samples read during acquisition: {LEAD_IN + sum(periods) + CHUNK}"
+            in caplog.messages)
+
+
+@pytest.mark.parametrize("kind", NEVER_ON_TIME)
+def test_an_anchor_after_eight_unanchored_seconds_keeps_the_run(run, caplog, kind):
+    # About 8.4 s unanchored, then FIRST+8's frame anchors: the run goes on to
+    # its sentinel, written from the anchor on. The eleven frameless periods
+    # after it are labelled from the PPS count and count toward nothing.
+    periods = [SECOND] * 20
+    frames = never_on_time(kind, 8) + [frame(FIRST + 8)]
+    labels = run(stream(periods, frames))
+
+    assert labels == [FIRST + k for k in range(8, 20)]
+    assert first_found(caplog) == [f"FIRST Unix time found: {FIRST + 8}"]
+    assert no_time_ends(caplog) == 0
+    assert (f"Total samples read during acquisition: {LEAD_IN + sum(periods) + CHUNK}"
+            in caplog.messages)
+
+
+def test_garbled_frames_around_an_anchor_at_period_five_never_end_the_run(run, caplog):
+    # On time but undecodable for five periods, then FIRST+5 anchors; every
+    # other frame after it is garbled too. The labels go on: no end.
+    periods = [SECOND] * 20
+    garbled = [k for k in range(20) if k < 5 or (k > 5 and k % 2)]
+    frames = [frame(FIRST + k, bits=corrupt_parity(FIRST + k)) if k in garbled
+              else frame(FIRST + k) for k in range(20)]
+    labels = run(stream(periods, frames))
+
+    assert labels == [FIRST + k for k in range(5, 20)]
+    assert first_found(caplog) == [f"FIRST Unix time found: {FIRST + 5}"]
+    assert len(judged_first_frames(caplog, "garbled")) == 5
+    assert [m for m in caplog.messages if m.endswith("Unix time deserialize error; labels kept")] == [
+        f"second {FIRST + k}: Unix time deserialize error; labels kept" for k in garbled if k > 5]
+    assert no_time_ends(caplog) == 0
+
+
+def test_a_pre_edge_anchor_without_any_later_frame_never_ends_the_run(run, caplog):
+    # The frame of FIRST - 1 anchors before the first edge, which opens FIRST's
+    # reference period; no frame follows. Every period is labelled: no end.
+    lead_in = 70_000
+    periods = [SECOND] * 14
+    labels = run(stream(periods, [frame(FIRST - 1, delay=30_300, lead_in=lead_in)],
+                        lead_in=lead_in))
+
+    assert labels == [FIRST + k for k in range(14)]
+    assert no_time_ends(caplog) == 0
+
+
+def test_a_d1_lost_after_the_anchor_keeps_the_labels_going(run, caplog):
+    # Two frames, then D1 goes silent for fifteen periods: the labels count on
+    # from the PPS edges, each frameless second warned about, and the run never
+    # ends for its D1.
+    periods = [SECOND] * 17
+    labels = run(stream(periods, normal_frames(2)))
+
+    assert labels == [FIRST + k for k in range(17)]
+    assert problems(caplog) == [f"second {FIRST + k}: no Unix time frame" for k in range(2, 17)]
+    assert no_time_ends(caplog) == 0
+
+
+def spurious_first_edge_stream(periods_after, seconds):
+    """A pre-edge anchor on FIRST whose reference period is a 60 000-sample
+    fragment opened by a spurious first edge (as in the spurious-first-edge test
+    above), then `periods_after`, with on-time frames only for FIRST + `seconds`.
+
+    Returns (periods, edges, items). edges[1] is FIRST's real edge, and the read
+    clock is on the real seconds.
+    """
+    lead_in = 70_000
+    real = lead_in + 60_000
+    frames = [frame(FIRST - 1, lead_in=real), *(frame(FIRST + k, lead_in=real) for k in seconds)]
+    periods = [60_000, *periods_after]
+    items = stream(periods, frames, lead_in=lead_in, clock_steps=[(0, -0.6)])
+    return periods, edges_of(periods, lead_in=lead_in), items
+
+
+def test_a_dropped_anchor_never_taken_again_ends_the_run_ten_seconds_after_the_drop(
+        tmp_path, caplog):
+    # The pre-edge anchor is held from its frame on; the first edge opens its
+    # period, off its length, whose close at edges[1] drops it. No frame
+    # follows: the count starts with the chunk of the drop, and the run ends
+    # 10 s of samples after it, not 10 s after the start.
+    periods, edges, items = spurious_first_edge_stream([SECOND] * 14, [])
+    code, out, read = run_to_the_end(tmp_path, caplog, items)
+
+    assert code == NO_TIME_EXIT_CODE
+    assert out.read_text() == ""
+    assert read == chunks_to_the_limit(edges[1])
+    assert error_messages(caplog) == [off_length(60_000, FIRST), UNANCHORED, NO_TIME_END]
+    assert no_time_ends(caplog) == 1
+    assert caplog.messages[-1] == NO_TIME_END
+
+
+def off_length_anchor_stream(anchors, periods):
+    """Regular edges from LEAD_IN with the given `periods`; one on-time frame
+    `(edge index, delay, value)` per anchor, FRAME_DELAY replaced by `delay`."""
+    edges = edges_of(periods)
+    frames = [(edges[index] + delay,
+               rs232_serialize(value, data_bits=32, parity="even", stop_bits=1))
+              for index, delay, value in anchors]
+    return edges, stream(periods, frames)
+
+
+def test_an_anchor_just_before_the_limit_dropped_at_once_does_not_end_the_run_at_the_drop(
+        tmp_path, caplog):
+    # Unanchored from the start; FIRST+9's frame completes at sample 998 815
+    # (9.94 s, just under the limit) and anchors; its period is 130 000
+    # samples, off its length, so its close at 1 035 000 drops the anchor. The
+    # anchor started the count over: the run ends 10 s of samples after the
+    # drop, not at it.
+    periods = [SECOND] * 9 + [130_000] + [SECOND] * 12
+    edges, items = off_length_anchor_stream([(9, 62_000, FIRST + 9)], periods)
+    code, out, read = run_to_the_end(tmp_path, caplog, items)
+
+    assert code == NO_TIME_EXIT_CODE
+    assert out.read_text() == ""
+    assert first_found(caplog) == [f"FIRST Unix time found: {FIRST + 9}"]
+    assert read == chunks_to_the_limit(edges[10])
+    assert error_messages(caplog) == [off_length(130_000, FIRST + 9), UNANCHORED, NO_TIME_END]
+
+
+def test_a_second_drop_starts_a_new_count(tmp_path, caplog):
+    # As above, then FIRST+18's frame anchors 8.3 s after the first drop and
+    # its period is off its length too: the second drop starts the count over,
+    # and the run ends 10 s of samples after it.
+    periods = [SECOND] * 9 + [130_000] + [SECOND] * 8 + [130_000] + [SECOND] * 12
+    edges, items = off_length_anchor_stream(
+        [(9, 62_000, FIRST + 9), (18, FRAME_DELAY, FIRST + 18)], periods)
+    code, out, read = run_to_the_end(tmp_path, caplog, items)
+
+    assert code == NO_TIME_EXIT_CODE
+    assert out.read_text() == ""
+    assert first_found(caplog) == [f"FIRST Unix time found: {FIRST + 9}",
+                                   f"FIRST Unix time found: {FIRST + 18}"]
+    assert read == chunks_to_the_limit(edges[19])
+    assert error_messages(caplog) == [off_length(130_000, FIRST + 9), UNANCHORED,
+                                      off_length(130_000, FIRST + 18), UNANCHORED, NO_TIME_END]
+
+
+class _JudgedAt:
+    """Records, for each frame the labeller judges, how many chunks had been read."""
+
+    def __init__(self, monkeypatch, queue):
+        self.chunks = []
+        judged = self.chunks
+
+        class Spy(dc_module.SecondLabeller):
+            def frame(self, value, read_time):
+                judged.append(queue.total - len(queue._items))
+                super().frame(value, read_time)
+
+        monkeypatch.setattr(dc_module, "SecondLabeller", Spy)
+
+
+class _CountingQueue(_FakeQueue):
+    def __init__(self, items):
+        super().__init__(items)
+        self.total = len(self._items)
+
+
+# The chunk that takes an unanchored count from the start past the limit holds
+# samples 999 936 to 1 000 191. A frame starting at `start` completes with the
+# last sample of its stop bit, 35 bits later.
+LIMIT_CHUNK = NO_TIME_LIMIT // CHUNK
+FRAME_SAMPLES = 35 * BIT_SIZE
+
+
+@pytest.mark.parametrize(("last_sample", "ends"), [
+    (NO_TIME_LIMIT, False),           # completed in the limit's chunk: checked after frames
+    (NO_TIME_LIMIT + CHUNK, True),    # one chunk later: the limit's chunk ends the run
+], ids=["in-the-limit-chunk", "one-chunk-later"])
+def test_an_anchor_completed_in_the_chunk_reaching_the_limit_keeps_the_run(
+        tmp_path, caplog, monkeypatch, last_sample, ends):
+    start = last_sample - FRAME_SAMPLES + 1
+    periods = [SECOND] * 14
+    # FIRST+9's period opens at 905 000: the frame lies in it, read in FIRST+9.
+    items = stream(periods, [(start, rs232_serialize(FIRST + 9, data_bits=32, parity="even",
+                                                     stop_bits=1))])
+    q = _CountingQueue(items)
+    spy = _JudgedAt(monkeypatch, q)
+    out = tmp_path / "out.csv"
+    with caplog.at_level(logging.INFO, logger="Data collector"):
+        if ends:
+            with pytest.raises(SystemExit) as exc:
+                data_collector(str(out), RATE, _FakeDevice(), q)
+            assert exc.value.code == NO_TIME_EXIT_CODE
+            assert len(items) - len(q._items) == LIMIT_CHUNK + 1
+            assert spy.chunks == []  # never reached
+            assert out.read_text() == ""
+            assert no_time_ends(caplog) == 1
+        else:
+            data_collector(str(out), RATE, _FakeDevice(), q)
+            # The frame was judged in the limit's chunk (the premise of the case).
+            assert spy.chunks == [LIMIT_CHUNK + 1]
+            assert first_found(caplog) == [f"FIRST Unix time found: {FIRST + 9}"]
+            assert no_time_ends(caplog) == 0
+            assert [second for second, _, _ in _rows(out)[::RATE]] == [
+                FIRST + k for k in range(9, 14)]
+
+
+def test_a_re_anchor_after_eight_unanchored_seconds_keeps_the_run(run, caplog):
+    # The anchor dropped at edges[1]; about 8.3 s later FIRST+8's frame anchors
+    # again in a period of its length: the count starts over, and the twelve
+    # frameless periods after it never end the run.
+    _, _, items = spurious_first_edge_stream([SECOND] * 21, [8])
+    labels = run(items)
+
+    assert labels == [FIRST + k for k in range(8, 21)]
+    assert first_found(caplog) == [
+        f"FIRST Unix time found: {FIRST - 1} (before the first PPS edge: "
+        f"that partial second is not written)",
+        f"FIRST Unix time found: {FIRST + 8}"]
+    assert error_messages(caplog) == [off_length(60_000, FIRST), UNANCHORED]
+    assert no_time_ends(caplog) == 0
+
+
+def test_a_d0_stuck_high_without_an_anchor_ends_only_after_ten_seconds(tmp_path, caplog):
+    # D0 held high: the detector reports an "edge" in every chunk once 13
+    # samples have passed, so ten "periods" go by in a few chunks. The end
+    # counts samples: it comes after 10 s of them, with the D1 code, and the
+    # no-PPS end never does.
+    items = raw_stream([1] * (NO_TIME_LIMIT + 5 * CHUNK), [])
+    code, out, read = run_to_the_end(tmp_path, caplog, items)
+
+    assert code == NO_TIME_EXIT_CODE
+    assert read == chunks_to_the_limit(0)
+    assert out.read_text() == ""
+    assert no_time_ends(caplog) == 1
+    assert NO_PPS_END not in caplog.messages
+    # The premise: an "edge" in every chunk but the first.
+    assert f"PPS count = {LIMIT_CHUNK}" in caplog.messages
+
+
+def test_a_d0_stuck_high_with_on_time_frames_never_ends_for_d1(tmp_path, caplog):
+    # Each on-time frame anchors; the next chunk's "edge" closes the anchor's
+    # 256-sample period, off its length, and drops it; the next second's frame
+    # anchors again. No anchor-free stretch reaches 10 s: in 15 s, no end.
+    total = 15 * SECOND
+    items = raw_stream([1] * total, normal_frames(15))
+    out = run_collector(tmp_path, caplog, RATE, items)
+
+    assert out.read_text() == ""
+    assert first_found(caplog) == [f"FIRST Unix time found: {FIRST + k}" for k in range(15)]
+    assert no_time_ends(caplog) == 0
+    assert f"Total samples read during acquisition: {total}" in caplog.messages
+
+
+def test_the_no_unix_time_end_closes_the_output_once(tmp_path, caplog, monkeypatch):
+    # The end closes the output it opened, once, and writes nothing after it.
+    sinks = []
+    real_open = dc_module.open_sink
+
+    def opener(*args, **kwargs):
+        sink = real_open(*args, **kwargs)
+        calls = []
+        write_rows, close = sink.write_rows, sink.close
+
+        def counted_write(bodies):
+            calls.append("write_rows")
+            write_rows(bodies)
+
+        def counted_close():
+            calls.append("close")
+            close()
+
+        sink.write_rows, sink.close = counted_write, counted_close
+        sinks.append(calls)
+        return sink
+
+    monkeypatch.setattr(dc_module, "open_sink", opener)
+    code, out, _ = run_to_the_end(tmp_path, caplog, stream([SECOND] * 14, []))
+
+    assert code == NO_TIME_EXIT_CODE
+    assert sinks == [["close"]]
+    assert out.read_text() == ""
+
+
+NO_PPS_STREAMS = {
+    # D1 silent too: both limits are reached in the same chunk; the no-PPS
+    # end is checked first.
+    "silent-d1": lambda: silent_stream(NO_PPS_LIMIT + 2 * SECOND),
+    # On-time frames, no edge: each holds a pre-edge anchor (a pending label),
+    # so the D1 count never runs.
+    "on-time-frames": lambda: raw_stream([0] * (NO_PPS_LIMIT + 2 * SECOND), normal_frames(12)),
+}
+
+
+@pytest.mark.parametrize("make_items", list(NO_PPS_STREAMS.values()), ids=list(NO_PPS_STREAMS))
+def test_a_run_without_pps_ends_with_the_no_pps_code(tmp_path, caplog, make_items):
+    # ADR 0017's end and code at 10 s, never the D1 one.
+    items = make_items()
+    code, out, read = run_to_the_end(tmp_path, caplog, items)
+
+    assert code == NO_PPS_EXIT_CODE
+    assert read == NO_PPS_LIMIT // CHUNK + 1
+    assert out.read_text() == ""
+    assert caplog.messages.count(NO_PPS_END) == 1
+    assert no_time_ends(caplog) == 0
+
+
+def test_the_no_pps_ptp_collector_never_ends_for_a_missing_d1(tmp_path, caplog):
+    # Control: --no-pps-ptp ignores D0 and D1. Fourteen seconds of PPS edges and
+    # no frame end at the sentinel, every second past the warm-up written.
+    periods = [SECOND] * 14
+    out = tmp_path / "out.csv"
+    with caplog.at_level(logging.INFO, logger="Data collector"):
+        data_collector_noptp(str(out), RATE, _FakeDevice(), _FakeQueue(stream(periods, [])))
+
+    lines = [line for line in out.read_text().splitlines() if line.strip()]
+    assert len(lines) >= RATE * (len(periods) - 1)
+    assert no_time_ends(caplog) == 0

@@ -21,6 +21,7 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1364,6 +1365,87 @@ class TestNoPpsEdge:
         assert _running(tmp_path) == []
         assert (tmp_path / "calls.txt").read_text().split() == [
             "power_on", "start", "power_off", "stop"]
+
+
+# A PPS/PTP run on the real collector whose PPS edges come but whose D1 never
+# carries a Unix time: the timestamp sender only waits (no GPIO here), and each
+# read decodes to one second of samples opened by a PPS pulse, D1 idle. Its
+# labels never anchor, so the collector ends once 10 s of samples have passed
+# (the eleventh read). Each decode, made in the collector, is noted in
+# decodes.txt, beside calls.txt.
+NO_UNIX_TIME = STANDALONE_SETUP + '''\
+import os, time
+
+monitor.UNIX_TIME_AVAILABLE = True
+monitor.unix_time = lambda: time.sleep(3600)
+PPS_SECOND = [0] * 10 + [1] * 4 + [0] * 99_986
+DECODES = os.path.join(os.path.dirname(CALLS), "decodes.txt")
+
+
+def decode(self, chunk):
+    with open(DECODES, "a") as f:
+        f.write("decode\\n")
+    return [1000.0] * 100_000, list(PPS_SECOND), [1] * 100_000
+
+
+Device.decode = decode
+monitor.main(sys.argv[3:])
+'''
+
+NO_UNIX_TIME_ENDED = ("the acquisition ended: no on-time Unix time on D1 for 10 s "
+                      "(collector exit code 3)")
+
+
+class TestNoUnixTime:
+    """A PPS/PTP run whose labels never anchor ends with status 1, and says why
+    (ADR 0017 amendment 1)."""
+
+    @pytest.mark.parametrize("duration", [["-t", "30"], []], ids=["timed", "until-stopped"])
+    def test_the_run_ends_with_status_1(self, standalone_run, tmp_path, duration):
+        proc = standalone_run("-f", str(tmp_path / "a.csv"), *duration, script=NO_UNIX_TIME)
+
+        assert proc.wait(timeout=10) == 1
+        stderr = (tmp_path / "stderr.txt").read_text()
+        assert stderr.count(NO_UNIX_TIME_ENDED) == 1
+        assert stderr.count(
+            "no on-time Unix time on D1 for 10 s: ending the acquisition") == 1
+        assert "no PPS edge" not in stderr
+        # 1 100 000 samples, the first count past 1 000 000: not the tenth read
+        # (exactly 10 s), not one tied to the requested rows per second.
+        assert (tmp_path / "decodes.txt").read_text().split() == ["decode"] * 11
+        assert (tmp_path / "a.csv").read_text() == ""
+        assert not (tmp_path / "process.pid").exists()
+        assert _running(tmp_path) == []
+        assert (tmp_path / "calls.txt").read_text().split() == [
+            "power_on", "start", "power_off", "stop"]
+
+
+class TestOutputEndMessage:
+    """How ``_output_end`` names a collector's end: by its cause for codes 2 and 3
+    (ADR 0017 and its amendment 1), generically for any other failure."""
+
+    @pytest.mark.parametrize(("code", "message"), [
+        (0, None),
+        (2, "the acquisition ended: no PPS edge on D0 for 10 s (collector exit code 2)"),
+        (3, NO_UNIX_TIME_ENDED),
+        (1, "the acquisition's output ended (collector exit code 1)"),
+        (4, "the acquisition's output ended (collector exit code 4)"),
+        (-9, "the acquisition's output ended (collector exit code -9)"),
+    ])
+    def test_the_message_names_the_cause(self, code, message):
+        workers = SimpleNamespace(collector=SimpleNamespace(exitcode=code))
+        assert monitor._output_end(workers) == message
+
+    def test_each_message_names_its_own_limit(self, monkeypatch):
+        # The two 10 s limits are distinct settings that happen to be equal:
+        # set apart, each message names its own.
+        monkeypatch.setattr(monitor, "NO_PPS_TIMEOUT_S", 20)
+        monkeypatch.setattr(monitor, "NO_UNIX_TIME_TIMEOUT_S", 3)
+        ends = [monitor._output_end(SimpleNamespace(collector=SimpleNamespace(exitcode=code)))
+                for code in (2, 3)]
+        assert ends == [
+            "the acquisition ended: no PPS edge on D0 for 20 s (collector exit code 2)",
+            "the acquisition ended: no on-time Unix time on D1 for 3 s (collector exit code 3)"]
 
 
 # The device fails as the teardown stops it, as an unplugged PPK2 does.

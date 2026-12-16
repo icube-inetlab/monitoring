@@ -35,10 +35,13 @@ REPO = Path(monitor.__file__).parent
 # collector has exited by itself. A "bulk" reader reads 64 KiB at a time,
 # more than the queue's pipe holds; a "stuck" one does too, for a collector
 # whose decoding never returns, and creates READING at its fifth. A "dying" one
-# does as "stuck" does, but its collector exits with code 3 once the reader has
+# does as "stuck" does, but its collector exits with code 4, a generic failure
+# (2 and 3 are named ends, ADR 0017 and its amendment 1), once the reader has
 # stopped reading (STOPPED). A "no-pps" run is a PPS/PTP one on the real
 # collector, whose D0 never sees an edge: its sender only waits, and each read
-# decodes to one second of samples.
+# decodes to one second of samples. A "no-unix-time" one does too, but each
+# second opens with a PPS pulse on D0 and D1 stays idle: its labels never
+# anchor; each of its decodes is noted in DECODES.
 HOLD = '''\
 import os, signal, sys, time
 from contextlib import contextmanager
@@ -48,6 +51,7 @@ import monitor
 CALLS, MODE = sys.argv[1], sys.argv[2]
 READING = os.path.join(os.path.dirname(CALLS), "reading")
 STOPPED = os.path.join(os.path.dirname(CALLS), "stopped")
+DECODES = os.path.join(os.path.dirname(CALLS), "decodes")
 
 
 class Device:
@@ -114,15 +118,19 @@ class Device:
         if MODE == "dying":
             while not os.path.exists(STOPPED):
                 time.sleep(0.01)
-            os._exit(3)
+            os._exit(4)
         if MODE == "no-pps":
             return [1000.0] * 100_000, [0] * 100_000, [1] * 100_000
+        if MODE == "no-unix-time":
+            with open(DECODES, "a") as f:
+                f.write("decode\\n")
+            return [1000.0] * 100_000, [0] * 10 + [1] * 4 + [0] * 99_986, [1] * 100_000
         # 1000 samples per 10 ms read: the 100 kS/s of a real unit, so a run
         # outlasts the collector's warm-up.
         return [1000.0] * 1000, [0] * 1000, [0] * 1000
 
 
-if MODE == "no-pps":
+if MODE in ("no-pps", "no-unix-time"):
     monitor.UNIX_TIME_AVAILABLE = True
     monitor.unix_time = lambda: time.sleep(3600)
 if MODE == "lost-term":
@@ -754,17 +762,40 @@ def test_a_run_without_a_pps_edge_ends_and_keeps_the_dut_powered(hold, tmp_path)
     assert h.calls() == ["start", "stop", "power_off", "close"]
 
 
+def test_a_run_whose_labels_never_anchor_ends_and_keeps_the_dut_powered(hold, tmp_path):
+    # Its collector ends it once 10 s of samples have passed without an on-time
+    # Unix time (ADR 0017 amendment 1): `ended` names the cause, nothing is
+    # written, and the hold goes on, the DUT powered, until it ends.
+    h = hold("no-unix-time")
+    h.send({"cmd": "start", "argv": ["-s", "1000", "-f", str(tmp_path / "a.csv")]})
+    assert h.event() == {"event": "started"}
+    assert h.event() == {"event": "ended", "aborted": False,
+                         "error": "the acquisition ended: no on-time Unix time on D1 for 10 s "
+                                  "(collector exit code 3)"}
+    # The eleventh second of samples (1 100 000) is the first past 1 000 000:
+    # the limit is the PPK2's 10 s, not tied to -s 1000.
+    assert (tmp_path / "decodes").read_text().split() == ["decode"] * 11
+    assert (tmp_path / "a.csv").read_text() == ""
+    assert h.pid_file() == h.own_pid_file
+    h.proc.stdin.close()
+    assert h.proc.wait(timeout=10) == 0
+    assert h.calls() == ["start", "stop", "power_off", "close"]
+    assert h.log().count(
+        "no on-time Unix time on D1 for 10 s: ending the acquisition") == 1
+
+
 def test_a_run_whose_output_ends_during_its_stop_ends(hold, tmp_path):
     # The collector stalls, so the queue's pipe is full when `stop` reaches the
     # reader, whose exit then waits for the collector to read; the collector
-    # exits instead. The stop must not wait for that reader forever.
+    # exits instead, with a generic failure's code. The stop must not wait for
+    # that reader forever.
     h = hold("dying")
     h.send({"cmd": "start", "argv": run_argv(tmp_path / "a.csv")})
     assert h.event() == {"event": "started"}
     h.wait_reading()
     h.send({"cmd": "stop"})
     assert h.event() == {"event": "ended", "aborted": False,
-                         "error": "the acquisition's output ended (collector exit code 3)"}
+                         "error": "the acquisition's output ended (collector exit code 4)"}
     assert h.pid_file() == h.own_pid_file
     h.proc.stdin.close()
     assert h.proc.wait(timeout=10) == 0

@@ -35,6 +35,8 @@ from data_collector import data_collector, data_collector_noptp
 from data_collector.data_collector import (
     NO_PPS_EXIT_CODE,
     NO_PPS_TIMEOUT_S,
+    NO_UNIX_TIME_EXIT_CODE,
+    NO_UNIX_TIME_TIMEOUT_S,
     PPK2_SAMPLE_RATE_HZ,
 )
 from data_collector.records import data_collector_records
@@ -825,8 +827,9 @@ def _join_reader(workers: Workers) -> None:
 def _output_end(workers: Workers) -> str | None:
     """How the run's output ended if its collector failed; None if it exited normally.
 
-    The collector has ended. One that ended the run for want of a PPS edge is
-    named as such (ADR 0017).
+    The collector has ended. One that ended the run for want of a PPS edge, or
+    of a Unix time to anchor the labels, is named as such (ADR 0017 and its
+    amendment 1).
     """
     code = workers.collector.exitcode
     if code == 0:
@@ -834,6 +837,9 @@ def _output_end(workers: Workers) -> str | None:
     if code == NO_PPS_EXIT_CODE:
         return (f"the acquisition ended: no PPS edge on D0 for {NO_PPS_TIMEOUT_S} s "
                 f"(collector exit code {code})")
+    if code == NO_UNIX_TIME_EXIT_CODE:
+        return (f"the acquisition ended: no on-time Unix time on D1 for "
+                f"{NO_UNIX_TIME_TIMEOUT_S} s (collector exit code {code})")
     return f"the acquisition's output ended (collector exit code {code})"
 
 

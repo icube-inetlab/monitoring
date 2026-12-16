@@ -64,6 +64,15 @@ NO_PPS_TIMEOUT_S = 10
 # The collector's exit status for that end, which monitor.py reports by name;
 # 1 stays the generic failure (an uncaught error, an output that cannot open).
 NO_PPS_EXIT_CODE = 2
+# In PPS/PTP mode a run whose labels never anchor (no on-time Unix time frame on
+# D1: no sender, garbled frames, frames read too late to be on time) writes no
+# row either: it ends once this many seconds of samples have passed with no
+# anchor held, with NO_UNIX_TIME_EXIT_CODE (ADR 0017, amendment 1). Counted in
+# samples, as NO_PPS_TIMEOUT_S is, so a D0 that misfires (an edge in every
+# chunk) cannot shorten it; any anchor taken starts the count over.
+NO_UNIX_TIME_TIMEOUT_S = 10
+# The collector's exit status for that end, which monitor.py reports by name.
+NO_UNIX_TIME_EXIT_CODE = 3
 # Period lengths whose full-rate row offsets are kept (ADR 0026, amendment 1). A
 # run's written periods hold a few samples either side of PPK2_SAMPLE_RATE_HZ
 # (99 996 to 100 004 on the benches, 99 500 to 100 500 at most: ADR 0015,
@@ -250,6 +259,9 @@ def data_collector(file_value: str | None, samples_per_sec: int, device: Device,
     unix_time_decoder = UnixTimeDecoder(bit_size=bit_size)
     labeller = SecondLabeller(nominal_period=PPK2_SAMPLE_RATE_HZ)
     no_pps_limit = NO_PPS_TIMEOUT_S * PPK2_SAMPLE_RATE_HZ
+    no_unix_time_limit = NO_UNIX_TIME_TIMEOUT_S * PPK2_SAMPLE_RATE_HZ
+    # Samples read since the labels last held an anchor (or since the start).
+    unanchored_samples = 0
 
     sink = open_sink(file_value, output_addr)
 
@@ -319,6 +331,20 @@ def data_collector(file_value: str | None, samples_per_sec: int, device: Device,
             except ValueError:
                 value = None
             labeller.frame(value, read_time)
+
+        # Without an anchor no row can be labelled: end the run instead of going
+        # on writing nothing (ADR 0017, amendment 1); what was written stays.
+        # Checked after the chunk's frames, so a frame that anchors in the chunk
+        # reaching the limit still counts.
+        if labeller.label is None and labeller.pending_label is None:
+            unanchored_samples += len(samples)
+            if unanchored_samples > no_unix_time_limit:
+                logger.error(f"no on-time Unix time on D1 for {NO_UNIX_TIME_TIMEOUT_S} s: "
+                             f"ending the acquisition")
+                sink.close()
+                sys.exit(NO_UNIX_TIME_EXIT_CODE)
+        else:
+            unanchored_samples = 0
 
     logger.info(f"Total samples read during acquisition: {total_samples_read}")
     # Release the sink on normal termination: flush the file and, for the TCP
