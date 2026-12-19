@@ -238,7 +238,8 @@ def data_collector(file_value: str | None, samples_per_sec: int, device: Device,
     """ decode the raw chunks in the queue q into samples and digital channels #0 and #1
         stop when a None sentinel is read from the queue
         Each PPS period is written under its Unix second, counted from the PPS
-        edges; the frames on D1 anchor and check that count (ADR 0015).
+        edges (a period spanning a single missed edge as two seconds); the
+        frames on D1 anchor and check that count (ADR 0015).
     Args:
         file_value: csv, semi-colon separated file (None when streaming to a socket)
         samples_per_sec: requested output rows per second
@@ -293,22 +294,35 @@ def data_collector(file_value: str | None, samples_per_sec: int, device: Device,
                 logger.debug(f"{labeller.label} - PPS count: {pps_detector.ppscount} - Average {len(one_sec_samples)} samples: {mean(one_sec_samples)/MICROAMPS_PER_MILLIAMP:.2f}mA")
 
             # The closing period's label; None before the anchor, for a period
-            # that spans a missed edge and for one off its nominal length.
+            # that spans missed edges (but one split into two seconds) and for
+            # one off its nominal length.
             label = labeller.close_period(len(one_sec_samples))
 
             if label is not None:
-                # Only output if we have a valid timestamp, and build the rows
-                # only then: a dropped period of up to 10^6 samples (ADR 0017)
-                # would build as many rows for nothing (ADR 0026, amendment 1).
-                # WARNING: output is in mA.
-                rows = average_second_rows(one_sec_samples, samples_per_sec)
-                # The sink owns the line terminator and batching (the file sink
-                # still writes the whole second in a single call); the body is
-                # unchanged, so file/stdout output stays byte-for-byte identical.
-                sink.write_rows(
-                    f"{label}.{offset_us:06d} ; {current_mA:.4f}"
-                    for offset_us, current_mA in rows
-                )
+                # A period spanning a single missed edge is written as two
+                # seconds, split at its midpoint (ADR 0015, amendment 5);
+                # any other period as its own second, unsliced.
+                if labeller.closed_seconds == 2:
+                    half = len(one_sec_samples) // 2
+                    seconds = [(label, one_sec_samples[:half]),
+                               (label + 1, one_sec_samples[half:])]
+                else:
+                    seconds = [(label, one_sec_samples)]
+                for second, second_samples in seconds:
+                    # Only output if we have a valid timestamp, and build the
+                    # rows only then: a dropped period of up to 10^6 samples
+                    # (ADR 0017) would build as many rows for nothing (ADR 0026,
+                    # amendment 1).
+                    # WARNING: output is in mA.
+                    rows = average_second_rows(second_samples, samples_per_sec)
+                    # The sink owns the line terminator and batching (the file
+                    # sink still writes the whole second in a single call); the
+                    # body is unchanged, so file/stdout output stays
+                    # byte-for-byte identical.
+                    sink.write_rows(
+                        f"{second}.{offset_us:06d} ; {current_mA:.4f}"
+                        for offset_us, current_mA in rows
+                    )
 
             logger.debug(f"one sec sample len = {len(one_sec_samples)}")
             one_sec_samples = samples[index_pps:]

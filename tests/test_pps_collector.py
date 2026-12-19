@@ -257,17 +257,21 @@ def test_late_first_frame_never_anchors(run, caplog):
     assert f"FIRST Unix time found: {FIRST + 3}" in caplog.messages
 
 
-def test_missed_pps_edge_drops_the_double_period(run, caplog):
-    # No edge marks the second inside a double period: its rows are dropped,
-    # and the label moves by two.
+def test_missed_pps_edge_splits_the_double_period_into_two_seconds(run, caplog):
+    # No edge marks the second inside a double period (ADR 0015 amendment 5):
+    # its first 100 000 samples are written under FIRST+2, the other 100 000
+    # under FIRST+3, ten rows each on the tenths of the second, and the label
+    # moves by two. The inner second's frame is a second frame, as before.
     labels = run(stream([SECOND, SECOND, 2 * SECOND, SECOND], normal_frames(5)))
 
-    assert labels == [FIRST, FIRST + 1, FIRST + 4]
+    assert labels == [FIRST, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 4]
     assert problems(caplog) == [
         f"UNIX time (IN): {FIRST + 3} is a second frame in second {FIRST + 2}; ignored",
         f"missed PPS edge: a period of {2 * SECOND} samples; "
-        f"seconds {FIRST + 2} to {FIRST + 3} dropped",
+        f"split into seconds {FIRST + 2} and {FIRST + 3}",
     ]
+    assert [r.levelno for r in caplog.records
+            if r.getMessage().startswith("missed PPS edge")] == [logging.WARNING]
 
 
 def test_corrupt_frame_leaves_the_labels(run, caplog):
@@ -837,10 +841,29 @@ DROPS = {
                   {0: 0, 1: 1, 2: 2, 3: 3},
                   {0: 0, 1: 1, 3: 3},
                   [off_length(100_501, FIRST + 2)]),
-    "missed-edge": ([SECOND, 99_996, 2 * SECOND, 100_002],
-                    {0: 0, 1: 1, 2: 2, 3: 4},
-                    {0: 0, 1: 1, 3: 4},
-                    [missed_edge(2 * SECOND, FIRST + 2, FIRST + 3)]),
+    # Missed edges not split (ADR 0015 amendment 5): halves of 124 500 samples,
+    # or two edges missed.
+    "missed-edge-off-halves": ([SECOND, 99_996, 249_000, 100_002],
+                               {0: 0, 1: 1, 2: 2, 3: 4},
+                               {0: 0, 1: 1, 3: 4},
+                               [missed_edge(249_000, FIRST + 2, FIRST + 3)]),
+    "missed-two-edges": ([SECOND, 99_996, 3 * SECOND, 100_002],
+                         {0: 0, 1: 1, 2: 2, 3: 5},
+                         {0: 0, 1: 1, 3: 5},
+                         [missed_edge(3 * SECOND, FIRST + 2, FIRST + 4)]),
+    # The first half 99 499 samples, one past the bound.
+    "missed-edge-first-half-off": ([SECOND, 99_996, 198_999, 100_002],
+                                   {0: 0, 1: 1, 2: 2, 3: 4},
+                                   {0: 0, 1: 1, 3: 4},
+                                   [missed_edge(198_999, FIRST + 2, FIRST + 3)]),
+    # Halves of 100 500 samples, but 0.494 period ahead after a gap: the count
+    # moves by three, FIRST+3 to FIRST+6. FIRST+6 opens 5.504 s in: no frame
+    # can be on time and match it, so it is sent none.
+    "missed-edge-count-by-three": ([SECOND, 99_996, 149_400, 201_000, 100_002],
+                                   {0: 0, 1: 1, 2: 2, 3: 3},
+                                   {0: 0, 1: 1, 4: 6},
+                                   [off_length(149_400, FIRST + 2),
+                                    missed_edge(201_000, FIRST + 3, FIRST + 5)]),
     "pps-lost-for-seconds": ([SECOND, 99_996, LONG_GAP, 100_002],
                              {0: 0, 1: 1, 2: 2, 3: 12},
                              {0: 0, 1: 1, 3: 12},
@@ -854,10 +877,10 @@ DROPS = {
                              {0: 0, 1: 1, 2: 2},
                              {0: 0, 1: 1},
                              [off_length(99_499, FIRST + 2)]),
-    "missed-edge-at-the-end": ([SECOND, 99_996, 2 * SECOND],
-                               {0: 0, 1: 1, 2: 2},
-                               {0: 0, 1: 1},
-                               [missed_edge(2 * SECOND, FIRST + 2, FIRST + 3)]),
+    "missed-edge-off-halves-at-the-end": ([SECOND, 99_996, 201_001],
+                                          {0: 0, 1: 1, 2: 2},
+                                          {0: 0, 1: 1},
+                                          [missed_edge(201_001, FIRST + 2, FIRST + 3)]),
 }
 
 
@@ -1014,7 +1037,8 @@ def test_a_period_before_the_anchor_is_not_built(tmp_path, caplog, row_builds):
     assert row_builds == [SECOND] * 3
 
 
-@pytest.mark.parametrize("name", ["split-second", "missed-edge", "pps-lost-for-seconds"])
+@pytest.mark.parametrize("name", ["split-second", "missed-edge-off-halves", "missed-two-edges",
+                                  "missed-edge-count-by-three", "pps-lost-for-seconds"])
 def test_dropped_periods_rows_are_never_built_at_a_reduced_rate(tmp_path, caplog, row_builds,
                                                                  name):
     # The labels and ten rows of each written second, through the `run`-like
@@ -1027,6 +1051,211 @@ def test_dropped_periods_rows_are_never_built_at_a_reduced_rate(tmp_path, caplog
         label for label in written.values() for _ in range(RATE)]
     assert row_builds == [periods[index] for index in written]
     assert error_messages(caplog) == errors
+
+
+# ADR 0015 amendment 5: once anchored, a period over which the PPS count moves by
+# exactly two, its halves (n // 2 and n - n // 2 samples) each within 500 samples
+# of 100 000, is written as two seconds: its first n // 2 samples under its label
+# s, the others under s + 1, each half spread over its own second as any period
+# is (ADR 0026), the row builder asked once per half, never for the whole period.
+# The split is logged as a WARNING; the detector's `no pps after` ERROR inside
+# the long period stays.
+
+def split_warning(samples, first):
+    return (f"missed PPS edge: a period of {samples} samples; "
+            f"split into seconds {first} and {first + 1}")
+
+
+def missed_edge_warnings(caplog):
+    """(level, message) of each `missed PPS edge` record."""
+    return [(r.levelno, r.getMessage()) for r in caplog.records
+            if r.getMessage().startswith("missed PPS edge")]
+
+
+# name: (the stream's periods; {period index: the second of the frame sent
+# FRAME_DELAY samples after its opening edge, as an offset from FIRST}; {index of
+# a written period: (its label's offset from FIRST, the seconds it is written
+# as)}).
+MISSED_EDGE_SPLITS = {
+    "double": ([SECOND, 99_996, 200_000, 100_002],
+               {0: 0, 1: 1, 2: 2, 3: 4},
+               {0: (0, 1), 1: (1, 1), 2: (2, 2), 3: (4, 1)}),
+    # Halves of 100 000 and 100 001 samples: the first is the shorter.
+    "odd": ([SECOND, 99_996, 200_001, 100_002],
+            {0: 0, 1: 1, 2: 2, 3: 4},
+            {0: (0, 1), 1: (1, 1), 2: (2, 2), 3: (4, 1)}),
+    # The bounds: halves of 99 500 and of 100 500 samples.
+    "lower-bound": ([SECOND, 99_996, 199_000, 100_002],
+                    {0: 0, 1: 1, 2: 2, 3: 4},
+                    {0: (0, 1), 1: (1, 1), 2: (2, 2), 3: (4, 1)}),
+    "upper-bound": ([SECOND, 99_996, 201_000, 100_002],
+                    {0: 0, 1: 1, 2: 2, 3: 4},
+                    {0: (0, 1), 1: (1, 1), 2: (2, 2), 3: (4, 1)}),
+    # The anchor's own period: the anchor is kept.
+    "anchors-period": ([200_001, SECOND, 99_996],
+                       {0: 0, 1: 2, 2: 3},
+                       {0: (0, 2), 1: (2, 1), 2: (3, 1)}),
+    # Two splits in a row.
+    "two-in-a-row": ([SECOND, 200_000, 199_998, SECOND],
+                     {0: 0, 1: 1, 2: 3, 3: 5},
+                     {0: (0, 1), 1: (1, 2), 2: (3, 2), 3: (5, 1)}),
+    # The run's last period: the sentinel follows its closing edge.
+    "at-the-end": ([SECOND, 99_996, 199_501],
+                   {0: 0, 1: 1, 2: 2},
+                   {0: (0, 1), 1: (1, 1), 2: (2, 2)}),
+}
+
+
+def split_case(name):
+    periods, frame_at, written = MISSED_EDGE_SPLITS[name]
+    edges = edges_of(periods)
+    frames = [(edges[index] + FRAME_DELAY,
+               rs232_serialize(FIRST + value, data_bits=32, parity="even", stop_bits=1))
+              for index, value in frame_at.items()]
+    return periods, frames, {index: (FIRST + k, seconds) for index, (k, seconds) in written.items()}
+
+
+def split_seconds(periods, written):
+    """(label, first sample, samples) of each second written, in order, from the rule."""
+    edges = edges_of(periods)
+    seconds = []
+    for index, (label, count) in written.items():
+        n, edge = periods[index], edges[index]
+        if count == 1:
+            seconds.append((label, edge, n))
+        else:
+            seconds += [(label, edge, n // 2), (label + 1, edge + n // 2, n - n // 2)]
+    return seconds
+
+
+@pytest.mark.parametrize("rate", [FULL_RATE, 7, 1000])
+@pytest.mark.parametrize("name", list(MISSED_EDGE_SPLITS))
+def test_a_single_missed_edge_period_is_written_as_two_seconds(tmp_path, caplog, row_builds,
+                                                              name, rate):
+    # Each sample carries its own value: every written second is exactly the
+    # rule's lines from its own samples (each half's first row at .000000), so
+    # a midpoint one sample off moves a sample between the two seconds and
+    # fails; the seconds around the split are unchanged.
+    periods, frames, written = split_case(name)
+    out = run_collector(tmp_path, caplog, rate, valued_stream(periods, frames))
+
+    seconds = split_seconds(periods, written)
+    expected = []
+    for label, start, n in seconds:
+        expected += spread_lines(label, [sample_value(k) for k in range(start, start + n)], rate)
+    assert first_difference(out.read_text().split("\n"),
+                            [f"{line} " for line in expected] + [""]) is None
+    # A row per sample at the full rate, else R rows a second.
+    per_label = {}
+    for second, offset, _ in _rows(out):
+        per_label.setdefault(second, []).append(offset)
+    assert list(per_label) == [label for label, _, _ in seconds]
+    assert [len(offsets) for offsets in per_label.values()] == [
+        n if rate == FULL_RATE else rate for _, _, n in seconds]
+    assert row_builds == [n for _, _, n in seconds]
+    splits = [(periods[index], label) for index, (label, count) in written.items() if count == 2]
+    assert missed_edge_warnings(caplog) == [
+        (logging.WARNING, split_warning(n, label)) for n, label in splits]
+    assert error_messages(caplog) == []
+    assert "no pps after 100050 samples" in caplog.messages
+    assert UNANCHORED not in caplog.messages
+    assert_strictly_increasing(out)
+
+
+def test_a_split_periods_halves_hold_its_first_and_last_samples(tmp_path, caplog):
+    # Literal values for the 200 001-sample period opening at sample `edge`:
+    # FIRST+2 holds its samples 0 to 99 999 (100 000 rows on the 10 us grid),
+    # FIRST+3 its samples 100 000 to 200 000 (100 001 rows, the last at
+    # .999990, offsets from its own 100 001 samples).
+    periods = [SECOND, 99_996, 200_001, 100_002]
+    frames = frames_at_edges(periods, [FIRST, FIRST + 1, FIRST + 2, FIRST + 4])
+    out = run_collector(tmp_path, caplog, FULL_RATE, valued_stream(periods, frames))
+
+    edge = LEAD_IN + SECOND + 99_996
+    rows = _rows(out)
+    first = [(offset, current) for second, offset, current in rows if second == FIRST + 2]
+    second = [(offset, current) for second, offset, current in rows if second == FIRST + 3]
+    assert len(first) == 100_000
+    assert len(second) == 100_001
+    assert first_difference([offset for offset, _ in first], range(0, 1_000_000, 10)) is None
+    assert [offset for offset, _ in second][:3] == [0, 10, 20]
+    assert [offset for offset, _ in second][-2:] == [999_980, 999_990]
+    # 50 000 * 10**6 / 100 001 = 499 995.00005 us (its own N's, not the grid's).
+    assert spread_offset(50_000, 100_001) == 499_995
+    assert second[50_000][0] == 499_995
+    assert second[50_001][0] == 500_005
+    mA = [float(f"{sample_value(edge + k) / 1000:.4f}") for k in (0, 99_999, 100_000, 200_000)]
+    assert [first[0][1], first[-1][1], second[0][1], second[-1][1]] == mA
+    # The sample before the edge and the one after the period are other seconds'.
+    assert [current for s, _, current in rows if s == FIRST + 1][-1] == float(
+        f"{sample_value(edge - 1) / 1000:.4f}")
+    assert [current for s, _, current in rows if s == FIRST + 4][0] == float(
+        f"{sample_value(edge + 200_001) / 1000:.4f}")
+
+
+@pytest.mark.parametrize("rate", [FULL_RATE, 7])
+@pytest.mark.parametrize("inner", [100_000, 100_001], ids=["even", "odd"])
+def test_a_missed_edge_at_the_midpoint_writes_the_file_of_the_stream_with_it(tmp_path, caplog,
+                                                                             rate, inner):
+    # When the missing edge lay exactly n // 2 samples into the period, the
+    # split puts it back where it was: the file is byte for byte the one the
+    # same stream with that edge writes (its frames the same, the inner
+    # second's frame then confirming its own second).
+    with_edge = [SECOND, 99_996, 100_000, inner, 100_002]
+    without = [SECOND, 99_996, 100_000 + inner, 100_002]
+    values = [FIRST + k for k in range(5)]
+    frames = frames_at_edges(with_edge, values)
+    for directory in ("with", "without"):
+        (tmp_path / directory).mkdir()
+    reference = run_collector(tmp_path / "with", caplog, rate, valued_stream(with_edge, frames))
+    assert missed_edge_warnings(caplog) == []
+    caplog.clear()
+    split = run_collector(tmp_path / "without", caplog, rate, valued_stream(without, frames))
+
+    reference_lines = reference.read_text().split("\n")
+    # Five seconds written, then the file's final newline.
+    assert len(reference_lines) == (sum(with_edge) if rate == FULL_RATE else 5 * rate) + 1
+    assert first_difference(split.read_text().split("\n"), reference_lines) is None
+    assert missed_edge_warnings(caplog) == [(logging.WARNING,
+                                             split_warning(100_000 + inner, FIRST + 2))]
+    assert f"UNIX time (IN): {FIRST + 3} is a second frame in second {FIRST + 2}; ignored" \
+        in caplog.messages
+
+
+def test_a_split_period_holding_the_third_agreeing_frame_resyncs_after_it(run, caplog, tmp_path):
+    # The clock steps by 5 s at FIRST+2's edge: from there the frames are on
+    # time and 5 s ahead. FIRST+2 and FIRST+3 agree; the double period FIRST+4
+    # holds the third agreeing frame only (the inner second's is missing): it
+    # is written under FIRST+4 and FIRST+5, and the labels move by +5 from the
+    # next period on, as when it was dropped.
+    step_at = LEAD_IN + 2 * SECOND
+    periods = [SECOND] * 4 + [2 * SECOND] + [SECOND] * 2
+    frames = normal_frames(2) + [frame(FIRST + k, value=FIRST + k + 5) for k in (2, 3, 4, 6, 7)]
+    labels = run(stream(periods, frames, clock_steps=[(step_at, 5)]))
+
+    assert labels == [FIRST, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 4, FIRST + 5,
+                      FIRST + 11, FIRST + 12]
+    assert [m for m in caplog.messages if m.startswith("labels resynced")] == [
+        f"labels resynced by +5 s from second {FIRST + 11}: 3 consecutive on-time frames agree"]
+    assert missed_edge_warnings(caplog) == [(logging.WARNING,
+                                             split_warning(2 * SECOND, FIRST + 4))]
+    assert_strictly_increasing(tmp_path / "out.csv")
+
+
+def test_a_split_period_with_the_inner_seconds_frame_never_resyncs(run, caplog, tmp_path):
+    # The same run with the inner second's frame sent: a second frame in
+    # FIRST+4, which restarts the count; FIRST+6 and FIRST+7 agree, two only.
+    step_at = LEAD_IN + 2 * SECOND
+    periods = [SECOND] * 4 + [2 * SECOND] + [SECOND] * 2
+    frames = normal_frames(2) + [frame(FIRST + k, value=FIRST + k + 5) for k in range(2, 8)]
+    labels = run(stream(periods, frames, clock_steps=[(step_at, 5)]))
+
+    assert labels == [FIRST + k for k in range(8)]
+    assert not [m for m in caplog.messages if m.startswith("labels resynced")]
+    assert [m for m in problems(caplog) if " is a second frame " in m] == [
+        f"UNIX time (IN): {FIRST + 10} is a second frame in second {FIRST + 4}; ignored"]
+    assert missed_edge_warnings(caplog) == [(logging.WARNING,
+                                             split_warning(2 * SECOND, FIRST + 4))]
 
 
 # ADR 0026 amendment 2: a non-finite current sample (NaN, +inf, -inf) is written

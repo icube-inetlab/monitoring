@@ -21,7 +21,9 @@ TIMESTAMP_FRAME_BITS = 35
 # How far a PPS period may be off its nominal length and still be written as
 # one second, as a fraction of it (ADR 0015, amendment 4): 500 samples at
 # 100 kS/s, twice the worst PTP transient seen on the benches. A period further
-# off is a second split by a spurious edge, or a gap, and its rows are dropped.
+# off is a second split by a spurious edge, or a gap, and its rows are dropped,
+# unless it spans a single missed edge and each of its halves is within this
+# tolerance: it is then written as two seconds (amendment 5).
 PERIOD_TOLERANCE = 0.005
 
 
@@ -170,19 +172,25 @@ class SecondLabeller:
     label is the reference label plus ``round(n / nominal_period)``, ``n`` being
     the samples from the reference period's opening edge to this period's
     opening edge. A frameless period is labelled like any other; a period of two
-    or more nominal ones (a missed PPS edge) moves the label as far, and its rows
-    are dropped. So are the rows of any other period off the nominal length by
-    more than :data:`PERIOD_TOLERANCE` (a second split by a spurious edge), whose
-    samples still count toward the later labels; such a period counts toward no
-    resync, and in the anchor's own period it drops the anchor (the next on-time
-    frame anchors the series again). After the anchor each frame is
-    judged against its period's label; ``resync_after`` consecutive periods whose
+    or more nominal ones (a missed PPS edge) moves the label as far. When the
+    count moves by exactly two and the halves of the period's own ``p``
+    samples, ``p // 2`` and ``p - p // 2``, are each within
+    :data:`PERIOD_TOLERANCE` of the nominal length (a single missed edge), the
+    period is written as two seconds, the first half under its label and the
+    second under the next one (ADR 0015, amendment 5); the rows of any other
+    such period are dropped. So are the rows of any other period off the
+    nominal length by more than :data:`PERIOD_TOLERANCE` (a second split by a
+    spurious edge), whose samples still count toward the later labels; such a
+    period counts toward no resync, and in the anchor's own period it drops the
+    anchor (the next on-time frame anchors the series again). After the anchor
+    each frame is judged against its period's label; ``resync_after`` consecutive periods whose
     single frame is on time and off by one same offset move the labels by that
     offset from the next period.
 
     The collector calls :meth:`frame` for each decoded frame and
     :meth:`close_period` at each PPS edge, which returns the label to write the
-    closing period's rows under, or None to write nothing.
+    closing period's rows under, or None to write nothing; on a label,
+    :attr:`closed_seconds` says how many seconds the period is written as.
     """
 
     def __init__(self, nominal_period: int = 100_000, resync_after: int = 3) -> None:
@@ -208,6 +216,10 @@ class SecondLabeller:
         # The resync candidate: its offset and how many consecutive periods agree.
         self.offset = 0
         self.agreeing = 0
+        # The seconds the last closed period is written as: 2 when it is split
+        # at a single missed edge, else 1; meaningful only when close_period
+        # returned a label.
+        self.closed_seconds = 1
 
     def frame(self, value: int | None, read_time: float) -> None:
         """Judge one decoded frame; ``value`` is None when it did not deserialize."""
@@ -256,8 +268,13 @@ class SecondLabeller:
             self.pending_label = value + 1
 
     def close_period(self, period_samples: int) -> int | None:
-        """Close the current period at a PPS edge; return the label to write it under."""
+        """Close the current period at a PPS edge; return the label to write it under.
+
+        On a label, :attr:`closed_seconds` is 2 when the period is to be written
+        as two seconds (a single missed edge), from that label on; else 1.
+        """
         self.edges += 1
+        self.closed_seconds = 1
         label = self.label
         if label is None:
             if self.pending_label is not None:
@@ -274,6 +291,15 @@ class SecondLabeller:
         self.since_reference += period_samples
         next_label = self.reference_label + round(self.since_reference / self.nominal_period)
         missed = next_label - label >= 2
+        # A single missed edge (amendment 5): two seconds whose halves each hold
+        # about one second's samples. The rate is taken as constant over both,
+        # so the inner second starts at the midpoint.
+        first_half = period_samples // 2
+        split = (next_label - label == 2
+                 and round(period_samples / self.nominal_period) == 2
+                 and abs(first_half - self.nominal_period) <= self.max_period_error
+                 and abs(period_samples - first_half - self.nominal_period)
+                 <= self.max_period_error)
         # A second split by a spurious edge (each part would be spread over a
         # whole second, one label written twice), or a gap short of two
         # periods: not one second's rows.
@@ -298,8 +324,12 @@ class SecondLabeller:
             self.agreeing = 0
         else:
             self._count_for_resync(label)
-        written: int | None = None if missed or off_length else label
-        if missed:
+        written: int | None = None if (missed and not split) or off_length else label
+        if split:
+            self.closed_seconds = 2
+            logger.warning(f"missed PPS edge: a period of {period_samples} samples; "
+                           f"split into seconds {label} and {label + 1}")
+        elif missed:
             logger.error(f"missed PPS edge: a period of {period_samples} samples; "
                          f"seconds {label} to {next_label - 1} dropped")
         if self.agreeing == self.resync_after:
