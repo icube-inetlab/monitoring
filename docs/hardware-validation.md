@@ -388,7 +388,8 @@ drift`):
   second; the labels stay), `missed PPS edge` (a warning when the count
   advances by exactly two and each half is within 500 samples of 100 000:
   the period split into two seconds; an error for any other advance of two
-  or more: its rows dropped; ADR 0015 amendment 5),
+  or more: its rows dropped; ADR 0015 amendment 5; a period within 500
+  samples of 100 000 is never one, amendment 6),
   `PPS period off its length` (a period more than 500 samples off 100 000,
   its rows dropped: a spurious PPS edge, a gap or a PTP step; ADR 0015
   amendment 4) or `the anchor's period is off its length`, `labels resynced`

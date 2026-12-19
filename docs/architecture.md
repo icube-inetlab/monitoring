@@ -161,17 +161,21 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
   (ADR 0015). A frame is *on time* when the chunk that completed it was read
   during the second it carries (`int(t) == value`); the first on-time frame
   anchors the series (a frame before the first PPS edge anchors the period that
-  edge opens, and the partial period before it is not written). Every later
-  period gets the reference label plus `round(n / 100 000)`, `n` being the
-  samples since the reference edge, so a frameless period keeps its own second;
-  a period of two or more nominal ones (a missed edge) is dropped with an error,
-  unless the count moves by exactly two and each half of the period's `p`
-  samples (`p // 2`, `p - p // 2`) is within 0.5 % of 100 000: that single
-  missed edge is written as two
-  seconds split at the midpoint, with a warning (ADR 0015 amendment 5). Any
-  other period more than 0.5 % off 100 000 samples is dropped too (a second
-  split by a spurious edge, ADR 0015 amendment 4); its samples still count, it
-  counts toward no resync, and in the anchor's own period it drops the anchor.
+  edge opens, and the partial period before it is not written). A period
+  within 0.5 % of 100 000 samples is written as one second and moves the label
+  by one, so a frameless period keeps its own second. The samples of any other
+  period add to a count from the reference edge, and the next period's label
+  is the reference label plus that count in whole periods, a half-way count
+  rounded up: a period over which it moves by two or more (a missed edge) is
+  dropped with an error, unless it moves by exactly two and each half of the
+  period's `p` samples (`p // 2`, `p - p // 2`) is within 0.5 % of 100 000:
+  that single missed edge is written as two seconds split at the midpoint,
+  with a warning (ADR 0015 amendment 5). Any other period more than 0.5 % off
+  100 000 samples is dropped too (a second split by a spurious edge, ADR 0015
+  amendment 4); its samples still count, it counts toward no resync, and in
+  the anchor's own period it drops the anchor. The closing edge of each period
+  written becomes the reference edge, so neither the PPK2's rate offset nor a
+  gap's remainder adds up over a long run (ADR 0015 amendment 6).
   Each frame is judged against its period's label: confirmed (`UNIX time (IN)`),
   late, a second frame, or a mismatch (an error; the labels stay); three
   consecutive periods whose single frame is on time and off by one same offset
