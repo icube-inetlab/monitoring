@@ -751,6 +751,12 @@ Formats and limits:
   briefly in ampere-meter mode); the first PPS/PTP run, 8 s later, saw no PPS
   edge on either node and ended with `no PPS edge on D0 for 10 s` (collector
   exit code 2), PTP steady; the next runs, 17 s later, had every edge.
+  On 2026-12-19, after about 6 h idle, the first PPS/PTP runs failed on both
+  nodes again: `custom-23` saw no PPS edge on D0 for 10 s (collector exit
+  code 2); `custom-22` saw its PPS edges, but its frames either failed to
+  deserialize or decoded to values far from the clock (their low bits all
+  ones), so none anchored, and it ended with `no on-time Unix time on D1 for
+  10 s` (collector exit code 3). The next runs, 5 s later, were clean.
   Plan a throw-away first run after an idle PPK2, and rerun once before
   suspecting the code.
 - **PTP transients.** A PTP step (ptp4l rms in milliseconds) shifts PPS
