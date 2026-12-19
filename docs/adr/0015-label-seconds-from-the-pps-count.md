@@ -425,3 +425,29 @@ through `SecondLabeller` as it was and as amended. As it was, `cm5`'s false
 edge, its three mismatches and its resync come back line for line; as
 amended, `cm5` gets 86 399 contiguous seconds and no fault, and `custom-22`
 (its three real missed edges split) and `custom-23` are unchanged.
+
+Bench (2026-12-19, `custom-22` and `custom-23`, CM4, PPK2 in ampere-meter
+mode, host PTP units), run from a checkout of the change beside the idle
+service:
+
+- Eight modules (`test_data_collector`, `test_decoders`, `test_golden_master`,
+  `test_noptp`, `test_picoscope_pipeline`, `test_pps_collector`,
+  `test_pps_ptp`, `test_pps_split_replay`): 822 passed, 6 skipped on each
+  node; device tier, ampere-safe: 5 passed, 2 skipped; `--check` names each
+  PPK2; `--no-pps-ptp -s 1000`: rows 1 ms apart.
+- PPS/PTP, 30 s at full rate and 20 s at `-s 100` and `-s 1000` on each node:
+  contiguous, strictly increasing seconds (29 at full rate, 19 at the reduced
+  rates), PPS periods of 99 997 to 100 005 samples, every second's rows as
+  ADR 0026 gives them (one per sample at full rate, the last at `.999990`;
+  exactly `-s` at the reduced rates). No `missed PPS edge`, and no fault but
+  the startup one (`unable to find first unix time`). The throw-away first
+  PPS/PTP run on each node, after about 6 h with its PPK2 idle, ended without
+  writing a row, as the idle-PPK2 pitfall of docs/hardware-validation.md
+  describes (`custom-23`: no PPS edge on D0 for 10 s; `custom-22`: no
+  on-time Unix time on D1 for 10 s).
+- These short runs cannot show the fault: the old count takes about 9 h on
+  `cm5`, and about 29 h on `custom-22`, to move. The replay above
+  and the tests cover it (periods averaging 100 000 + d samples for d =
+  +1.55, -1.2 and +-400, past the old count's move; a dropped period's
+  remainder; half-way counts, and counts either side of half a period for an
+  odd nominal period).
