@@ -165,8 +165,12 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
   period gets the reference label plus `round(n / 100 000)`, `n` being the
   samples since the reference edge, so a frameless period keeps its own second;
   a period of two or more nominal ones (a missed edge) is dropped with an error,
-  and so is any other period more than 0.5 % off 100 000 samples (a second split
-  by a spurious edge, ADR 0015 amendment 4), whose samples still count; it
+  unless the count moves by exactly two and each half of the period's `p`
+  samples (`p // 2`, `p - p // 2`) is within 0.5 % of 100 000: that single
+  missed edge is written as two
+  seconds split at the midpoint, with a warning (ADR 0015 amendment 5). Any
+  other period more than 0.5 % off 100 000 samples is dropped too (a second
+  split by a spurious edge, ADR 0015 amendment 4); its samples still count, it
   counts toward no resync, and in the anchor's own period it drops the anchor.
   Each frame is judged against its period's label: confirmed (`UNIX time (IN)`),
   late, a second frame, or a mismatch (an error; the labels stay); three
@@ -583,7 +587,8 @@ resolution is one sample, 10 us, for both drivers.
   period: 99 996 to 100 004 on the PPK2 benches, 99 997 to 100 003 on the
   PicoScope's. A period more than 500 samples off 100 000 is not written
   (ADR 0015, amendment 4); the other part of a split second may still be,
-  under its label.
+  under its label. A period spanning a single missed edge is the exception:
+  it is written as two seconds, each holding half its samples (amendment 5).
 - **Start.** Nothing is written before the anchor: the partial
   second before the first PPS edge is dropped, and a frame that is not on
   time (late, corrupt, a previous run's leftover) never anchors. The rows of

@@ -124,7 +124,10 @@ A records driver's rich lines end with `"\n"` everywhere.
   amendment 1). Each second is written as one block once
   the next PPS edge has arrived. A second whose PPS period is more than 0.5 %
   off 100 000 samples (a spurious PPS edge, a gap) is not written, with an
-  error; the other part of a split second may still be, under its label.
+  error; the other part of a split second may still be, under its label. A
+  period spanning a single missed PPS edge is written as two seconds, split
+  at its midpoint, with a warning, once its closing edge arrives (ADR 0015,
+  amendment 5).
 - **`--no-pps-ptp` mode.** No PPS or D1 is needed: the timeline starts at the
   system time of the first read and advances 10 us per sample, the first 0.5 s
   of samples skipped; `-s` averages consecutive samples into each row (ADR

@@ -394,7 +394,10 @@ cannot be computed until the second's actual sample count is known
 for about a second and then delivers the whole second at once.
 
 The cadence is **independent of the requested rate**: it is one block per
-second at 1000 S/s and at 100000 S/s alike, only the block size changes.
+second at 1000 S/s and at 100000 S/s alike, only the block size changes. After
+a single missed PPS edge, written as two seconds (ADR 0015, amendment 5), the
+closing edge brings both seconds' blocks at once, after about two seconds of
+silence.
 
 `--no-pps-ptp` mode does not behave this way; it writes on every queue chunk,
 i.e. every few milliseconds. A consumer that needs a steady trickle more than it

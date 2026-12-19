@@ -343,9 +343,10 @@ The same checks serve V1 and V2, with `run.csv` the output (`-f`) and `run.log`
 the stderr of a `-V` run:
 
 ```sh
-# Rows per second: each written PPS period gives N rows at full rate (99 500
-# to 100 500), else min(-s, N); uniq -c adds up two periods written under one
-# label (as after a resync by -1)
+# Rows per second: each written second gives N rows at full rate (99 500
+# to 100 500), else min(-s, N), N being its PPS period or, for a period split
+# at a single missed edge, its half; uniq -c adds up two periods written under
+# one label (as after a resync by -1)
 cut -d. -f1 run.csv | uniq -c
 # Contiguous seconds: prints nothing when there is no gap
 cut -d. -f1 run.csv | uniq | awk 'NR > 1 && $1 != p + 1 {print "gap after", p} {p = $1}'
@@ -384,7 +385,10 @@ drift`):
 - No `no Unix time frame` (a frameless period: the sender skipped a second;
   its rows still carry their own second), `late in second`, `second frame in
   second`, `does not match` or `labels kept` (a frame that disagrees with its
-  second; the labels stay), `missed PPS edge` (a period's rows dropped),
+  second; the labels stay), `missed PPS edge` (a warning when the count
+  advances by exactly two and each half is within 500 samples of 100 000:
+  the period split into two seconds; an error for any other advance of two
+  or more: its rows dropped; ADR 0015 amendment 5),
   `PPS period off its length` (a period more than 500 samples off 100 000,
   its rows dropped: a spurious PPS edge, a gap or a PTP step; ADR 0015
   amendment 4) or `the anchor's period is off its length`, `labels resynced`
@@ -397,7 +401,8 @@ drift`):
   second that holds more than `-s` samples; for an `-s` that divides
   1 000 000, row i at `i * 1 000 000 / -s` us or up to 10 us before it. **At full rate a second holds one row per sample of its
   PPS period** (ADR 0026, which supersedes A8's "at most 100 000"): the rows
-  per whole second are the `PPS period` values of the log, sample j of N at
+  per whole second are the `PPS period` values of the log (for a period
+  split at a single missed edge, `n // 2` and `n - n // 2`), sample j of N at
   `j * 1 000 000 / N` us rounded half up. A second of 99 998 samples gives 99 998 rows,
   one of 100 003 gives 100 003, both ending at `.999990`; the offsets leave the
   10 us grid unless the period holds exactly 100 000 samples.
@@ -750,7 +755,9 @@ Formats and limits:
 - **PTP transients.** A PTP step (ptp4l rms in milliseconds) shifts PPS
   periods by hundreds of samples and can make the host's Unix time skip a
   second. A period more than 500 samples off 100 000 is dropped (`PPS period
-  off its length`, ADR 0015 amendment 4; `missed PPS edge` for a double one).
+  off its length`, ADR 0015 amendment 4; `missed PPS edge` when the count
+  advances by two or more, split into two seconds when it advances by exactly
+  two and each half is within 500 samples of 100 000, amendment 5).
   Check ptp4l's log around it and rerun.
 - **A skipped Unix second.** Up to `4b2c974`, in a `verbose` run, the
   timestamp sender wrote a log line to the service log between reading the
