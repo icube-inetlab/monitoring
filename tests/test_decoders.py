@@ -8,6 +8,7 @@ is driven by its two calls, as the collector makes them.
 """
 
 import logging
+import random
 
 import pytest
 
@@ -949,3 +950,539 @@ class TestPeriodOffItsLength:
             assert labeller.close_period(n) is None
         assert self.errors(caplog) == []
         assert labeller.close_period(100_000) == self.T + 1
+
+
+def _drift_periods(count, d_hundredths):
+    """`count` whole periods averaging 100 000 + d_hundredths / 100 samples.
+
+    Period k closes at sample floor((k + 1) (100 000 + d)) of the run, as a PPK2
+    whose crystal is off its nominal rate counts them between PPS edges: their
+    sum never strays a sample from that many periods of 100 000 + d.
+    """
+    return [100_000 + ((k + 1) * d_hundredths) // 100 - (k * d_hundredths) // 100
+            for k in range(count)]
+
+
+class TestLabelsCountFromTheLastWrittenPeriod:
+    """Labels count from the closing edge of the last period written (ADR 0015 amendment 6).
+
+    Counting `round(n / 100 000)` over every sample since the anchor, periods of
+    100 000 + d samples moved the rounding by a whole second after about
+    50 000 / |d| of them (a false missed edge for d > 0, one label twice for
+    d < 0), and a gap's remainder brought that flip sooner. Each period written
+    (as one second or two) now closes on the reference edge; periods not
+    written keep adding up from it, so amendment 4's sums and a gap's rounded
+    advance are unchanged. Only the anchor's own period (the first after an
+    anchor, by either path) drops the anchor. No log line is added.
+    """
+
+    T = 1_800_000_000
+    UNANCHORED = "the anchor's period is off its length: waiting for another on-time Unix time frame"
+    # (d in hundredths of a sample, periods): more periods than the old count's
+    # flip needed, about 50 000 / |d| (32 258 at +1.55, 41 667 at -1.2, 125 at
+    # +-400, the widest offset still within 500 samples).
+    DRIFTS = {"+1.55": (155, 34_000), "-1.2": (-120, 45_000),
+              "+400": (40_000, 300), "-400": (-40_000, 300)}
+    # Runs written before a fault, as (d, periods): none, then long drifts.
+    PREFIXES = {"no-drift": (0, 3), "+1.55": (155, 34_000), "-1.2": (-120, 45_000),
+                "+400": (40_000, 300)}
+
+    @staticmethod
+    def close(labeller, n, frame=None):
+        """Feed the on-time frame of second `frame` (None: frameless) and close n samples."""
+        if frame is not None:
+            labeller.frame(frame, frame + 0.32)
+        return labeller.close_period(n)
+
+    @staticmethod
+    def faults(caplog, level=logging.WARNING):
+        return [r.getMessage() for r in caplog.records if r.levelno >= level]
+
+    @staticmethod
+    def off(n, second):
+        return f"PPS period off its length: {n} samples, not 100000 +- 500; second {second} dropped"
+
+    def anchored(self):
+        """A labeller anchored on second T (its frame fed), its first edge passed."""
+        labeller = SecondLabeller()
+        assert labeller.close_period(40_000) is None
+        labeller.frame(self.T, self.T + 0.32)
+        return labeller
+
+    def drifted(self, d, count, frames=True):
+        """Anchored on T, then `count` periods of 100 000 + d / 100: T to T + count - 1 written."""
+        labeller = self.anchored()
+        labels = [self.close(labeller, n, self.T + k if frames and k else None)
+                  for k, n in enumerate(_drift_periods(count, d))]
+        assert labels == list(range(self.T, self.T + count))
+        return labeller
+
+    def test_the_drift_fixture_spreads_the_offset(self):
+        assert sorted(set(_drift_periods(34_000, 155))) == [100_001, 100_002]
+        assert sum(_drift_periods(34_000, 155)) == 34_000 * 100_000 + 52_700
+        assert sorted(set(_drift_periods(45_000, -120))) == [99_998, 99_999]
+        assert sum(_drift_periods(45_000, -120)) == 45_000 * 100_000 - 54_000
+        assert _drift_periods(3, 40_000) == [100_400] * 3
+        assert _drift_periods(3, 0) == [100_000] * 3
+
+    @pytest.mark.parametrize(("d", "count"), list(DRIFTS.values()), ids=list(DRIFTS))
+    def test_a_rate_off_its_nominal_value_writes_every_period(self, caplog, d, count):
+        # Every period on time, each within the bound: each written under the
+        # next second, one second each, and nothing to report.
+        labeller = self.anchored()
+        labels = []
+        seconds = []
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            for k, n in enumerate(_drift_periods(count, d)):
+                labels.append(self.close(labeller, n, self.T + k if k else None))
+                seconds.append(labeller.closed_seconds)
+            assert self.close(labeller, 100_000, self.T + count) == self.T + count
+        assert labels == list(range(self.T, self.T + count))
+        assert set(seconds) == {1}
+        assert self.faults(caplog) == []
+
+    @pytest.mark.parametrize(("d", "count"), list(DRIFTS.values()), ids=list(DRIFTS))
+    def test_frameless_periods_off_rate_still_advance_one_each(self, caplog, d, count):
+        # D1 dead after the anchor: the labels come from the count alone, and
+        # each period only warns that it has no frame.
+        labeller = self.anchored()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            labels = [labeller.close_period(n) for n in _drift_periods(count, d)]
+        assert labels == list(range(self.T, self.T + count))
+        assert self.faults(caplog) == [f"second {self.T + k}: no Unix time frame"
+                                       for k in range(1, count)]
+
+    # A gap after T and T+1 are written, in second T+2 (dropped, not the
+    # anchor's period), leaving 0.49 period ahead (149 000) or behind (51 000);
+    # then periods drifting the same way, for longer than the old count needed
+    # to flip (about 500 periods at 2 samples, 645 at 1.55).
+    @pytest.mark.parametrize(("gap", "d", "count"), [
+        (149_000, 200, 1_000), (149_000, 155, 1_000), (51_000, -200, 1_000),
+        (149_000, 40_000, 300)])
+    def test_a_gap_remainder_does_not_add_up(self, caplog, gap, d, count):
+        labeller = self.anchored()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            assert self.close(labeller, 100_000) == self.T
+            assert self.close(labeller, 100_000, self.T + 1) == self.T + 1
+            assert self.close(labeller, gap, self.T + 2) is None
+            # Both gaps round to one second: the next period is T+3.
+            labels = [self.close(labeller, n, self.T + 3 + k)
+                      for k, n in enumerate(_drift_periods(count, d))]
+        assert labels == list(range(self.T + 3, self.T + 3 + count))
+        assert self.faults(caplog) == [self.off(gap, self.T + 2)]
+
+    # A second L split by a spurious edge, after a written run: (parts with the
+    # second whose on-time frame each holds, offsets from L of the labels
+    # returned, the lines logged with offsets from L). P is a period of the
+    # run's own length. Mid-period, both parts are dropped and L+1 is next;
+    # within 400 samples of a real edge, only the short part is dropped.
+    A4_TAILS = {
+        "30k+70k": ([(30_000, None), (-30_000, 0)], [None, None, 1, 2],
+                    [("noframe", 0), ("off", 30_000, 0), ("off", -30_000, 0)]),
+        "70k+30k": ([(-30_000, 0), (30_000, None)], [None, None, 1, 2],
+                    [("off", -30_000, 0), ("noframe", 1), ("off", 30_000, 1)]),
+        "400-before-edge": ([(-400, 0), (400, None)], [0, None, 1, 2],
+                            [("noframe", 1), ("off", 400, 1)]),
+        "400-after-edge": ([(400, None), (-400, 0)], [None, 0, 1, 2],
+                           [("noframe", 0), ("off", 400, 0)]),
+    }
+
+    @pytest.mark.parametrize("tail", list(A4_TAILS.values()), ids=list(A4_TAILS))
+    @pytest.mark.parametrize(("d", "count"), list(PREFIXES.values()), ids=list(PREFIXES))
+    def test_a_split_second_after_a_long_drift_is_judged_as_without_it(
+            self, caplog, d, count, tail):
+        parts, expected, lines = tail
+        labeller = self.drifted(d, count)
+        second = self.T + count
+        p = round(100_000 + d / 100)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            # A negative part is the rest of P after the other part.
+            labels = [self.close(labeller, n if n > 0 else p + n,
+                                 None if f is None else second + f) for n, f in parts]
+            labels += [self.close(labeller, p, second + 1), self.close(labeller, p, second + 2)]
+        assert labels == [None if e is None else second + e for e in expected]
+        assert self.faults(caplog) == [
+            f"second {second + line[1]}: no Unix time frame" if line[0] == "noframe"
+            else self.off(line[1] if line[1] > 0 else p + line[1], second + line[2])
+            for line in lines]
+
+    @pytest.mark.parametrize(("d", "count"), list(PREFIXES.values()), ids=list(PREFIXES))
+    def test_a_single_missed_edge_after_a_long_drift_is_split(self, caplog, d, count):
+        # A period of two drifting ones: split into L and L+1, then the labels go
+        # on one a period, also for 300 more drifting periods (at +400 the
+        # split leaves 800 samples ahead: the old count would flip after 123).
+        labeller = self.drifted(d, count)
+        second = self.T + count
+        double = round(2 * (100_000 + d / 100))
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            assert self.close(labeller, double, second) == second
+            assert labeller.closed_seconds == 2
+            labels = []
+            for k, n in enumerate(_drift_periods(300, d)):
+                labels.append(self.close(labeller, n, second + 2 + k))
+                assert labeller.closed_seconds == 1
+        assert labels == list(range(second + 2, second + 302))
+        assert self.faults(caplog) == [
+            f"missed PPS edge: a period of {double} samples; "
+            f"split into seconds {second} and {second + 1}"]
+
+    # A split period whose halves are 500 samples long (201 000) or short
+    # (199 000) each, then a gap in the next second: counted from the split's
+    # closing edge, the gap rounds to one second (1.494, 0.506 periods), is off
+    # its length, and T+4 is next. Counted from before the split (3.504, 2.496
+    # periods) it would read as a missed edge, or keep the label.
+    @pytest.mark.parametrize(("split", "gap"), [(201_000, 149_400), (199_000, 50_600)])
+    def test_a_split_period_closes_on_the_reference_edge(self, caplog, split, gap):
+        labeller = self.anchored()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            assert self.close(labeller, 100_000) == self.T
+            assert self.close(labeller, split, self.T + 1) == self.T + 1
+            assert labeller.closed_seconds == 2
+            assert self.close(labeller, gap, self.T + 3) is None
+            assert self.close(labeller, 100_000, self.T + 4) == self.T + 4
+            assert self.close(labeller, 100_000, self.T + 5) == self.T + 5
+        assert self.faults(caplog) == [
+            f"missed PPS edge: a period of {split} samples; "
+            f"split into seconds {self.T + 1} and {self.T + 2}",
+            self.off(gap, self.T + 3)]
+
+    def run(self, steps):
+        """Feed `steps` (an int: close that many samples; a pair: a frame and its
+        read time) to a fresh labeller; return the labels written, a split's
+        second label included."""
+        labeller = SecondLabeller()
+        written = []
+        for step in steps:
+            if isinstance(step, tuple):
+                labeller.frame(*step)
+                continue
+            label = labeller.close_period(step)
+            if label is not None:
+                written += [label + k for k in range(labeller.closed_seconds)]
+        return written
+
+    def test_a_written_period_after_a_half_way_remainder_moves_by_its_own_second(self, caplog):
+        # A 50 000-sample period after T: half a period from T's closing edge,
+        # rounded up, so T+2 is next. The 100 001-sample period after it is one
+        # second (T+2), not a missed edge.
+        t = self.T
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            written = self.run([40_000, (t, t + 0.32), 100_000, (t + 1, t + 1.32), 50_000,
+                                (t + 2, t + 2.32), 100_001])
+        assert written == [t, t + 2]
+        assert self.faults(caplog) == [self.off(50_000, t + 1)]
+
+    def test_a_written_period_never_repeats_a_label(self, caplog):
+        # 100 002 written as T; 50 001 dropped, T+2 next (0.50001 period from
+        # T's closing edge); 99 998 is T+2's own second, then T+3: no label
+        # twice whatever the 99 998 leaves of the count.
+        t = self.T
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            written = self.run([40_000, (t, t + 0.32), 100_002, (t + 1, t + 1.32), 50_001,
+                                (t + 2, t + 2.32), 99_998, (t + 3, t + 3.32), 100_000])
+        assert written == [t, t + 2, t + 3]
+        assert self.faults(caplog) == [self.off(50_001, t + 1)]
+
+    # A remainder just under or over half a period, from T's closing edge: the
+    # next label is T+1 (49 999 rounds down) or T+2 (50 000 and 50 001 up), and
+    # a period within the bound after it is that label's own second.
+    @pytest.mark.parametrize(("remainder", "first"), [(49_999, 1), (50_000, 2), (50_001, 2)])
+    def test_a_half_way_remainder_rounds_up(self, caplog, remainder, first):
+        t = self.T
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            written = self.run([40_000, (t, t + 0.32), 100_000, (t + 1, t + 1.32), remainder,
+                                (t + first, t + first + 0.32), 100_000,
+                                (t + first + 1, t + first + 1.32), 100_000])
+        assert written == [t, t + first, t + first + 1]
+        assert self.faults(caplog) == [self.off(remainder, t + 1)]
+
+    # A period at the bound (100 500, 99 500) after a dropped one, counted from
+    # T's closing edge (label T+1): 149 960 leaves 1.4996 periods (T+2 next),
+    # where 100 500 would take the count to 2.5046 (T+4, a missed edge); 50 000
+    # leaves half a period (T+2, rounded up), where 99 500 would keep the count
+    # at 1.495 (T+2 again). Within the bound, each is T+2's own second and T+3
+    # is next.
+    @pytest.mark.parametrize(("gap", "n"), [(149_960, 100_500), (50_000, 99_500)])
+    def test_a_period_at_the_bound_moves_by_one_where_the_count_would_not(
+            self, caplog, gap, n):
+        t = self.T
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            written = self.run([40_000, (t, t + 0.32), 100_000, (t + 1, t + 1.32), gap,
+                                (t + 2, t + 2.32), n, (t + 3, t + 3.32), 100_000,
+                                (t + 4, t + 4.32), 100_000])
+        assert written == [t, t + 2, t + 3, t + 4]
+        assert self.faults(caplog) == [self.off(gap, t + 1)]
+
+    # An odd nominal period (1 001 samples, bound 5) has no half-way count: a
+    # period dropped after T, counted from T's closing edge (label T+1), of 500
+    # or 1 501 samples (0.4995, 1.4995 periods) rounds down, of 501 (0.5005) up;
+    # 1 502 (1.5005) moves the count by two, halves of 751: a missed edge.
+    @pytest.mark.parametrize(("n", "advance", "fault"), [
+        (500, 0, "PPS period off its length: 500 samples, not 1001 +- 5; second {s} dropped"),
+        (501, 1, "PPS period off its length: 501 samples, not 1001 +- 5; second {s} dropped"),
+        (1_501, 1, "PPS period off its length: 1501 samples, not 1001 +- 5; second {s} dropped"),
+        (1_502, 2, "missed PPS edge: a period of 1502 samples; seconds {s} to {e} dropped")])
+    def test_an_odd_nominal_period_rounds_the_count_to_the_nearest_whole(
+            self, caplog, n, advance, fault):
+        labeller = SecondLabeller(nominal_period=1_001)
+        assert labeller.close_period(400) is None
+        labeller.frame(self.T, self.T + 0.32)
+        nxt = self.T + 1 + advance
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            assert self.close(labeller, 1_001) == self.T
+            assert self.close(labeller, n, self.T + 1) is None
+            assert labeller.label == nxt
+            assert self.close(labeller, 1_001, nxt) == nxt
+            assert self.close(labeller, 1_001, nxt + 1) == nxt + 1
+        assert self.faults(caplog) == [fault.format(s=self.T + 1, e=self.T + 2)]
+
+    def test_written_labels_strictly_increase_over_mixed_periods(self):
+        # No frame after the anchor (so no resync): over long pseudo-random runs
+        # of periods within the bound, off it, splits and multi-second gaps, the
+        # labels written (a split as its two seconds) strictly increase, and
+        # each written period moves the next label by its own seconds.
+        lengths = [99_500, 100_500, 100_000, 99_996, 100_004, 49_999, 50_000, 50_001,
+                   30_000, 70_000, 400, 99_499, 100_501, 149_400, 150_000, 199_000,
+                   200_000, 201_000, 198_999, 201_001, 249_000, 300_000, 350_000]
+        for seed in range(20):
+            rng = random.Random(seed)
+            labeller = self.anchored()
+            written = [labeller.close_period(100_000)]    # the anchor's own period: kept
+            assert written == [self.T]
+            for _ in range(2_000):
+                before = labeller.label
+                label = labeller.close_period(rng.choice(lengths))
+                assert labeller.label is not None
+                if label is not None:
+                    assert label == before
+                    assert labeller.label == before + labeller.closed_seconds
+                    written += [label + k for k in range(labeller.closed_seconds)]
+            assert all(b > a for a, b in zip(written, written[1:])), seed
+            assert len(written) > 500, seed
+
+    @pytest.mark.parametrize(("d", "count"), list(PREFIXES.values()), ids=list(PREFIXES))
+    def test_a_triple_period_after_a_long_drift_is_dropped(self, caplog, d, count):
+        labeller = self.drifted(d, count)
+        second = self.T + count
+        triple = round(3 * (100_000 + d / 100))
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            assert self.close(labeller, triple, second) is None
+            labels = [self.close(labeller, n, second + 3 + k)
+                      for k, n in enumerate(_drift_periods(300, d))]
+        assert labels == list(range(second + 3, second + 303))
+        assert self.faults(caplog) == [
+            f"missed PPS edge: a period of {triple} samples; "
+            f"seconds {second} to {second + 2} dropped"]
+
+    def history(self, name):
+        """A labeller whose last period was not its anchor's own, and its current label."""
+        if name == "pre-edge-anchor-then-written":
+            labeller = SecondLabeller()
+            labeller.frame(self.T, self.T + 0.4)
+            assert labeller.close_period(60_000) is None
+            assert self.close(labeller, 100_000, self.T + 1) == self.T + 1
+            return labeller, self.T + 2
+        labeller = self.anchored()
+        if name == "after-100-written":
+            for k in range(100):
+                assert self.close(labeller, 100_000, self.T + k if k else None) == self.T + k
+            return labeller, self.T + 100
+        if name == "anchor-period-split":
+            assert self.close(labeller, 200_000) == self.T
+            return labeller, self.T + 2
+        if name == "anchor-period-dropped-missed-edge":
+            assert self.close(labeller, 300_000) is None
+            return labeller, self.T + 3
+        if name == "after-a-split-second":
+            # T+1 split by a spurious edge: both parts dropped, a whole second
+            # in all, so the count holds no remainder.
+            assert self.close(labeller, 100_000) == self.T
+            assert self.close(labeller, 30_000) is None
+            assert self.close(labeller, 70_000, self.T + 1) is None
+            return labeller, self.T + 2
+        if name == "re-anchored-then-written":
+            assert self.close(labeller, 50_001) is None        # drops the anchor
+            assert self.close(labeller, 100_000, self.T + 1) == self.T + 1
+            return labeller, self.T + 2
+        if name == "after-a-resync":
+            assert self.close(labeller, 100_000) == self.T
+            for k in (1, 2, 3):
+                assert self.close(labeller, 100_000, self.T + k + 5) == self.T + k
+            return labeller, self.T + 9
+        if name == "pre-edge-anchor-period-missed-edge":
+            # The period the first edge opens after a pre-edge anchor is the
+            # anchor's own: a missed edge there keeps the anchor.
+            labeller = SecondLabeller()
+            labeller.frame(self.T, self.T + 0.4)
+            assert labeller.close_period(60_000) is None
+            assert self.close(labeller, 300_000, self.T + 1) is None
+            return labeller, self.T + 4
+        raise ValueError(name)
+
+    # An off period's length and the seconds the count moves by over it.
+    @pytest.mark.parametrize(("n", "advance"), [
+        (60_000, 1), (99_499, 1), (100_501, 1), (1_000, 0), (40_000, 0), (130_000, 1)])
+    @pytest.mark.parametrize("name", [
+        "after-100-written", "anchor-period-split", "anchor-period-dropped-missed-edge",
+        "after-a-split-second", "re-anchored-then-written", "after-a-resync",
+        "pre-edge-anchor-then-written", "pre-edge-anchor-period-missed-edge"])
+    def test_an_off_period_past_the_anchors_own_keeps_the_anchor(self, caplog, name, n, advance):
+        # Not the first period after an anchor: only its own second is dropped,
+        # and the labels go on from the count.
+        labeller, second = self.history(name)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            assert self.close(labeller, n, second) is None
+            labels = [self.close(labeller, 100_000, second + advance + k) for k in range(3)]
+        assert labels == [second + advance + k for k in range(3)]
+        assert self.faults(caplog) == [self.off(n, second)]
+
+    def test_consecutive_off_periods_add_up_and_keep_the_anchor(self, caplog):
+        # After T is written, two 60 000-sample periods: 1.2 s in all from T's
+        # closing edge, so the next period is T+2 and the one after T+3.
+        labeller = self.anchored()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            assert self.close(labeller, 100_000) == self.T
+            assert self.close(labeller, 60_000, self.T + 1) is None
+            assert self.close(labeller, 60_000, self.T + 2) is None
+            assert self.close(labeller, 100_000, self.T + 2) == self.T + 2
+            assert self.close(labeller, 100_000, self.T + 3) == self.T + 3
+        assert self.faults(caplog) == [self.off(60_000, self.T + 1), self.off(60_000, self.T + 2)]
+
+    def test_only_each_anchors_own_period_drops_it(self, caplog):
+        # A pre-edge anchor whose period is off: dropped. The on-edge re-anchor
+        # whose own period is off: dropped again. The next re-anchor's period is
+        # written, and an off period after it keeps that anchor.
+        labeller = SecondLabeller()
+        with caplog.at_level(logging.INFO, logger="Data collector"):
+            labeller.frame(self.T, self.T + 0.4)
+            assert labeller.close_period(64_000) is None
+            assert labeller.close_period(36_000) is None
+            assert self.close(labeller, 50_001, self.T + 1) is None
+            assert self.close(labeller, 100_000, self.T + 2) == self.T + 2
+            assert self.close(labeller, 60_000, self.T + 3) is None
+            assert self.close(labeller, 100_000, self.T + 4) == self.T + 4
+            assert self.close(labeller, 99_000, self.T + 5) is None
+            assert self.close(labeller, 100_000, self.T + 6) == self.T + 6
+        assert self.faults(caplog, logging.ERROR) == [
+            self.off(36_000, self.T + 1), self.UNANCHORED,
+            self.off(50_001, self.T + 1), self.UNANCHORED,
+            self.off(60_000, self.T + 3), self.off(99_000, self.T + 5)]
+        assert [m for m in caplog.messages if m.startswith("FIRST Unix time found")] == [
+            f"FIRST Unix time found: {self.T} (before the first PPS edge: "
+            f"that partial second is not written)",
+            f"FIRST Unix time found: {self.T + 1}",
+            f"FIRST Unix time found: {self.T + 2}"]
+
+    def mismatches(self, seconds, offset):
+        return [f"UNIX time (IN): {s + offset} does not match second {s} "
+                f"(read at {s + offset + 0.32:.3f}); labels kept" for s in seconds]
+
+    @pytest.mark.parametrize(("d", "count"), list(PREFIXES.values()), ids=list(PREFIXES))
+    def test_a_resync_moves_the_labels_once(self, caplog, d, count):
+        # Frames 5 s ahead of the labels, on time, from period T+1: the third
+        # agreeing (T+3) moves the labels by +5 from the next period, which the
+        # later periods count from, their frames confirming: no second move.
+        labeller = self.anchored()
+        total = count + 4
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            labels = [self.close(labeller, n, self.T + k + 5 if k else None)
+                      for k, n in enumerate(_drift_periods(total, d))]
+        assert labels == [self.T, self.T + 1, self.T + 2, self.T + 3] + list(
+            range(self.T + 9, self.T + total + 5))
+        assert self.faults(caplog) == self.mismatches([self.T + 1, self.T + 2, self.T + 3], 5) + [
+            f"labels resynced by +5 s from second {self.T + 9}: "
+            f"3 consecutive on-time frames agree"]
+
+    # The period completing the resync (third agreeing frame): dropped as a
+    # count +3 or +2 missed edge, or split; the labels after it move by +5 all
+    # the same, and later periods go on one each, also over a long drift.
+    @pytest.mark.parametrize(("length", "written", "moved", "line"), [
+        (300_000, None, 11, "seconds {s} to {e} dropped"),
+        (249_000, None, 10, "seconds {s} to {e} dropped"),
+        (200_000, 3, 10, "split into seconds {s} and {e}")])
+    @pytest.mark.parametrize(("d", "count"), list(PREFIXES.values()), ids=list(PREFIXES))
+    def test_a_resync_completing_on_a_missed_edge_moves_the_labels(
+            self, caplog, d, count, length, written, moved, line):
+        labeller = self.anchored()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            assert self.close(labeller, 100_000) == self.T
+            assert self.close(labeller, 100_000, self.T + 6) == self.T + 1
+            assert self.close(labeller, 100_000, self.T + 7) == self.T + 2
+            assert self.close(labeller, length, self.T + 8) == (
+                None if written is None else self.T + written)
+            labels = [self.close(labeller, n, self.T + moved + k)
+                      for k, n in enumerate(_drift_periods(count, d))]
+        assert labels == list(range(self.T + moved, self.T + moved + count))
+        last = self.T + 3 if written else self.T + moved - 6
+        spanned = line.format(s=self.T + 3, e=self.T + 4 if written else last)
+        assert self.faults(caplog) == self.mismatches([self.T + 1, self.T + 2, self.T + 3], 5) + [
+            f"missed PPS edge: a period of {length} samples; {spanned}",
+            f"labels resynced by +5 s from second {self.T + moved}: "
+            f"3 consecutive on-time frames agree"]
+
+    # A resync completing on a dropped missed edge, then a 60 000-sample period,
+    # dropped too: its label comes from the moved reference (T+3's opening
+    # edge now labelled T+8), 3.6 or 3.09 periods on, rounded: T+12 or T+11.
+    @pytest.mark.parametrize(("length", "moved", "after"), [(300_000, 11, 12), (249_000, 10, 11)])
+    def test_a_resync_on_a_dropped_period_moves_the_count_of_the_next_dropped_one(
+            self, caplog, length, moved, after):
+        labeller = self.anchored()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            assert self.close(labeller, 100_000) == self.T
+            assert self.close(labeller, 100_000, self.T + 6) == self.T + 1
+            assert self.close(labeller, 100_000, self.T + 7) == self.T + 2
+            assert self.close(labeller, length, self.T + 8) is None
+            assert self.close(labeller, 60_000, self.T + moved) is None
+            assert self.close(labeller, 100_000, self.T + after) == self.T + after
+            assert self.close(labeller, 100_000, self.T + after + 1) == self.T + after + 1
+        faults = self.faults(caplog)
+        assert faults[-2:] == [f"labels resynced by +5 s from second {self.T + moved}: "
+                               f"3 consecutive on-time frames agree",
+                               self.off(60_000, self.T + moved)]
+        assert self.UNANCHORED not in faults
+        # Every line: the three mismatches, the missed edge counted from T+2's
+        # closing edge (T+3 to T+5, or T+3 to T+4 for 2.49 periods), the resync
+        # and the off period; nothing else.
+        assert faults == self.mismatches([self.T + 1, self.T + 2, self.T + 3], 5) + [
+            f"missed PPS edge: a period of {length} samples; "
+            f"seconds {self.T + 3} to {self.T + moved - 6} dropped",
+            f"labels resynced by +5 s from second {self.T + moved}: "
+            f"3 consecutive on-time frames agree",
+            self.off(60_000, self.T + moved)]
+
+    # Unwritten periods between written ones: a malformed PPS (2 Hz, 60 000- or
+    # 25 000-sample periods). The labels after the run advance by its rounded
+    # total from the last written period's closing edge: (period, periods,
+    # seconds).
+    @pytest.mark.parametrize(("n", "periods", "advance"), [
+        (50_000, 10, 5), (60_000, 5, 3), (25_000, 8, 2)])
+    @pytest.mark.parametrize(("d", "count"), list(PREFIXES.values()), ids=list(PREFIXES))
+    def test_a_run_of_unwritten_periods_advances_by_its_rounded_total(
+            self, caplog, d, count, n, periods, advance):
+        labeller = self.drifted(d, count)
+        second = self.T + count
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="Data collector"):
+            run = [labeller.close_period(n) for _ in range(periods)]
+            labels = [self.close(labeller, p, second + advance + k)
+                      for k, p in enumerate(_drift_periods(300, d))]
+        assert run == [None] * periods
+        assert labels == list(range(second + advance, second + advance + 300))
+        faults = self.faults(caplog, logging.ERROR)
+        assert len(faults) == periods
+        assert all(f.startswith(f"PPS period off its length: {n} samples") for f in faults)
+        assert self.UNANCHORED not in caplog.messages
+        # Each line names the second the count gives that period, a half-way
+        # count rounded up at every step (offsets from the run's first second).
+        assert faults == [f"PPS period off its length: {n} samples, not 100000 +- 500; "
+                          f"second {second + s} dropped" for s in self.RUN_SECONDS[n]]
+
+    # The seconds named by each period of a run above: cumulative counts of
+    # 0, .5, 1, ... (50 000), 0, .6, 1.2, ... (60 000), 0, .25, .5, ... (25 000).
+    RUN_SECONDS = {50_000: [0, 1, 1, 2, 2, 3, 3, 4, 4, 5],
+                   60_000: [0, 1, 1, 2, 2],
+                   25_000: [0, 0, 1, 1, 1, 1, 2, 2]}

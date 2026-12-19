@@ -168,24 +168,27 @@ class SecondLabeller:
 
     Frames only anchor and check the labels. A frame is *on time* when the chunk
     that completed it was read during the second it carries (``int(t) ==
-    value``). The first on-time frame anchors the series; every later period's
-    label is the reference label plus ``round(n / nominal_period)``, ``n`` being
-    the samples from the reference period's opening edge to this period's
-    opening edge. A frameless period is labelled like any other; a period of two
-    or more nominal ones (a missed PPS edge) moves the label as far. When the
-    count moves by exactly two and the halves of the period's own ``p``
-    samples, ``p // 2`` and ``p - p // 2``, are each within
-    :data:`PERIOD_TOLERANCE` of the nominal length (a single missed edge), the
-    period is written as two seconds, the first half under its label and the
-    second under the next one (ADR 0015, amendment 5); the rows of any other
-    such period are dropped. So are the rows of any other period off the
-    nominal length by more than :data:`PERIOD_TOLERANCE` (a second split by a
-    spurious edge), whose samples still count toward the later labels; such a
-    period counts toward no resync, and in the anchor's own period it drops the
-    anchor (the next on-time frame anchors the series again). After the anchor
-    each frame is judged against its period's label; ``resync_after`` consecutive periods whose
-    single frame is on time and off by one same offset move the labels by that
-    offset from the next period.
+    value``). The first on-time frame anchors the series. A period within
+    :data:`PERIOD_TOLERANCE` of the nominal length is written as one second and
+    moves the label by one. The samples of any other period add to the count
+    from the reference edge, and the next period's label is the reference label
+    plus that count in whole nominal periods, a half-way count rounded up: so
+    the parts of a second split by a spurious edge add up to it, and a longer
+    gap moves the label as far. When that moves the label by exactly two and
+    the period's halves, ``p // 2`` and ``p - p // 2``, are each within the
+    tolerance (a single missed edge), the period is written as two seconds,
+    the first half under its label and the second under the next one (ADR
+    0015, amendment 5); any other such period is dropped, a ``missed PPS edge``
+    when the label moves by two or more, else ``PPS period off its length``.
+    The closing edge of each period written becomes the reference edge (the
+    anchor period's opening edge until one is), so neither a sample rate off
+    its nominal value nor a gap's remainder adds up past it (amendment 6). A
+    period off its length counts toward no resync, and in the anchor's own
+    period it drops the anchor (the next on-time frame anchors the series
+    again). A frameless period is labelled like any other. After the anchor
+    each frame is judged against its period's label; ``resync_after``
+    consecutive periods whose single frame is on time and off by one same
+    offset move the labels by that offset from the next period.
 
     The collector calls :meth:`frame` for each decoded frame and
     :meth:`close_period` at each PPS edge, which returns the label to write the
@@ -197,16 +200,22 @@ class SecondLabeller:
         # nominal_period: samples per PPS period (one second at the PPK2 rate).
         # resync_after: consecutive agreeing on-time frames that move the labels.
         self.nominal_period = nominal_period
-        # The most samples a written period may be off nominal_period.
+        # The most samples a written second, or each half of a split period,
+        # may be off nominal_period.
         self.max_period_error = round(nominal_period * PERIOD_TOLERANCE)
         self.resync_after = resync_after
         self.edges = 0
         # The current period's label: None until the series is anchored.
         self.label: int | None = None
-        # The label of the reference period, and the samples from its opening
-        # edge to the current period's opening edge.
+        # The label of the period the reference edge opens, and the samples from
+        # that edge to the current period's opening edge. The reference edge is
+        # the anchor period's opening edge, then the closing edge of each period
+        # written (amendment 6).
         self.reference_label: int | None = None
         self.since_reference = 0
+        # The current period is the anchor's own: its opening edge may be a
+        # spurious one (amendment 4).
+        self.anchor_period = False
         # A frame anchored the series before the first PPS edge: the period that
         # edge opens gets this label (the partial period before it is not written).
         self.pending_label: int | None = None
@@ -260,6 +269,7 @@ class SecondLabeller:
             logger.info(f"FIRST Unix time found: {value}")
             self.label = self.reference_label = value
             self.since_reference = 0
+            self.anchor_period = True
             self.frames.append((value, on_time))
         else:
             # No edge opened this period: its rows have no second to start from.
@@ -281,35 +291,39 @@ class SecondLabeller:
                 # The first edge after a pre-edge anchor: it opens the reference period.
                 self.label = self.reference_label = self.pending_label
                 self.since_reference = 0
+                self.anchor_period = True
                 self.pending_label = None
             self._new_period()
             return None
 
         if not self.frames and not self.late:
             logger.warning(f"second {label}: no Unix time frame")
-        reference_period = self.since_reference == 0
-        self.since_reference += period_samples
-        next_label = self.reference_label + round(self.since_reference / self.nominal_period)
-        missed = next_label - label >= 2
-        # A single missed edge (amendment 5): two seconds whose halves each hold
-        # about one second's samples. The rate is taken as constant over both,
-        # so the inner second starts at the midpoint.
-        first_half = period_samples // 2
-        split = (next_label - label == 2
-                 and round(period_samples / self.nominal_period) == 2
-                 and abs(first_half - self.nominal_period) <= self.max_period_error
-                 and abs(period_samples - first_half - self.nominal_period)
-                 <= self.max_period_error)
+        anchor_period = self.anchor_period
+        self.anchor_period = False
+        if abs(period_samples - self.nominal_period) <= self.max_period_error:
+            # One second: the label moves by one, whatever fraction of a period
+            # the samples since the reference edge add up to (amendment 6).
+            seconds = 1
+            next_label = label + 1
+        else:
+            # Count on from the reference edge, so the parts of a second split
+            # by a spurious edge still add up to it.
+            self.since_reference += period_samples
+            next_label = self.reference_label + self._whole_periods(self.since_reference)
+            # A single missed edge (amendment 5): the count moves by exactly two
+            # and each half holds about one second's samples.
+            seconds = 2 if next_label - label == 2 and self._halves_hold_a_second(
+                period_samples) else 0
+        missed = not seconds and next_label - label >= 2
         # A second split by a spurious edge (each part would be spread over a
         # whole second, one label written twice), or a gap short of two
         # periods: not one second's rows.
-        off_length = (not missed
-                      and abs(period_samples - self.nominal_period) > self.max_period_error)
+        off_length = not seconds and not missed
         if off_length:
             logger.error(f"PPS period off its length: {period_samples} samples, not "
                          f"{self.nominal_period} +- {self.max_period_error}; "
                          f"second {label} dropped")
-            if reference_period:
+            if anchor_period:
                 # The anchor's own period: its opening edge may be the spurious
                 # one, and every later label would count from it. Anchor again
                 # on the next on-time frame.
@@ -324,8 +338,7 @@ class SecondLabeller:
             self.agreeing = 0
         else:
             self._count_for_resync(label)
-        written: int | None = None if (missed and not split) or off_length else label
-        if split:
+        if seconds == 2:
             self.closed_seconds = 2
             logger.warning(f"missed PPS edge: a period of {period_samples} samples; "
                            f"split into seconds {label} and {label + 1}")
@@ -338,9 +351,32 @@ class SecondLabeller:
             logger.warning(f"labels resynced by {self.offset:+d} s from second {next_label}: "
                            f"{self.resync_after} consecutive on-time frames agree")
             self.agreeing = 0
+        if seconds:
+            # The written period's closing edge becomes the reference edge: a
+            # rate off its nominal value (nominal + d samples a period moves the
+            # rounding after about nominal / (2 |d|) periods) or a gap's
+            # remainder cannot add up past it (amendment 6).
+            self.reference_label = next_label
+            self.since_reference = 0
         self.label = next_label
         self._new_period()
-        return written
+        return label if seconds else None
+
+    def _halves_hold_a_second(self, period_samples: int) -> bool:
+        """Whether both halves of a period, ``p // 2`` and ``p - p // 2``, lie
+        within :data:`PERIOD_TOLERANCE` of the nominal length.
+
+        The rate is taken as constant over a period split at a single missed
+        edge, so the inner second starts at the midpoint (amendment 5).
+        """
+        first_half = period_samples // 2
+        return (abs(first_half - self.nominal_period) <= self.max_period_error
+                and abs(period_samples - first_half - self.nominal_period)
+                <= self.max_period_error)
+
+    def _whole_periods(self, samples: int) -> int:
+        """``samples`` in whole nominal periods, a half-way count rounded up."""
+        return (2 * samples + self.nominal_period) // (2 * self.nominal_period)
 
     def _count_for_resync(self, label: int) -> None:
         """Count the closing period toward a resync, or restart the count."""
