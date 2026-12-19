@@ -152,8 +152,9 @@ do not change, byte for byte: the golden master's digests stay as they are.
   of data in all: still about real time at full rate.
 - **Rows only for written periods.** The collector asks the labeller for the
   period's label first and builds the rows only when it gets one. A period
-  that is not written (before the anchor, off its length, spanning a missed
-  edge) builds none, where it built N rows at full rate and min(R, N) at a
+  that is not written (before the anchor, off its length, spanning missed
+  edges but for a single one, which ADR 0015's amendment 5 writes as two
+  seconds) builds none, where it built N rows at full rate and min(R, N) at a
   reduced rate R: about 10^6 at full rate for a PPS lost for up to 10 s
   (ADR 0017).
 - **The `not enough samples` warning goes in PPS/PTP mode.** It was logged

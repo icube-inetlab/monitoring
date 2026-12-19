@@ -62,7 +62,8 @@ clock comparison uses the time the reader read the chunk.
    opening edge. A frameless period gets its label like any other. A period
    of about two nominal ones (a missed PPS edge) advances the label by two,
    and its rows are dropped, with an error naming both labels: no edge marks
-   the second inside it.
+   the second inside it. Amendment 5 writes a single missed edge's period as
+   two seconds.
 5. **Frames judged against their period.** After the anchor, each decode in
    period P is one of:
    - equal to P's label: it confirms it (today's `UNIX time (IN)` line);
@@ -120,6 +121,7 @@ increment-only).
 ## The draft's open points (maintainer, 2026-10-16)
 
 1. A double period: its rows are dropped, with an error (not split).
+   Amended by amendment 5: a single missed edge is split.
 2. The on-time window: exactly `int(t) == value`; the PicoScope's latency is
    measured before any slack is added.
 3. The golden master's fixture: derived read times now, a real capture with
@@ -161,7 +163,8 @@ collector calls it at each frame and each PPS edge. Its log lines:
 | `UNIX time (IN): <v> is a second frame in second <s>; ignored` | WARNING | a duplicate |
 | `UNIX time (IN): <v> does not match second <s> (read at <t>); labels kept` | ERROR | a mismatch |
 | `second <s>: Unix time deserialize error; labels kept` | ERROR | a frame that does not deserialize |
-| `missed PPS edge: a period of <n> samples; seconds <s> to <s'> dropped` | ERROR | a period the count advances by two seconds or more |
+| `missed PPS edge: a period of <n> samples; split into seconds <s> and <s+1>` | WARNING | a single missed edge: the period written as two seconds, split at its midpoint (amendment 5) |
+| `missed PPS edge: a period of <n> samples; seconds <s> to <s'> dropped` | ERROR | a period the count advances by three seconds or more, or by two with a half more than 500 samples off 100000 (amendment 5) |
 | `PPS period off its length: <n> samples, not 100000 +- 500; second <s> dropped` | ERROR | any other period more than 0.5 % off its length (amendment 4) |
 | `the anchor's period is off its length: waiting for another on-time Unix time frame` | ERROR | that period was the anchor's: the series anchors again (amendment 4) |
 | `labels resynced by <d> s from second <s>: 3 consecutive on-time frames agree` | WARNING | the resync |
@@ -257,3 +260,62 @@ timestamps went backwards with only a `PPS period` warning.
 Bench: V1 on `custom-22` and `custom-23` on `03fc9f6` (2026-12-05), with a
 300 s run at `-s 1000` on each: 299 contiguous seconds of exactly 1000 rows,
 no period dropped, PPS periods of 99 997 to 100 003 samples.
+
+## Amendment 5 (maintainer, 2026-12-19): a single missed edge is split
+
+This amends open point 1 for one case. A 24 h PPS/PTP run at `-s 100` on
+`custom-22`, `custom-23` and `cm5` (2026-12-18/19, `fbf4bff`) found three
+missed PPS edges, all on `custom-22`. Each gave one period of 200 000 to
+200 002 samples, while `ptp4l` stayed SLAVE with its usual offsets and the D1
+frames of both seconds arrived on time; each time the collector dropped two
+seconds of real samples. `custom-23` and `cm5` missed none.
+
+- **The rule.** Once anchored, a period over which the count advances by
+  exactly two seconds, from `s` to `s + 2`, is written as two seconds when its
+  halves, `n // 2` and `n - n // 2` samples (the floor buckets of
+  `average_second_rows`), each lie within `PERIOD_TOLERANCE` of the nominal
+  length, 99 500 to 100 500 samples: a period of 199 000 to 201 000 samples.
+  The first half goes under `s`, the second under `s + 1`, each spread over
+  its own second as any period is (ADR 0026), with the warning `missed PPS
+  edge: a period of <n> samples; split into seconds <s> and <s+1>`. The
+  `missed PPS edge` prefix stays, so searches of the log for it still match.
+  `SecondLabeller.close_period` still returns one label, the first second's;
+  its `closed_seconds` attribute reads 2 for such a period, and the collector
+  writes the two halves.
+- **Still dropped.** A period over which the count advances by three seconds
+  or more, or by two with a half outside the tolerance (140 000 or 249 000
+  samples, say), keeps the error `seconds <s> to <s'> dropped`. A PPS absent
+  for several seconds points to a fault in the chain, such as a PTP relock,
+  and no edge says where its seconds lie.
+- **Unchanged.** The labels (the period after a split is `s + 2`, or where a
+  resync moves it, as for any period), the anchor (a missed edge in the
+  anchor's own period keeps it, and that period is split too), the frames'
+  judgement (a frame of the inner second after one of the first still logs
+  `is a second frame ...; ignored`), the resync count (as before, one
+  agreeing on-time frame counts and a second frame restarts it), the `PPS
+  period off its length` rule and ADR 0017's 10 s end.
+- **Accuracy.** The split takes the PPK2's rate as constant over the two
+  seconds and puts the missing edge at the midpoint. Before the rounding to a
+  whole sample, the boundary it gives differs from where the real edge would
+  have been, `e_mid`, by `e_mid - (e_start + e_end) / 2`: half the difference
+  between the two seconds' real lengths, the edge-to-edge PPS jitter every
+  period already carries; rounding an odd `n` down adds at most half a sample.
+  In the same run the one-second periods had a standard deviation of about
+  1.2 samples (about 12 us) on `custom-22` and `custom-23`, behind switches
+  that are not PTP-aware, and spread over at most one sample (10 us) on
+  `cm5`, behind a transparent clock.
+- **Not handled.** The labels count `round(n / 100 000)` over all the samples
+  since the reference edge. With a mean period above the nominal one,
+  `100 000 + d` samples, that rounding moves by a whole second after about
+  `50 000 / d` periods and logs a false `missed PPS edge` on a period of about
+  one nominal length: about 9 h on `cm5`, which logged one in that run. Such a
+  period never meets the rule and is still dropped; that fault is a separate
+  one, left open. Nor does the split change what a label is worth: a frame of
+  the inner second, on time, that anchors the series in a period spanning a
+  missed edge gives that whole period its value, so both halves go out a
+  second late, as every later period already did before this amendment, until
+  a resync; and a split that completes a resync by -1 still writes one label
+  twice (amendment 4).
+
+The golden master's captures, `ampere` and `pps60`, hold no missed edge, and
+the golden master passes unchanged.

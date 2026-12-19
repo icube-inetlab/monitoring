@@ -28,7 +28,9 @@ pattern not seen since and not explained. The longest gap without an edge seen
 at a healthy start is about 1.85 s.
 
 A PPS that stops mid-run and comes back is handled by the labeller: the long
-period's rows are dropped (`missed PPS edge`) and the labels keep counting. No
+period's rows are dropped (`missed PPS edge`) and the labels keep counting
+(since ADR 0015's amendment 5, a period spanning a single missed edge is
+written as two seconds instead). No
 PPS lost on the bench has come back by itself: each needed a re-arm or a
 reboot.
 
