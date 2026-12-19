@@ -319,3 +319,24 @@ seconds of real samples. `custom-23` and `cm5` missed none.
 
 The golden master's captures, `ampere` and `pps60`, hold no missed edge, and
 the golden master passes unchanged.
+
+Bench (2026-12-19, `custom-22` and `custom-23`, CM4, PPK2 in ampere-meter
+mode, host PTP units), run from a checkout of the change beside the idle
+service:
+
+- Eight modules (`test_data_collector`, `test_decoders`, `test_golden_master`,
+  `test_noptp`, `test_picoscope_pipeline`, `test_pps_collector`,
+  `test_pps_ptp`, `test_pps_split_replay`): 691 passed, 6 skipped on each
+  node; device tier, ampere-safe: 5 passed, 2 skipped; `--check` names each
+  PPK2; `--no-pps-ptp -s 1000`: rows 1 ms apart.
+- PPS/PTP, 30 s at full rate and 20 s at `-s 100` and `-s 1000` on each node:
+  contiguous, strictly increasing seconds (28 and 29 at full rate, 19 at the
+  reduced rates), PPS periods of 99 997 to 100 003 samples, every second's
+  rows as ADR 0026 gives them (one per sample at full rate, the last at
+  `.999990`; exactly `-s` at the reduced rates). No `missed PPS edge`, and no
+  fault but the startup ones (`unable to find first unix time`, `Ignoring
+  first Unix time`). The first PPS/PTP run on each node, after about three
+  hours with its PPK2 idle, had every edge.
+- A missed edge cannot be provoked on these benches: the split is covered by
+  the tests, among them a replay of the `pps60` capture with one PPS pulse
+  masked, whose two split seconds hold the recording's samples in order.
