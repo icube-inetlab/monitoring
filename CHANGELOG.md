@@ -9,6 +9,20 @@ kept in the laboratory's internal repository.
 
 ## Unreleased
 
+### PPS/PTP: no false missed PPS edge on a long run
+
+Fixed:
+- A long PPS/PTP run no longer moves its labels by a second once the PPK2's
+  rate offset has added up to half a period (after about 9 h at +1.55
+  samples per second, 28 h at +0.5): a period of about 100 000 samples is no
+  longer dropped as a `missed PPS edge`, followed by three mismatched frames
+  and a resync that wrote one second twice; below the nominal rate, two
+  periods are no longer written under one second. A period within 500
+  samples of 100 000 always moves the label by one, and the label after any
+  other period counts from the closing edge of the last period written, so a
+  dropped period's remainder no longer carries past the next period written
+  either (ADR 0015, amendment 6).
+
 ### PPS/PTP: a single missed PPS edge split into two seconds
 
 Changed:
