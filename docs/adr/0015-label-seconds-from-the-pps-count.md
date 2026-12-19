@@ -63,7 +63,8 @@ clock comparison uses the time the reader read the chunk.
    of about two nominal ones (a missed PPS edge) advances the label by two,
    and its rows are dropped, with an error naming both labels: no edge marks
    the second inside it. Amendment 5 writes a single missed edge's period as
-   two seconds.
+   two seconds. Amendment 6 moves the label by each written period's own
+   seconds, and counts `n` from the closing edge of the last period written.
 5. **Frames judged against their period.** After the anchor, each decode in
    period P is one of:
    - equal to P's label: it confirms it (today's `UNIX time (IN)` line);
@@ -310,7 +311,7 @@ seconds of real samples. `custom-23` and `cm5` missed none.
   `50 000 / d` periods and logs a false `missed PPS edge` on a period of about
   one nominal length: about 9 h on `cm5`, which logged one in that run. Such a
   period never meets the rule and is still dropped; that fault is a separate
-  one, left open. Nor does the split change what a label is worth: a frame of
+  one, fixed by amendment 6. Nor does the split change what a label is worth: a frame of
   the inner second, on time, that anchors the series in a period spanning a
   missed edge gives that whole period its value, so both halves go out a
   second late, as every later period already did before this amendment, until
@@ -340,3 +341,87 @@ service:
 - A missed edge cannot be provoked on these benches: the split is covered by
   the tests, among them a replay of the `pps60` capture with one PPS pulse
   masked, whose two split seconds hold the recording's samples in order.
+
+## Amendment 6 (maintainer, 2026-12-19): labels count from the last period written
+
+Item 4 counts every label from the anchor period's opening edge, `anchor +
+round(n / 100 000)` over all the samples since. A PPK2 whose period averages
+`100 000 + d` samples against the PPS (its crystal's offset: about +1.55 on
+`cm5`, about +0.47 on `custom-22` in amendment 5's 24 h run) adds `d` samples
+to that count each second, and after about `50 000 / |d|` periods the
+rounding moves by a whole second:
+
+- **d > 0.** The period where it moves, of about one nominal length, reads as
+  a missed PPS edge: its rows are dropped with the `missed PPS edge: ...
+  dropped` error, the labels then sit a second ahead, three on-time frames
+  resync them by -1, and that resync writes one label twice (amendment 4).
+  The 24 h run showed it once on `cm5`, after about 9 h (a period of 100 001
+  samples, three mismatched frames, a -1 resync); `custom-22` would show it
+  after about 29 h.
+- **d < 0.** The rounding moves back: two periods get one label, so one
+  label is written twice, and the labels sit a second behind until a +1
+  resync.
+- **A dropped period that is not a whole number of nominal ones** (lost
+  samples, a PPS step) leaves its remainder in the count. When the remainder
+  leans the way of the drift the move comes sooner: after a period of 149 000
+  samples, about 650 periods later at d = +1.55.
+
+The decision:
+
+- **A period of one second moves the label by one.** A period within 500
+  samples of the nominal length is written as one second, and the next
+  period's label is its label plus one, whatever the count gives.
+- **Any other period counts.** Its samples add to the count from the
+  reference edge, and the next period's label is the reference label plus
+  that count in whole nominal periods, a half-way count rounded up (Python's
+  `round` took a half-way count up or down with the parity of its whole
+  part). Amendment 5's split keeps its rule on that count: when the label
+  moves by exactly two and each half is within 500 samples of the nominal
+  length, the period is written as two seconds. Any other such period is
+  dropped, logged as before: `missed PPS edge: ... dropped` when the label
+  moves by two or more over it, `PPS period off its length` otherwise. The
+  parts of a second split by a spurious edge still add up to that second
+  (amendment 4), and a longer gap still moves the labels by its rounded
+  length.
+- **The reference edge moves.** The closing edge of each period written, as
+  one second or as two, becomes the reference edge, and the next period's
+  label the reference label.
+- **The anchor's own period** is the period that holds the anchoring frame,
+  or, for a frame before the first edge (amendment 1), the period that edge
+  opens. Off its length, it still drops the anchor (amendment 4); an off-length
+  period anywhere else drops only its own second.
+
+So the count's offset and a dropped period's remainder no longer outlive the
+next period written, and the labels written never repeat or go back, except
+by a resync to an earlier second (a negative offset; amendment 4). Unchanged: the rows and the log lines (none
+is added; a run's lines differ only where its labels do), the anchor, the
+frames' judgement, the resync (it moves the labels by its offset; a period
+written then takes the moved labels as its reference), amendment 5's split
+point, and ADR 0017's ends. A run's labels differ from the old count's only
+where that count carried a fraction of a period, from the rate's offset or a
+dropped period's remainder, or held exactly half a period, which `round`
+could take down: never in a run of periods within 500 samples of nominal
+until the old count's rounding moved. The golden master's captures, `ampere`
+and `pps60`, pass unchanged. The count can still move by rounding over about
+`50 000 / |d|` consecutive dropped periods (about 9 h on `cm5`), during which
+no row is written; the frames' resync can correct it once periods are written
+again.
+
+- **Not handled.** A written period's closing edge is taken as a real PPS
+  edge. A written period lies within 500 samples of the nominal length (each
+  half of a split within 500 of it), so its closing edge is a real edge or
+  close to one, unless several edges around it are faulty: two spurious edges
+  about a nominal length apart around a missed real one (three PPS faults
+  within two seconds) make a period of nominal length whose closing edge is
+  spurious, and the labels after it can sit a second off until a resync. Near
+  a half-way count, after a dropped period that leaves about half a period
+  (a PPS step of about half a second), an edge a few hundred samples off can
+  move the next label either way: a second may be skipped (the old count
+  could write one twice there) until a resync.
+
+Replayed before the code was committed: the periods and frames that the three
+nodes' logs of amendment 5's 24 h run record, fed in their logged order
+through `SecondLabeller` as it was and as amended. As it was, `cm5`'s false
+edge, its three mismatches and its resync come back line for line; as
+amended, `cm5` gets 86 399 contiguous seconds and no fault, and `custom-22`
+(its three real missed edges split) and `custom-23` are unchanged.

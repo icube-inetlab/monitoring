@@ -24,7 +24,7 @@ repository; the public history starts at the publication commit.
 | [0012](0012-frame-the-unix-time-decoder-from-the-protocol.md) | Frame the Unix-time decoder from the protocol, not from chunk shape | Accepted |
 | [0013](0013-multi-driver-monitoring-architecture.md) | Multi-driver monitoring architecture (PPK2, PicoScope MSO) | Accepted (amended by 0021, 0023, 0026) |
 | [0014](0014-hold-dut-power-across-acquisitions.md) | Hold DUT power across acquisitions | Accepted (amends 0011; amended by 0020) |
-| [0015](0015-label-seconds-from-the-pps-count.md) | Label each second from the PPS count, judge frames by their read time | Accepted, implemented (revises 0005, supersedes 0009); amended 2026-12-19 (a single missed PPS edge split into two seconds) |
+| [0015](0015-label-seconds-from-the-pps-count.md) | Label each second from the PPS count, judge frames by their read time | Accepted, implemented (revises 0005, supersedes 0009); amended 2026-12-19 (a single missed PPS edge split into two seconds; labels counted from the last period written) |
 | [0016](0016-archive-install-and-one-ptp-stack.md) | Install from an archive; the PPS/PTP stack on the host or in the container, never split | Accepted, implemented (amended by 0022) |
 | [0017](0017-end-a-pps-ptp-acquisition-without-pps.md) | End a PPS/PTP acquisition that sees no PPS edge | Accepted, implemented; amended 2026-12-16 (also one whose labels never anchor on a D1 Unix time) |
 | [0018](0018-end-a-run-with-its-stream-and-count-its-rows.md) | A run ends with its stream; its row count tells a consumer it has every row | Accepted, implemented |
