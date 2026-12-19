@@ -9,6 +9,18 @@ kept in the laboratory's internal repository.
 
 ## Unreleased
 
+### PPS/PTP: a single missed PPS edge split into two seconds
+
+Changed:
+- A PPS period that spans a single missed edge (the PPS count advances by
+  two over it, and each half, `n // 2` and `n - n // 2` samples, is within
+  500 samples of 100 000) is no longer dropped: its first half is written
+  under its second and the rest under the next, each spread over its own
+  second, with the warning `missed PPS edge: a period of <n> samples; split
+  into seconds <s> and <s+1>` (ADR 0015, amendment 5). Any other period
+  spanning missed edges, a longer gap included, is still dropped with the
+  `missed PPS edge: ... dropped` error.
+
 ### PPS/PTP: non-finite samples written, a run that never anchors ends
 
 Fixed:
@@ -61,7 +73,8 @@ Changed:
   divides 100 000. Labels and the row format are unchanged; the PicoScope
   gets the same rule.
 - The rows of a PPS period that is not written (before the anchor, off its
-  length, spanning a missed edge) are no longer built, nor its
+  length, spanning missed edges and not split into two seconds) are no
+  longer built, nor its
   `not enough samples` warning logged: that warning no longer appears in
   PPS/PTP mode, at startup included (ADR 0026, amendment 1).
 - Full-rate rows take their offsets from those kept for the last 16 period
