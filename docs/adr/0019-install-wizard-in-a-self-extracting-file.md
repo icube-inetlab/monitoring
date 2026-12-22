@@ -5,7 +5,7 @@ Status: Accepted (maintainer, 2026-10-20); implemented and bench-validated
 not bench-validated; amendments 3 (2026-12-03) and 4 (2026-12-06)
 implemented; amendment 5 (2026-12-07 to 2026-12-11) implemented, a Docker
 install through the wizard validated on an x86_64 dev PC (2026-12-11);
-wizard follow-ups F01-F06 below
+amendment 6 (2026-12-22) implemented; wizard follow-ups F01-F06 below
 
 ## Context
 
@@ -429,7 +429,8 @@ The wizard:
    6), so a quoted value spanning lines (E8), a statement after a closing
    quote, Compose's trimming (E9: an EM SPACE (U+2003) ending a value, say)
    or a name Compose refuses were read otherwise than Compose reads them.
-   One reader, identical in both scripts, now follows Compose's grammar,
+   One reader, `install-docker.sh`'s, which the wizard calls since amendment 6
+   (it held a copy before), now follows Compose's grammar,
    but for the edge cases kept open below: an optional byte-order mark, the
    `export` forms, names checked as Compose checks them (a file Compose
    refuses is refused), a comment starting at ` #` (a space, then `#`), the
@@ -736,6 +737,21 @@ same-project rerun; the `--ptp none` cases of decision 2 pin earlier
 behavior only; in CI, the C.UTF-8 and fr_FR.UTF-8 cases fail when their
 locale is missing): `tests/test_setup_sh.py`, `tests/test_install_sh.py`,
 `tests/test_install_docker_sh.py`.
+
+## Amendment 6 (maintainer, 2026-12-22): the tree an archive replaces, one `.env` reader
+
+1. **Nothing kept inside the replaced tree.** Amendment 5 refused a TOML there
+   on bare metal only. On Docker with the host's units to install, `install.sh`
+   runs first and replaces the tree too: a TOML or a deployment directory in it
+   was accepted, then deleted. Both are now refused there, the directory in
+   place included, on Keep.
+2. **An archive's tree is updated by an archive only.** Without `--archive`,
+   `install.sh` cannot clone over it and stops: the wizard no longer offers
+   bare metal nor the host's units there, and says why.
+3. **Two endpoints, two ports.** The data endpoint's port must differ from the
+   control endpoint's when they are typed.
+4. **One `.env` reader.** The wizard sources `install-docker.sh` in a subshell
+   and takes its refusal and its raw values, in place of a copy of 190 lines.
 
 ## Wizard follow-ups F01-F06 (2026-11-02 validation)
 

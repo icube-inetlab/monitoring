@@ -104,8 +104,8 @@ container to `install-docker.sh`: no host unit is installed, the host's units
 in use are retired (consent, or `STOP_HOST_PTP=1`), and the stack is the PTP
 container's, which `install-docker.sh --ptp-only` deploys, before or after,
 run by hand. `install.sh --ptp host` keeps refusing while another `ptp4l`/`phc2sys`
-runs (`foreign_ptp_processes` sees the PTP container's), so the PTP container
-is removed first, as the monitoring container's stack today.
+runs (`foreign_ptp_processes` sees the PTP container's): the container that runs
+the stack, `<name>` or `<name>-ptp`, is stopped first (section 7).
 
 ### 6. The wizard
 
@@ -126,8 +126,8 @@ is removed first, as the monitoring container's stack today.
 | In place \ chosen | host | container | ptp-container | none |
 |---|---|---|---|---|
 | host units | kept | retired (consent) | retired (consent) | left, as today |
-| the monitoring container's stack | `install.sh` refuses (as today); `install-docker.sh` redeploys without it | replaced (recreated) | that container stopped before `up -d` | replaced |
-| the PTP container | `install.sh` refuses; `install-docker.sh` removes it | removed (`--remove-orphans`) | replaced (recreated) | `install-docker.sh` removes it; `install.sh` leaves it |
+| the monitoring container's stack | that container stopped by hand, `install.sh --ptp host`, then `install-docker.sh --ptp host` to keep the Docker service | replaced (recreated) | that container stopped before `up -d` | `install-docker.sh` replaces it; `install.sh` leaves it |
+| the PTP container | the same, `<name>-ptp` stopped by hand; `install-docker.sh` removes it | removed (`--remove-orphans`) | replaced (recreated) | `install-docker.sh` removes it; `install.sh` leaves it |
 
 ### 8. The maintainer's answers (2026-10-29)
 
