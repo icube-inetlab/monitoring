@@ -644,51 +644,28 @@ setup_python_env() {
         rm -rf "${INSTALL_DIR}/.venv"
     fi
 
-    # Optionally include the dev dependency group (pytest) so the test suite can
-    # run inside the built image (used by the application Docker image tests).
-    DEV_SYNC_ARGS=""
-    if [ "${INSTALL_DEV}" = "1" ]; then
-        echo "[INFO] Including dev dependencies (pytest)."
-        DEV_SYNC_ARGS="--group dev"
+    # The board's GPIO extra (lgpio, gpiozero), built with the tools ensure_swig
+    # installs: FORCE_EXTRA when given (a Docker build sees no board model).
+    local extra="${FORCE_EXTRA}" model
+    if [ -z "${FORCE_EXTRA_GIVEN}" ]; then
+        model="$(board_model)"
+        echo "Detected model: ${model:-unknown}"
+        case "${model}" in
+            *"Compute Module 4"*) extra="cm4" ;;
+            *"Compute Module 5"*) extra="cm5" ;;
+        esac
     fi
-
-    # Allow forcing the uv extra (e.g. in a Docker build, where the board model
-    # is not visible via /proc/device-tree/model).
-    if [ -n "${FORCE_EXTRA}" ]; then
-        echo "[INFO] Forcing uv extra: ${FORCE_EXTRA}"
+    # The dev group (pytest, ruff) only for the tests an image runs.
+    local -a args=("${DRIVER_SYNC_ARGS[@]}" --no-dev)
+    [ "${INSTALL_DEV}" != "1" ] || args=("${DRIVER_SYNC_ARGS[@]}" --group dev)
+    if [ -n "${extra}" ]; then
+        echo "[INFO] GPIO extra: ${extra}"
         ensure_swig
-        uv sync --extra "${FORCE_EXTRA}" "${DRIVER_SYNC_ARGS[@]}" ${DEV_SYNC_ARGS}
-        return
-    fi
-    if [ -n "${FORCE_EXTRA_GIVEN}" ]; then
-        echo "[INFO] FORCE_EXTRA is empty: no GPIO extra (runs fall back to --no-pps-ptp)."
-        uv sync "${DRIVER_SYNC_ARGS[@]}" ${DEV_SYNC_ARGS}
-        return
-    fi
-
-    # Detect board model (Compute Module 4/5) to choose uv extras
-    MODEL="$(board_model)"
-
-    echo "Detected model: ${MODEL:-unknown}"
-
-    # The build tools (incl. liblgpio-dev, a Raspberry Pi OS package) are only
-    # needed to build lgpio for the cm4/cm5 extras; they are installed only on
-    # those paths so the default install stays portable (e.g. plain Debian).
-    if [[ "$MODEL" == *"Compute Module 4"* ]]; then
-        echo "Installing CM4 dependencies (lgpio, gpiozero)..."
-        ensure_swig
-        uv sync --extra cm4 "${DRIVER_SYNC_ARGS[@]}" ${DEV_SYNC_ARGS}
-
-    elif [[ "$MODEL" == *"Compute Module 5"* ]]; then
-        echo "Installing CM5 dependencies (lgpio, gpiozero)..."
-        ensure_swig
-        uv sync --extra cm5 "${DRIVER_SYNC_ARGS[@]}" ${DEV_SYNC_ARGS}
-
+        args=(--extra "${extra}" "${args[@]}")
     else
-        echo "Unknown model, installing default dependencies..."
-        echo "You may not be able to use PPS-PTP features without a supported board..."
-        uv sync "${DRIVER_SYNC_ARGS[@]}" ${DEV_SYNC_ARGS}
+        echo "[INFO] No GPIO extra (runs fall back to --no-pps-ptp)."
     fi
+    uv sync "${args[@]}"
 }
 
 # Keep build cleanup and working-directory changes local to this function.

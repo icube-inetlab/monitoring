@@ -239,46 +239,46 @@ class TestDrivers:
         result, commands = call(f"INSTALL_DIR={tmp_path}; main",
                                 {"INSTALL_SERVICES": "0", "SKIP_CLONE": "1", **env})
         assert result.returncode == 0, result.stderr
-        assert commands == ["uv sync --extra ppk2", "install_cli"]
+        assert commands == ["uv sync --extra ppk2 --no-dev", "install_cli"]
 
     @pytest.mark.parametrize(("model", "env", "expected"), [
         ("Raspberry Pi Compute Module 4 Rev 1.1", {},
-         ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
+         ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --no-dev"]),
         ("Raspberry Pi Compute Module 5 Rev 1.0", {},
-         ["ensure_swig", "uv sync --extra cm5 --extra ppk2"]),
-        ("Raspberry Pi 4 Model B Rev 1.5", {}, ["uv sync --extra ppk2"]),
-        ("", {}, ["uv sync --extra ppk2"]),
-        ("", {"FORCE_EXTRA": "cm4"}, ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
+         ["ensure_swig", "uv sync --extra cm5 --extra ppk2 --no-dev"]),
+        ("Raspberry Pi 4 Model B Rev 1.5", {}, ["uv sync --extra ppk2 --no-dev"]),
+        ("", {}, ["uv sync --extra ppk2 --no-dev"]),
+        ("", {"FORCE_EXTRA": "cm4"}, ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --no-dev"]),
         ("Raspberry Pi Compute Module 4 Rev 1.1", {"INSTALL_DEV": "1"},
          ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --group dev"]),
         ("", {"FORCE_EXTRA": "cm4", "INSTALL_DEV": "1", "DRIVERS": "ppk2"},
          ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --group dev"]),
         ("Raspberry Pi Compute Module 4 Rev 1.1", {"DRIVERS": "picoscope"},
-         ["ensure_swig", "uv sync --extra cm4 --extra picoscope"]),
+         ["ensure_swig", "uv sync --extra cm4 --extra picoscope --no-dev"]),
         ("Raspberry Pi Compute Module 4 Rev 1.1", {"DRIVERS": "ppk2,picoscope"},
-         ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --extra picoscope"]),
+         ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --extra picoscope --no-dev"]),
         # A non-empty FORCE_EXTRA wins over whatever the model says.
-        (PI4B, {"FORCE_EXTRA": "cm5"}, ["ensure_swig", "uv sync --extra cm5 --extra ppk2"]),
-        (CM5, {"FORCE_EXTRA": "cm4"}, ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
+        (PI4B, {"FORCE_EXTRA": "cm5"}, ["ensure_swig", "uv sync --extra cm5 --extra ppk2 --no-dev"]),
+        (CM5, {"FORCE_EXTRA": "cm4"}, ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --no-dev"]),
         (CM4, {"FORCE_EXTRA": "cm5", "DRIVERS": "ppk2,picoscope"},
-         ["ensure_swig", "uv sync --extra cm5 --extra ppk2 --extra picoscope"]),
+         ["ensure_swig", "uv sync --extra cm5 --extra ppk2 --extra picoscope --no-dev"]),
         # Set but empty (an image built with GPIO_EXTRA=, ADR 0019 amendment 3):
         # no GPIO extra and no lgpio build tools, even on a CM4 or CM5 model;
         # the driver extras and the dev group as usual.
-        (CM4, {"FORCE_EXTRA": ""}, ["uv sync --extra ppk2"]),
-        (CM5, {"FORCE_EXTRA": ""}, ["uv sync --extra ppk2"]),
-        (PI4B, {"FORCE_EXTRA": ""}, ["uv sync --extra ppk2"]),
-        ("", {"FORCE_EXTRA": ""}, ["uv sync --extra ppk2"]),
+        (CM4, {"FORCE_EXTRA": ""}, ["uv sync --extra ppk2 --no-dev"]),
+        (CM5, {"FORCE_EXTRA": ""}, ["uv sync --extra ppk2 --no-dev"]),
+        (PI4B, {"FORCE_EXTRA": ""}, ["uv sync --extra ppk2 --no-dev"]),
+        ("", {"FORCE_EXTRA": ""}, ["uv sync --extra ppk2 --no-dev"]),
         (CM4, {"FORCE_EXTRA": "", "DRIVERS": "ppk2,picoscope"},
-         ["uv sync --extra ppk2 --extra picoscope"]),
-        (CM5, {"FORCE_EXTRA": "", "DRIVERS": "picoscope"}, ["uv sync --extra picoscope"]),
+         ["uv sync --extra ppk2 --extra picoscope --no-dev"]),
+        (CM5, {"FORCE_EXTRA": "", "DRIVERS": "picoscope"}, ["uv sync --extra picoscope --no-dev"]),
         (CM4, {"FORCE_EXTRA": "", "INSTALL_DEV": "1"}, ["uv sync --extra ppk2 --group dev"]),
         (CM5, {"FORCE_EXTRA": "", "INSTALL_DEV": "1", "DRIVERS": "ppk2,picoscope"},
          ["uv sync --extra ppk2 --extra picoscope --group dev"]),
         # The MV2's extra (ADR 0021, 7).
-        (CM4, {"DRIVERS": "adecwatts"}, ["ensure_swig", "uv sync --extra cm4 --extra adecwatts"]),
+        (CM4, {"DRIVERS": "adecwatts"}, ["ensure_swig", "uv sync --extra cm4 --extra adecwatts --no-dev"]),
         ("", {"DRIVERS": "ppk2,picoscope,adecwatts"},
-         ["uv sync --extra ppk2 --extra picoscope --extra adecwatts"]),
+         ["uv sync --extra ppk2 --extra picoscope --extra adecwatts --no-dev"]),
     ], ids=["cm4", "cm5", "rpi4", "no-model", "forced-cm4", "cm4-dev", "docker-image-test",
             "cm4-picoscope", "cm4-both", "rpi4-forced-cm5", "cm5-forced-cm4", "cm4-forced-cm5-both",
             "cm4-given-empty", "cm5-given-empty", "rpi4-given-empty", "no-model-given-empty",
@@ -296,7 +296,7 @@ class TestDrivers:
         assert commands == [
             f"git clone {REPO_URL} {tmp_path}",
             f"git -C {tmp_path} submodule update --init --recursive -- ppk2",
-            "uv sync --extra ppk2",
+            "uv sync --extra ppk2 --no-dev",
             "install_cli",
         ]
 
@@ -356,7 +356,7 @@ class TestMcp39fDeployment:
             assert not run.env_file.exists()
             assert not [call for call in run.calls if call[0] == "systemctl"], run.calls
         expected_extras = [part for driver in drivers.split(",") for part in ("--extra", driver)]
-        assert ["uv", "sync", *expected_extras] in run.calls
+        assert ["uv", "sync", *expected_extras, "--no-dev"] in run.calls
 
     def test_other_drivers_keep_their_service_output(self, tmp_path):
         run = TestAdecwattsConfig()._main(tmp_path, ["--tcp-service"], {"DRIVERS": "ppk2"})
@@ -395,7 +395,7 @@ class TestRepoUrl:
         result, commands = call(f"INSTALL_DIR={target}; main --archive {archive}",
                                 {"INSTALL_SERVICES": "0", "REPO_URL": given})
         assert result.returncode == 0, result.stderr
-        assert commands == ["uv sync --extra ppk2", "install_cli"]
+        assert commands == ["uv sync --extra ppk2 --no-dev", "install_cli"]
         assert (target / "monitor.py").read_text() == "# monitor\n"
         assert (target / "ppk2" / "ppk2.py").read_text() == "# driver\n"
         assert not (target / ".git").exists()
@@ -433,7 +433,7 @@ class TestRepoUrl:
         assert commands == [
             f"git clone {REPO_URL} {tmp_path}",
             f"git -C {tmp_path} submodule update --init --recursive -- ppk2",
-            "uv sync --extra ppk2",
+            "uv sync --extra ppk2 --no-dev",
             "install_cli",
         ]
 
@@ -469,14 +469,14 @@ class TestEmptyForceExtra:
                                             {"FORCE_EXTRA": ""})
         assert result.returncode == 0, result.stderr
         # No ensure_swig either: the lgpio build tools only serve the GPIO extras.
-        assert (commands, read) == (["uv sync --extra ppk2"], False)
-        assert "no gpio extra" in result.stdout.lower()
+        assert (commands, read) == (["uv sync --extra ppk2 --no-dev"], False)
+        assert "[INFO] No GPIO extra (runs fall back to --no-pps-ptp)." in result.stdout.splitlines()
 
     @pytest.mark.parametrize(("model", "expected"), [
-        (CM4, ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
-        (CM5, ["ensure_swig", "uv sync --extra cm5 --extra ppk2"]),
-        (PI4B, ["uv sync --extra ppk2"]),
-        ("", ["uv sync --extra ppk2"]),
+        (CM4, ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --no-dev"]),
+        (CM5, ["ensure_swig", "uv sync --extra cm5 --extra ppk2 --no-dev"]),
+        (PI4B, ["uv sync --extra ppk2 --no-dev"]),
+        ("", ["uv sync --extra ppk2 --no-dev"]),
     ], ids=["cm4", "cm5", "rpi4", "no-model"])
     def test_unset_the_model_decides(self, tmp_path, model, expected):
         # Also the control of the probe above: unset, the model is read.
@@ -494,7 +494,7 @@ class TestEmptyForceExtra:
         result, commands, _ = self._call(tmp_path, "resolve_drivers; setup_python_env", CM4,
                                          {"FORCE_EXTRA": value})
         syncs = [command for command in commands if command.startswith("uv ")]
-        assert syncs in ([f"uv sync --extra {value} --extra ppk2"], []), commands
+        assert syncs in ([f"uv sync --extra {value} --extra ppk2 --no-dev"], []), commands
         if not syncs:
             assert result.returncode != 0
 
@@ -541,13 +541,13 @@ class TestEmptyForceExtra:
     # docker/Dockerfile's install.sh step (GPIO_EXTRA as FORCE_EXTRA), on a
     # build that could see the model.
     @pytest.mark.parametrize(("build_args", "model", "sync"), [
-        ({"GPIO_EXTRA": ""}, CM4, ["uv sync --extra ppk2"]),
-        ({"GPIO_EXTRA": ""}, CM5, ["uv sync --extra ppk2"]),
+        ({"GPIO_EXTRA": ""}, CM4, ["uv sync --extra ppk2 --no-dev"]),
+        ({"GPIO_EXTRA": ""}, CM5, ["uv sync --extra ppk2 --no-dev"]),
         ({"GPIO_EXTRA": "", "INSTALL_DEV": "1", "DRIVERS": "ppk2,picoscope"}, CM4,
          ["uv sync --extra ppk2 --extra picoscope --group dev"]),
-        ({}, "", ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
-        ({}, CM5, ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
-        ({"GPIO_EXTRA": "cm5"}, PI4B, ["ensure_swig", "uv sync --extra cm5 --extra ppk2"]),
+        ({}, "", ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --no-dev"]),
+        ({}, CM5, ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --no-dev"]),
+        ({"GPIO_EXTRA": "cm5"}, PI4B, ["ensure_swig", "uv sync --extra cm5 --extra ppk2 --no-dev"]),
     ], ids=["empty-on-cm4", "empty-on-cm5", "empty-on-cm4-dev-both", "default-cm4",
             "default-cm4-on-cm5", "cm5-on-rpi4"])
     def test_the_docker_build_installs_the_gpio_extra_given(self, tmp_path, build_args, model,
@@ -654,15 +654,16 @@ class TestForceExtraValues:
         assert sorted(self._contents(install_dir)) == [".venv", "monitor.py"]
 
     @pytest.mark.parametrize(("model", "env", "sync", "read"), [
-        (CM4, {}, ["uv", "sync", "--extra", "cm4", "--extra", "ppk2"], True),
-        (CM5, {}, ["uv", "sync", "--extra", "cm5", "--extra", "ppk2"], True),
-        (PI4B, {}, ["uv", "sync", "--extra", "ppk2"], True),
-        (CM4, {"FORCE_EXTRA": ""}, ["uv", "sync", "--extra", "ppk2"], False),
-        (CM5, {"FORCE_EXTRA": ""}, ["uv", "sync", "--extra", "ppk2"], False),
-        (PI4B, {"FORCE_EXTRA": "cm4"}, ["uv", "sync", "--extra", "cm4", "--extra", "ppk2"], None),
-        (CM4, {"FORCE_EXTRA": "cm5"}, ["uv", "sync", "--extra", "cm5", "--extra", "ppk2"], None),
+        (CM4, {}, ["uv", "sync", "--extra", "cm4", "--extra", "ppk2", "--no-dev"], True),
+        (CM5, {}, ["uv", "sync", "--extra", "cm5", "--extra", "ppk2", "--no-dev"], True),
+        (PI4B, {}, ["uv", "sync", "--extra", "ppk2", "--no-dev"], True),
+        (CM4, {"FORCE_EXTRA": ""}, ["uv", "sync", "--extra", "ppk2", "--no-dev"], False),
+        (CM5, {"FORCE_EXTRA": ""}, ["uv", "sync", "--extra", "ppk2", "--no-dev"], False),
+        (PI4B, {"FORCE_EXTRA": "cm4"}, ["uv", "sync", "--extra", "cm4", "--extra", "ppk2", "--no-dev"], None),
+        (CM4, {"FORCE_EXTRA": "cm5"}, ["uv", "sync", "--extra", "cm5", "--extra", "ppk2", "--no-dev"], None),
         (CM5, {"FORCE_EXTRA": "cm5", "DRIVERS": "ppk2,picoscope"},
-         ["uv", "sync", "--extra", "cm5", "--extra", "ppk2", "--extra", "picoscope"], None),
+         ["uv", "sync", "--extra", "cm5", "--extra", "ppk2", "--extra", "picoscope", "--no-dev"],
+         None),
     ], ids=["unset-cm4", "unset-cm5", "unset-rpi4", "empty-cm4", "empty-cm5", "cm4-on-rpi4",
             "cm5-on-cm4", "cm5-both"])
     def test_unset_empty_cm4_and_cm5_install_as_before(self, tmp_path, model, env, sync, read):
@@ -716,7 +717,8 @@ class TestInterpreter:
             'uv() { echo "+ uv $* UV_PYTHON_INSTALL_DIR=${UV_PYTHON_INSTALL_DIR:-}"; }; '
             "setup_python_env")
         assert result.returncode == 0, result.stderr
-        assert commands == [f"uv sync --extra ppk2 UV_PYTHON_INSTALL_DIR={tmp_path}/.python"]
+        assert commands == [
+            f"uv sync --extra ppk2 --no-dev UV_PYTHON_INSTALL_DIR={tmp_path}/.python"]
 
     def _venv(self, root: Path) -> Path:
         python = root / ".venv" / "bin" / "python"
@@ -731,7 +733,7 @@ class TestInterpreter:
             f"INSTALL_DIR={tmp_path}; resolve_drivers; "
             'runuser() { echo "+ runuser $*"; return 1; }; setup_python_env')
         assert result.returncode == 0, result.stderr
-        assert commands == [f"runuser -u nobody -- {python} -c", "uv sync --extra ppk2"]
+        assert commands == [f"runuser -u nobody -- {python} -c", "uv sync --extra ppk2 --no-dev"]
         assert not (tmp_path / ".venv").exists()
         assert "cannot run as another user" in result.stdout
 
@@ -739,13 +741,13 @@ class TestInterpreter:
         python = self._venv(tmp_path)
         result, commands = call(f"INSTALL_DIR={tmp_path}; resolve_drivers; setup_python_env")
         assert result.returncode == 0, result.stderr
-        assert commands == [f"runuser -u nobody -- {python} -c", "uv sync --extra ppk2"]
+        assert commands == [f"runuser -u nobody -- {python} -c", "uv sync --extra ppk2 --no-dev"]
         assert python.is_file()
 
     def test_no_environment_no_probe(self, tmp_path):
         result, commands = call(f"INSTALL_DIR={tmp_path}; resolve_drivers; setup_python_env")
         assert result.returncode == 0, result.stderr
-        assert commands == ["uv sync --extra ppk2"]
+        assert commands == ["uv sync --extra ppk2 --no-dev"]
 
 
 # uv's official installer, as far as ensure_uv relies on it: into
@@ -856,7 +858,7 @@ class TestPtpStack:
         assert commands == [
             f"git clone {REPO_URL} {tmp_path}",
             f"git -C {tmp_path} submodule update --init --recursive -- ppk2",
-            "uv sync --extra ppk2",
+            "uv sync --extra ppk2 --no-dev",
             "install_cli",
         ]
         assert "no systemd service installed" in result.stdout
@@ -1003,7 +1005,7 @@ class TestPtpContainerStack:
         assert run.calls[:4] == [
             ["git", "clone", REPO_URL, opt],
             ["git", "-C", opt, "submodule", "update", "--init", "--recursive", "--", "ppk2"],
-            ["uv", "sync", "--extra", "ppk2"],
+            ["uv", "sync", "--extra", "ppk2", "--no-dev"],
             ["install_cli"]]
         assert not [call for call in run.calls if call[0] in (
             "install_testptp", "install_service", "install_ptp_client_services")], run.calls
@@ -2269,7 +2271,7 @@ class TestMcp39fConfig:
         assert not [call for call in run.calls if call[0] == "systemctl"], run.calls
         # The control: the install itself ran.
         extras = [part for driver in drivers.split(",") for part in ("--extra", driver)]
-        assert ["uv", "sync", *extras] in run.calls, run.calls
+        assert ["uv", "sync", *extras, "--no-dev"] in run.calls, run.calls
         assert _mcp39f_warnings(run) == []
 
     @pytest.mark.parametrize(("endpoints", "lines"), [
@@ -2457,7 +2459,7 @@ class TestArchive:
         result, commands = call(f"INSTALL_DIR={target}; main --archive {archive}",
                                 {"INSTALL_SERVICES": "0"})
         assert result.returncode == 0, result.stderr
-        assert commands == ["uv sync --extra ppk2", "install_cli"]
+        assert commands == ["uv sync --extra ppk2 --no-dev", "install_cli"]
 
     @pytest.mark.parametrize(("make", "message"), [
         (lambda root: _tree(root, driver=False), "lacks the ppk2 driver (DRIVERS=ppk2)"),
@@ -3932,14 +3934,14 @@ class TestDeviceTreeModel:
             0, model.encode() + b"|status=0\n", b"")
 
     @pytest.mark.parametrize(("model", "sync"), [
-        (CM4, ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
-        (CM5, ["ensure_swig", "uv sync --extra cm5 --extra ppk2"]),
-        (PI4B, ["uv sync --extra ppk2"]),
-        (CM4_REV_1_0, ["ensure_swig", "uv sync --extra cm4 --extra ppk2"]),
-        (CM5_LITE, ["ensure_swig", "uv sync --extra cm5 --extra ppk2"]),
-        (CM3_PLUS, ["uv sync --extra ppk2"]),
-        (PI5, ["uv sync --extra ppk2"]),
-        ("", ["uv sync --extra ppk2"]),
+        (CM4, ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --no-dev"]),
+        (CM5, ["ensure_swig", "uv sync --extra cm5 --extra ppk2 --no-dev"]),
+        (PI4B, ["uv sync --extra ppk2 --no-dev"]),
+        (CM4_REV_1_0, ["ensure_swig", "uv sync --extra cm4 --extra ppk2 --no-dev"]),
+        (CM5_LITE, ["ensure_swig", "uv sync --extra cm5 --extra ppk2 --no-dev"]),
+        (CM3_PLUS, ["uv sync --extra ppk2 --no-dev"]),
+        (PI5, ["uv sync --extra ppk2 --no-dev"]),
+        ("", ["uv sync --extra ppk2 --no-dev"]),
     ], ids=["cm4", "cm5", "rpi4", "cm4-rev-1.0", "cm5-lite", "cm3-plus", "pi5", "empty-model"])
     def test_an_install_syncs_the_extra_of_the_model(self, tmp_path, model, sync):
         prefix = fake_device_tree(tmp_path, _kernel_model(model))
@@ -3963,7 +3965,7 @@ class TestDeviceTreeModel:
         result, commands = call(f"INSTALL_DIR={tmp_path}; resolve_drivers; setup_python_env",
                                 {"FORCE_EXTRA": ""}, model=None, prefix=prefix)
         assert result.returncode == 0, result.stderr
-        assert commands == ["uv sync --extra ppk2"]
+        assert commands == ["uv sync --extra ppk2 --no-dev"]
         assert "Detected model" not in result.stdout
 
 
@@ -4003,7 +4005,7 @@ class TestNoDeviceTree:
             f"git clone {REPO_URL} {tmp_path}",
             f"git -C {tmp_path} submodule update --init --recursive -- {submodules}",
             "uv sync " + " ".join(f"--extra {d}" for d in drivers)
-            + (" --group dev" if env.get("INSTALL_DEV") else ""),
+            + (" --group dev" if env.get("INSTALL_DEV") else " --no-dev"),
             "install_cli",
         ]
 
@@ -4094,7 +4096,8 @@ class TestArchiveDownload:
         assert run.tree() == {"bin": "<dir>", "bin/uv": b"uv", "install.sh": b"#!/bin/sh\n",
                               "monitor.py": b"# monitor\n", "ppk2": "<dir>",
                               "ppk2/ppk2.py": b"# driver\n"}
-        assert run.later == [["uv", "sync", "--extra", "ppk2"], ["install_cli"]]
+        assert run.later == [["uv", "sync", "--extra", "ppk2", "--no-dev"], ["install_cli"]]
+        assert sorted(run.tmpdir.rglob("*")) == []
 
     @staticmethod
     def _failed(run: DownloadRun, error: str) -> None:

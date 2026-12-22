@@ -179,7 +179,7 @@ after it, `sudo DRIVERS=ppk2,picoscope ./install.sh`):
 | `TESTPTP_REF` | the Linux ref `testptp.c` is fetched from (default `master`; [below](#testptp-source-acquisition)) |
 | `BUILD_TESTPTP=1` | build `testptp` even with `INSTALL_SERVICES=0` (the Docker image does) |
 | `SKIP_CLONE=1` | use the code already in `/opt/monitoring` (an image build) |
-| `INSTALL_DEV=1` | also install the dev group (pytest), to run the tests in an image |
+| `INSTALL_DEV=1` | also install the dev group (pytest, ruff), to run the tests in an image |
 | `UV_PYTHON_INSTALL_DIR` | where uv puts the CPython it downloads (default `/opt/monitoring/.python`) |
 
 The MV2's TOML is `MONITORING_ADECWATTS_CONFIG` here, for the TCP unit;
