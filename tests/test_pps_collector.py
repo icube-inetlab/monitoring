@@ -24,8 +24,10 @@ ADR 0017's, a D0 without a PPS edge (A19, A23).
 
 import functools
 import importlib
+import io
 import logging
 import statistics
+import struct
 
 import pytest
 
@@ -35,8 +37,10 @@ from data_collector.data_collector import (
     data_collector,
     data_collector_noptp,
 )
+from drivers.ppk2_adapter import Ppk2Device
 from period_spread_support import bucket_starts, first_difference, spread_lines
 from period_spread_support import offset_us as spread_offset
+from ppk2 import PPK2_API
 from serialize import rs232_deserialize, rs232_serialize
 
 SECOND = 100_000  # samples per PPS period: one second at the PPK2 rate
@@ -218,6 +222,28 @@ def test_normal_run_labels_each_period_from_its_edge(run, caplog):
     assert [f"UNIX time (IN): {FIRST + k}" for k in (1, 2, 3)] == [
         m for m in caplog.messages if m.startswith("UNIX time (IN)")]
     assert problems(caplog) == []
+
+
+def test_an_empty_read_changes_no_row(tmp_path, monkeypatch):
+    # The PPK2 sent nothing for a while: before the first read, inside the
+    # first frame (samples 5 300 to 37 115) and mid-period. Through the real
+    # decoder, where it made up a sample of no current. The highest range (some
+    # 2 A) makes one such sample show in the mean of its row.
+    monkeypatch.setattr("ppk2.ppk2.EfficientSerial", lambda port, **kwargs: io.BytesIO())
+    items = [(struct.pack(f"<{len(d0)}I", *(1000 | 4 << 14 | (a | b << 1) << 24 for a, b in zip(d0, d1))), t)
+             for (_, d0, d1), t in stream([SECOND] * 2, normal_frames(2))]
+    with_empty = list(items)
+    for index in (200, 25, 0):
+        with_empty.insert(index, (b"", items[index][1]))
+    texts = []
+    for name, reads in (("without", items), ("with", with_empty)):
+        out = tmp_path / name
+        api = PPK2_API("port")
+        api.set_source_voltage(3300)  # without one, no sample decodes
+        data_collector(str(out), RATE, Ppk2Device(api), _FakeQueue(reads))
+        texts.append(out.read_text())
+    assert [second for second, _, _ in _rows(tmp_path / "without")] == [FIRST] * RATE + [FIRST + 1] * RATE
+    assert texts[1] == texts[0]
 
 
 def test_frameless_period_keeps_its_own_label(run, caplog):

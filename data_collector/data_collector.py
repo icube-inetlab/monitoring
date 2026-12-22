@@ -429,7 +429,7 @@ def data_collector_noptp(file_value: str | None, samples_per_sec: int, device: D
         # faster than the 2.55 ms a 256-sample chunk spans. Re-basing each chunk on
         # its read time made chunk time ranges overlap, so samples looked out of
         # order when sorted by timestamp (the samples themselves are in order).
-        if first_timestamp is None:
+        if first_timestamp is None and samples:
             first_timestamp = timestamp
 
         if decimation == 1:

@@ -231,8 +231,12 @@ class Ppk2Device:
         """Decode one read into ``(current_uA, d0, d1)``.
 
         ``get_samples`` carries a sample split across two reads to the next
-        call, so every read must be decoded, in order, by this one device.
+        call, so every read must be decoded, in order, by this one device. It
+        makes up a sample from an empty read (the port's 1 s timeout): skipped.
         """
+        if not chunk:
+            logger.warning("the PPK2 sent nothing for 1 s")
+            return [], [], []
         samples, raw_digital = self.api.get_samples(chunk)
         # Split the raw digital words into the per-sample D0/D1 channel values.
         d0, d1 = self.api.digital_channels(raw_digital)

@@ -7,6 +7,7 @@ captured reads is pinned by the golden master (test_golden_master.py).
 """
 
 import logging
+import struct
 import subprocess
 import termios
 
@@ -203,6 +204,31 @@ class TestCollectorSide:
         device.decode(b"\x01")
         device.decode(b"\x02\x03")
         assert api.chunks == [b"\x01", b"\x02\x03"]
+
+    @pytest.mark.parametrize("carried", [0, 1, 2, 3])
+    def test_an_empty_read_leaves_the_decoder_as_it_was(self, real_api, caplog, carried):
+        # The port gave nothing within its timeout. Decoded as data, it made up
+        # a sample and shifted every later one; `carried` bytes of a sample are
+        # held back when it comes. The ranges change, so the decoder's spike
+        # filter has a state to lose too.
+        words = [(k + 1) * 1000 | (k % 5) << 14 | (k % 4) << 24 for k in range(8)]
+        data = struct.pack("<8I", *words)
+        first, second = data[:16 + carried], data[16 + carried:]
+        whole = Ppk2Device(real_api())
+        expected = [whole.decode(first), whole.decode(second)]
+        assert [len(samples) for samples, _, _ in expected] == [4, 4]
+
+        device = Ppk2Device(real_api())
+        with caplog.at_level(logging.DEBUG):
+            before = device.decode(first)
+            assert caplog.record_tuples == []
+            empty = device.decode(b"")
+            assert caplog.record_tuples == [
+                ("PPK2 USB", logging.WARNING, "the PPK2 sent nothing for 1 s")]
+            after = device.decode(second)
+        assert empty == ([], [], [])
+        assert [before, after] == expected
+        assert len(caplog.records) == 1
 
 
 class TestConfigureSerialLine:

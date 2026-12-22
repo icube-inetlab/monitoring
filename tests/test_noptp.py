@@ -12,9 +12,11 @@ full rate (D = 1) must stay byte-for-byte identical to the historical raw output
 """
 
 import importlib
+import io
 import logging
 import random
 import statistics
+import struct
 
 import pytest
 
@@ -24,6 +26,8 @@ from data_collector.data_collector import (
     SAMPLE_INTERVAL_US,
     data_collector_noptp,
 )
+from drivers.ppk2_adapter import Ppk2Device
+from ppk2 import PPK2_API
 
 # The package __init__ re-exports the `data_collector` function, so
 # `data_collector.data_collector` resolves to the function; fetch the module from
@@ -108,6 +112,47 @@ def test_noptp_warmup_discards_initial_window(tmp_path, monkeypatch):
     assert values == pytest.approx([0.030, 0.040, 0.050])  # 30,40,50 uA -> mA
     # The kept timeline stays absolute/continuous (first kept = global index 2).
     assert ts == pytest.approx([100.0 + k * INTERVAL for k in (2, 3, 4)], abs=1e-9)
+
+
+def test_noptp_an_empty_read_changes_no_row(tmp_path, monkeypatch):
+    # The PPK2 sent nothing for a while, two bytes into a sample: the real
+    # decoder must neither make up a row nor shift the later ones.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    monkeypatch.setattr("ppk2.ppk2.EfficientSerial", lambda port, **kwargs: io.BytesIO())
+    raw = struct.pack("<6I", *(1000 * (k + 1) for k in range(6)))
+    first, last = (raw[:14], 100.0), (raw[14:], 101.0)
+    texts = []
+    for name, items in (("without", [first, last]), ("with", [first, (b"", 100.0), last])):
+        out = tmp_path / name
+        api = PPK2_API("port")
+        api.set_source_voltage(3300)  # without one, no sample decodes
+        data_collector_noptp(str(out), 100000, Ppk2Device(api), _FakeQueue(items))
+        texts.append(out.read_text())
+    assert texts[0].count("\n") == 6
+    assert texts[1] == texts[0]
+
+
+@pytest.mark.parametrize("rate, rows", [
+    (100_000, ["101.000000 ; 1.0000", "101.000010 ; 2.0000", "101.000020 ; 3.0000",
+               "101.000030 ; 4.0000"]),
+    (50_000, ["101.000000 ; 1.5000", "101.000020 ; 3.5000"]),
+])
+def test_noptp_the_timeline_starts_at_the_first_read_with_samples(tmp_path, monkeypatch, rate, rows):
+    # The PPK2 sent nothing for its first second: those reads bring no sample
+    # to place, and the read that does is stamped 1 s later.
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    out = tmp_path / "out.csv"
+    items = [([], 100.0), ([], 100.5), ([1000.0, 2000.0, 3000.0], 101.0), ([4000.0], 101.1)]
+    data_collector_noptp(str(out), rate, _FakeDevice(), _FakeQueue(items))
+    assert [line.rstrip() for line in _lines(out)] == rows
+
+
+@pytest.mark.parametrize("rate", [100_000, 50_000])
+def test_noptp_a_run_of_empty_reads_writes_no_row(tmp_path, monkeypatch, rate):
+    monkeypatch.setattr(dc, "NOPTP_WARMUP_S", 0.0)
+    out = tmp_path / "out.csv"
+    data_collector_noptp(str(out), rate, _FakeDevice(), _FakeQueue([([], 100.0), ([], 101.0)]))
+    assert _lines(out) == []
 
 
 # --- ADR 0008: selectable rate via decimate-averaging ------------------------
