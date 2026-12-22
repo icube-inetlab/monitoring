@@ -3482,12 +3482,13 @@ def _unquote(value: str) -> str:
     return value
 
 
-def _compose(path: Path) -> dict:
+def _compose(path: Path, *, inline_comments: bool = False) -> dict:
     """A compose file's block mappings and sequences of scalars, comments dropped.
 
-    PyYAML is not a dependency: enough YAML to read the two overrides, refusing
-    what it does not read (tabs, flow collections, anchors, block scalars,
-    inline comments, a list item at its key's indentation).
+    PyYAML is not a dependency: enough YAML to read the overrides and the PTP
+    container's file, refusing what it does not read (tabs, flow collections,
+    anchors, block scalars, a list item at its key's indentation, and inline
+    comments: with ``inline_comments``, only those on a line holding a quote).
     """
     root: dict = {}
     stack: list[tuple[int, dict | list]] = [(-1, root)]
@@ -3495,6 +3496,8 @@ def _compose(path: Path) -> dict:
              if line.strip() and not line.lstrip().startswith("#")]
     for number, line in enumerate(lines):
         content = line.strip()
+        if inline_comments and '"' not in content and "'" not in content:
+            content = content.split(" #", 1)[0].rstrip()
         indent = len(line) - len(line.lstrip(" "))
         assert "\t" not in line and " #" not in content, line
         assert not content.startswith(("{", "[", "&", "*", "|", ">", "? ")), line
@@ -3674,7 +3677,7 @@ class TestAdecwattsOverrides:
 # The PTP container's service (ADR 0022 s3), as its file gives it.
 PTP_ENVIRONMENT = {"PTP_IFACE": "eth0", "MONITORING_ROLE": "ptp"}
 PTP_KEYS = {"image", "container_name", "network_mode", "restart", "cap_add", "devices",
-            "environment"}
+            "environment", "logging"}
 # What would widen its privileges, never in its service once rendered.
 PTP_NEVER = ("privileged", "depends_on", "volumes", "pid", "ipc", "security_opt", "userns_mode",
              "device_cgroup_rules", "group_add", "cap_drop", "user", "ports")
@@ -3703,7 +3706,7 @@ class TestPtpCompose:
     """
 
     def test_the_file_defines_the_ptp_service_alone(self):
-        compose = _compose(DOCKER_DIR / PTP_FILE)
+        compose = _compose(DOCKER_DIR / PTP_FILE, inline_comments=True)
         assert list(compose) == ["services"]
         assert list(compose["services"]) == ["ptp"]
         service = compose["services"]["ptp"]
@@ -3718,6 +3721,7 @@ class TestPtpCompose:
         assert sorted(service["cap_add"]) == ["NET_ADMIN", "SYS_TIME"]
         assert service["devices"] == ["/dev/ptp0:/dev/ptp0"]
         assert _environment(service["environment"]) == PTP_ENVIRONMENT
+        assert service["logging"] == {"driver": "local"}
 
     @staticmethod
     def _assert_ptp(service: dict, image: str = "monitoring-service",
@@ -4253,7 +4257,7 @@ MANIFEST_SETTINGS = {
     "image": ["${MONITORING_IMAGE_NAME:-monitoring-service}"],
     "container_name": ["${MONITORING_CONTAINER:-monitoring-service}"],
     "network_mode": ["host"], "stop_grace_period": ["35s"], "privileged": ["true"],
-    "volumes": [""], "environment": [""], "restart": ["unless-stopped"]}
+    "volumes": [""], "environment": [""], "restart": ["unless-stopped"], "logging": [""]}
 # A plain block mapping key, as the line readers above take one.
 PLAIN_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 
@@ -4356,6 +4360,18 @@ class TestImageInit:
         build = {"build": [""]} if name == "docker-compose.yml" else {}
         assert _service_keys(DOCKER_DIR / name) == {**build, **MANIFEST_SETTINGS}
 
+    @pytest.mark.parametrize("name", sorted(COMPOSE_SERVICES))
+    def test_the_base_files_bound_the_logs(self, name):
+        # json-file, Docker's default driver, never rotates: a service left
+        # running would fill the disk. local does. The PTP container's own file is
+        # TestPtpCompose's; an override sets no logging, so it cannot undo it.
+        lines = [line.split(" #", 1)[0].rstrip()
+                 for line in (DOCKER_DIR / name).read_text().splitlines()]
+        at = [i for i, line in enumerate(lines) if line.strip().startswith("logging:")]
+        base = name in ("docker-compose.yml", "docker-compose.deploy.yml", PTP_FILE)
+        assert [lines[i:i + 2] for i in at] == (
+            [["    logging:", "      driver: local"]] if base else [])
+
     @pytest.mark.parametrize("line", [
         '    "init": true', "    'init': true", "    <<: *base", "    <<: {init: true}",
         "    <<: [*base]", "    init: !!bool true", "    x-base: &base", "    labels: {a: b}",
@@ -4408,6 +4424,7 @@ class TestImageInit:
             assert "init" not in service, service
             assert service.get("entrypoint") is None, service
             assert (service["network_mode"], service["restart"]) == ("host", "unless-stopped")
+            assert service["logging"] == {"driver": "local"}, service
         assert services["monitoring"]["stop_grace_period"] == f"{STOP_S}s"
 
     @pytest.mark.usefixtures("compose_cli")

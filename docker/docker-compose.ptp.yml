@@ -24,3 +24,5 @@ services:
       - PTP_IFACE=eth0
       - MONITORING_ROLE=ptp
     restart: unless-stopped
+    logging:
+      driver: local               # bounded: it rotates by default, json-file does not

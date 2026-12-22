@@ -56,3 +56,5 @@ services:
       - MONITORING_CONTROL_ADDR=${MONITORING_CONTROL_ADDR:-0.0.0.0:9000}
       - MONITORING_DATA_ADDR=${MONITORING_DATA_ADDR:-0.0.0.0:9001}
     restart: unless-stopped
+    logging:
+      driver: local               # bounded: it rotates by default, json-file does not
