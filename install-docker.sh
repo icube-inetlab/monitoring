@@ -454,6 +454,16 @@ container_ids() {
     fi
 }
 
+# Refuse a project name Compose refuses, before the build (which takes none) and
+# the host's units.
+check_project_name() {
+    local lower="${ALNUM:26}"
+    if ! [[ "${PROJECT_NAME}" =~ ^[${lower}][${lower}_-]*$ ]]; then
+        err "Not a Compose project name: MONITORING_PROJECT=${PROJECT_NAME} (lowercase letters, digits, '_' and '-', starting with a letter or a digit)."
+        exit 1
+    fi
+}
+
 # Refuse, before any change, a Compose project this directory does not
 # record when containers still use the one it records, or when the project
 # deployed already has containers elsewhere: up --remove-orphans would leave
@@ -1093,7 +1103,7 @@ write_env_file() {
 
 deploy() {
     local -a names=() files=()
-    local name old_stack="" old_container="" old_project="" running="" driver override config_var
+    local name old_stack="" old_container="" old_project="" running="" driver override config_var compose
     mkdir -p "${DEPLOY_DIR}"
     # The stack and container of the deployment in place, as Compose runs them
     # from its .env (the manifest's defaults when unset or empty), as read
@@ -1163,13 +1173,15 @@ deploy() {
     echo
     "${COMPOSE[@]}" -p "${PROJECT_NAME}" "${files[@]}" ps
     echo
+    printf -v compose '%q ' "${COMPOSE[@]}" -p "${PROJECT_NAME}" "${files[@]}"
     log "Service started. Useful commands:"
-    log "  docker logs -f ${CONTAINER_NAME}"
-    log "  ${COMPOSE[*]} -p ${PROJECT_NAME} ${files[*]} down"
+    log "  ${compose}logs -f"
+    log "  ${compose}down"
 }
 
 main() {
     parse_args "$@"
+    check_project_name
     resolve_deploy_dir
     resolve_drivers
     resolve_records_drivers

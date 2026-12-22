@@ -462,6 +462,57 @@ class TestNames:
             "MONITORING_CONTAINER": "mon-test", "MONITORING_PTP_STACK": "container",
             "MONITORING_CONTROL_ADDR": "127.0.0.1:9100", "MONITORING_DATA_ADDR": "127.0.0.1:9101"}
 
+    @pytest.mark.parametrize("args", ["", "--ptp-only"], ids=["service", "ptp-only"])
+    @pytest.mark.parametrize("name", ["Mon-test", "mon.test", "mon test", "-mon", "_mon",
+                                      f"mon-{chr(0xE9)}"])
+    def test_a_project_name_compose_refuses_is_refused_before_any_change(self, tmp_path, name,
+                                                                         args):
+        # Compose refuses it only once the image is built and the host's units
+        # retired; here before the root check (whose stand-in exits 17).
+        deploy_dir = tmp_path / "deploy"
+        result, commands, _ = call(tmp_path, f"{NOT_ROOT}main {args}",
+                                   {"MONITORING_DOCKER_DIR": str(deploy_dir),
+                                    "MONITORING_PROJECT": name, "STOP_HOST_PTP": "1"},
+                                   active=HOST_UNITS, enabled=HOST_UNITS)
+        assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
+        assert _errors(result.stderr) == [
+            f"[ERROR] Not a Compose project name: MONITORING_PROJECT={name} (lowercase letters, "
+            "digits, '_' and '-', starting with a letter or a digit)."]
+        assert stub_calls(tmp_path) == []
+        assert not deploy_dir.exists()
+
+    @pytest.mark.parametrize("name", ["0", "a_b-", "monitoring2"])
+    def test_a_project_name_compose_takes_reaches_the_root_check(self, tmp_path, name):
+        result, commands, _ = call(tmp_path, f"{NOT_ROOT}main", {"MONITORING_PROJECT": name})
+        assert (result.returncode, commands) == (17, []), result.stderr
+        assert _errors(result.stderr) == []
+
+    @pytest.mark.parametrize(("args", "names"), [
+        ("", ["docker-compose.yml"]),
+        ("--ptp ptp-container", ["docker-compose.yml", "docker-compose.adecwatts-privileged.yml",
+                                 PTP_FILE]),
+        ("--ptp-only", [PTP_FILE]),
+    ], ids=["default", "every-file", "ptp-only"])
+    def test_the_last_lines_are_commands_for_this_deployment(self, tmp_path, mv2, args, names):
+        # Pasted into a shell, from any directory: the project, each file, and a
+        # directory needing quotes. logs, for a deployment without the service's
+        # container too.
+        deploy_dir = tmp_path / "the lab's files"
+        env = {"MONITORING_DOCKER_DIR": str(deploy_dir), "MONITORING_PROJECT": "mon-test",
+               "MONITORING_CONTAINER": "mon-test"}
+        if len(names) == 3:
+            env.update(DRIVERS="ppk2,adecwatts", ADECWATTS_CONFIG=str(mv2.toml),
+                       ADECWATTS_PORT=str(mv2.port))
+        result, _, _ = call(tmp_path, f"main {args}", env)
+        assert result.returncode == 0, result.stderr
+        lines = result.stdout.splitlines()
+        (at,) = [i for i, line in enumerate(lines) if "Useful commands:" in line]
+        compose = ["docker", "compose", "-p", "mon-test",
+                   *[word for name in names for word in ("-f", f"{deploy_dir}/{name}")]]
+        assert [shlex.split(line) for line in lines[at + 1:]] == [
+            ["[INFO]", *compose, "logs", "-f"], ["[INFO]", *compose, "down"],
+            ["[INFO]", "Installation", "complete."]]
+
     @pytest.mark.parametrize("compose", ["docker-compose.yml", "docker-compose.deploy.yml"])
     def test_the_compose_files_take_the_names_with_the_earlier_defaults(self, compose):
         text = (INSTALL_DOCKER_SH.parent / "docker" / compose).read_text()
