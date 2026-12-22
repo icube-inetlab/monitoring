@@ -5,6 +5,7 @@ the run's end, its Ctrl-C, and its runs inside a power-only session (ADR 0014)."
 
 import asyncio
 import re
+import socket
 import time
 
 import pytest
@@ -22,8 +23,8 @@ from drivers import registry
 from drivers.base import OUTPUT_FORMATS
 from drivers.registry import DriverEntry
 from limits import MODES
-from service import client_example
-from service.client_example import parse_args, start_params
+from service import client_example, server
+from service.client_example import parse_addr, parse_args, start_params
 from service.protocol import CommandError, build_start_argv
 from service_support import (
     BURST_MONITOR,
@@ -297,6 +298,45 @@ def test_the_client_prints_every_row_behind_a_slow_link(tmp_path, capsys):
     assert run_client_behind(tmp_path, {}) == 0
     assert capsys.readouterr().out.splitlines() == [
         f"1718450000.{i:06d} ; 7.8000" for i in range(BURST_ROWS)]
+
+
+@pytest.mark.parametrize(("value", "addr"), [
+    ("[::1]:9000", ("::1", 9000)),
+    ("[fe80::1%eth0]:9000", ("fe80::1%eth0", 9000)),
+    ("127.0.0.1:9000", ("127.0.0.1", 9000)),
+    (":9000", ("", 9000)),
+    ("node", ("node", 9001)),
+])
+def test_parse_addr(value, addr):
+    assert parse_addr(value, 9001) == addr
+
+
+def _ipv6_loopback() -> bool:
+    try:
+        with socket.socket(socket.AF_INET6) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(not _ipv6_loopback(), reason="no IPv6 loopback on this machine")
+def test_the_client_reads_a_run_over_ipv6(tmp_path, capsys):
+    """The service bound to a bracketed address, the client given one: a whole run."""
+    async def scenario():
+        service = make_service(tmp_path, BURST_MONITOR, "burst_monitor.py")
+        service.control_addr = server.parse_addr("[::1]:0", "127.0.0.1", 9000)
+        service.data_addr = server.parse_addr("[::1]:0", "127.0.0.1", 9001)
+        try:
+            await service.start_servers()
+            return await asyncio.to_thread(client_example.main, [
+                "--control-addr", f"[::1]:{service.control_addr[1]}",
+                "--data-addr", f"[::1]:{service.data_addr[1]}", "--time", "1"])
+        finally:
+            await service.aclose()
+
+    assert asyncio.run(scenario()) == 0
+    assert capsys.readouterr().out.splitlines() == rows(BURST_ROWS)
 
 
 def test_the_client_says_how_many_rows_never_arrived(tmp_path, capsys, monkeypatch):

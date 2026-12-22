@@ -22,7 +22,7 @@ import pytest
 
 from drivers import registry
 from drivers.base import DriverCapabilities
-from service import protocol, server
+from service import client_example, protocol, server
 from service.hold import HoldChannel
 from service.protocol import HoldSettings
 from service.server import MonitoringService
@@ -102,6 +102,32 @@ def test_start_fanout_guard_and_stop(tmp_path):
             await service.aclose()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("value", "addr"), [
+    ("[::1]:9000", ("::1", 9000)),
+    ("[fe80::1%eth0]:9000", ("fe80::1%eth0", 9000)),
+    ("127.0.0.1:9000", ("127.0.0.1", 9000)),
+    (":9000", ("0.0.0.0", 9000)),
+    ("9000", ("0.0.0.0", 9000)),
+    ("host:", ("host", 9001)),
+])
+def test_parse_addr(value, addr):
+    assert server.parse_addr(value, "0.0.0.0", 9001) == addr
+
+
+@pytest.mark.parametrize("value", ["[node]:9000", "[127.0.0.1]:9000", "[]:9000"])
+@pytest.mark.parametrize("parse", [
+    lambda value: server.parse_addr(value, "0.0.0.0", 9001),
+    lambda value: client_example.parse_addr(value, 9001),
+], ids=["service", "client"])
+def test_a_bracketed_host_that_is_no_ipv6_literal_is_not_altered(parse, value):
+    """Refused, or passed on as written: never another host than the one given."""
+    try:
+        addr = parse(value)
+    except ValueError:
+        return
+    assert addr == (value.removesuffix(":9000"), 9000)
 
 
 def test_a_session_started_as_a_stop_returns_keeps_its_process_pid(tmp_path, monkeypatch):

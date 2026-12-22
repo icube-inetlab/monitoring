@@ -51,6 +51,8 @@ def parse_addr(value: str, default_port: int) -> tuple[str, int]:
     host, sep, port = value.rpartition(":")
     if not sep:
         return value, default_port
+    if host.startswith("[") and host.endswith("]") and ":" in host:
+        host = host[1:-1]  # IPv6
     return host, int(port)
 
 

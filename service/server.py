@@ -105,10 +105,12 @@ class Run:
 
 
 def parse_addr(value: str, default_host: str, default_port: int) -> tuple[str, int]:
-    """Parse ``HOST:PORT`` (either part optional) into ``(host, port)``."""
+    """Parse ``HOST:PORT`` (either part optional, an IPv6 host in brackets) into ``(host, port)``."""
     host, sep, port = value.rpartition(":")
     if not sep:
         return default_host, int(value) if value else default_port
+    if host.startswith("[") and host.endswith("]") and ":" in host:
+        host = host[1:-1]
     return (host or default_host), (int(port) if port else default_port)
 
 
