@@ -44,10 +44,6 @@ MICROSECONDS_PER_SECOND = 1_000_000
 SAMPLE_INTERVAL_US = 10
 # Conversion factor from the raw microampere readings to milliamperes.
 MICROAMPS_PER_MILLIAMP = 1000
-# A full second normally yields about PPK2_SAMPLE_RATE_HZ samples (measured
-# ~99.8% of the nominal rate). Warn when a second carries fewer than this
-# fraction of the expected count, which indicates dropped samples.
-SAMPLE_LOSS_WARNING_RATIO = 0.98
 # In --no-pps-ptp mode the PPK2's DUT-power soft-start (inrush limiting) gates the
 # output current on/off for the first ~270 ms after start_measuring, so the early
 # samples read ~0 mA. PPS/PTP mode never shows this because it writes nothing
@@ -198,9 +194,6 @@ def average_second_rows(one_sec_samples: list[float],
     # One row per sample. Each bucket would hold a single value, whose mean is
     # the value itself, so the averaging is skipped: at full rate it would run
     # ~100k times/s.
-    if period_samples < PPK2_SAMPLE_RATE_HZ * SAMPLE_LOSS_WARNING_RATIO:
-        logger.warning(f"not enough samples: one sec sample len = {period_samples}")
-
     return [
         (offset_us, sample / MICROAMPS_PER_MILLIAMP)
         for offset_us, sample in zip(_row_offsets_us(period_samples), one_sec_samples)
@@ -209,9 +202,9 @@ def average_second_rows(one_sec_samples: list[float],
 def _check_sample_rate(device: Device) -> None:
     """Exit with status 1 unless ``device`` declares PPK2_SAMPLE_RATE_HZ.
 
-    The decoders' bit size, the 10 us sample spacing, the sample-loss warning and
-    the no-PPS decimation all assume that rate, so a device delivering another
-    would be timestamped wrongly without any error (ADR 0013, 2.1).
+    The decoders' bit size, the 10 us sample spacing and the no-PPS decimation
+    all assume that rate, so a device delivering another would be timestamped
+    wrongly without any error (ADR 0013, 2.1).
     """
     if device.sample_rate_hz != PPK2_SAMPLE_RATE_HZ:
         logger.error(f"Unsupported device sample rate {device.sample_rate_hz} Hz; "
@@ -361,10 +354,7 @@ def data_collector(file_value: str | None, samples_per_sec: int, device: Device,
             unanchored_samples = 0
 
     logger.info(f"Total samples read during acquisition: {total_samples_read}")
-    # Release the sink on normal termination: flush the file and, for the TCP
-    # sink (service mode), close the connection promptly so the broker sees EOF
-    # instead of waiting for process teardown. Abnormal exits fall back to
-    # interpreter/OS cleanup, as before.
+    # In service mode the end of the stream tells the broker that no row is left.
     sink.close()
 
 # Data collector used in --no-pps-ptp mode (system-time stamps, decimate-averaging)
@@ -478,6 +468,4 @@ def data_collector_noptp(file_value: str | None, samples_per_sec: int, device: D
         )
 
     logger.info(f"Total samples read during acquisition: {total_samples_read}")
-    # Release the sink on normal termination (see data_collector): prompt file
-    # flush / TCP close; abnormal exits fall back to interpreter/OS cleanup.
     sink.close()

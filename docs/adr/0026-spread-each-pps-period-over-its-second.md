@@ -163,8 +163,8 @@ do not change, byte for byte: the golden master's digests stay as they are.
   not even for the partial period before the first edge at startup. A period
   dropped once labelled keeps its own error (`PPS period off its length`,
   `missed PPS edge`); a period closed before the anchor never had one.
-  `average_second_rows` still warns when it builds a row per sample for a
-  period below 98 000 samples.
+  `average_second_rows` itself lost the warning on 2026-12-22: nothing could
+  trigger it any more.
 
 ## Bench check (2026-12-12)
 

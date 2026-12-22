@@ -233,29 +233,26 @@ class SecondLabeller:
     def frame(self, value: int | None, read_time: float) -> None:
         """Judge one decoded frame; ``value`` is None when it did not deserialize."""
         on_time = value is not None and int(read_time) == value
-        if self.label is None and self.pending_label is None:
-            self._first_frame(value, read_time, on_time)
-            return
         if self.label is None:
-            # Anchored, but the first PPS edge has not come yet: nothing to judge.
+            # Once anchored, nothing to judge until the first PPS edge comes.
+            if self.pending_label is None:
+                self._first_frame(value, read_time, on_time)
             return
         label = self.label
         if value is not None and value == label - 1 and not on_time:
             logger.warning(f"UNIX time (IN): {value} late in second {label}; ignored")
             self.late = True
-        elif self.frames:
+            return
+        if self.frames:
             logger.warning(f"UNIX time (IN): {value} is a second frame in second {label}; ignored")
-            self.frames.append((value, on_time))
         elif value is None:
             logger.error(f"second {label}: Unix time deserialize error; labels kept")
-            self.frames.append((value, on_time))
         elif value == label:
             logger.info(f"UNIX time (IN): {value}")
-            self.frames.append((value, on_time))
         else:
             logger.error(f"UNIX time (IN): {value} does not match second {label} "
                          f"(read at {read_time:.3f}); labels kept")
-            self.frames.append((value, on_time))
+        self.frames.append((value, on_time))
 
     def _first_frame(self, value: int | None, read_time: float, on_time: bool) -> None:
         """Anchor the series on the first on-time frame; ignore any other."""
@@ -311,9 +308,9 @@ class SecondLabeller:
             self.since_reference += period_samples
             next_label = self.reference_label + self._whole_periods(self.since_reference)
             # A single missed edge (amendment 5): the count moves by exactly two
-            # and each half holds about one second's samples.
-            seconds = 2 if next_label - label == 2 and self._halves_hold_a_second(
-                period_samples) else 0
+            # and each half, p // 2 and p - p // 2, holds about one second's samples.
+            error = abs(period_samples - 2 * self.nominal_period)
+            seconds = 2 if next_label - label == 2 and error <= 2 * self.max_period_error else 0
         missed = not seconds and next_label - label >= 2
         # A second split by a spurious edge (each part would be spread over a
         # whole second, one label written twice), or a gap short of two
@@ -329,11 +326,8 @@ class SecondLabeller:
                 # on the next on-time frame.
                 logger.error("the anchor's period is off its length: waiting for "
                              "another on-time Unix time frame")
-                self.label = self.reference_label = None
+                next_label = self.reference_label = None
                 self.since_reference = 0
-                self.agreeing = 0
-                self._new_period()
-                return None
             # Nor does such a period count toward a resync.
             self.agreeing = 0
         else:
@@ -345,7 +339,7 @@ class SecondLabeller:
         elif missed:
             logger.error(f"missed PPS edge: a period of {period_samples} samples; "
                          f"seconds {label} to {next_label - 1} dropped")
-        if self.agreeing == self.resync_after:
+        if next_label is not None and self.agreeing == self.resync_after:
             self.reference_label += self.offset
             next_label += self.offset
             logger.warning(f"labels resynced by {self.offset:+d} s from second {next_label}: "
@@ -361,18 +355,6 @@ class SecondLabeller:
         self.label = next_label
         self._new_period()
         return label if seconds else None
-
-    def _halves_hold_a_second(self, period_samples: int) -> bool:
-        """Whether both halves of a period, ``p // 2`` and ``p - p // 2``, lie
-        within :data:`PERIOD_TOLERANCE` of the nominal length.
-
-        The rate is taken as constant over a period split at a single missed
-        edge, so the inner second starts at the midpoint (amendment 5).
-        """
-        first_half = period_samples // 2
-        return (abs(first_half - self.nominal_period) <= self.max_period_error
-                and abs(period_samples - first_half - self.nominal_period)
-                <= self.max_period_error)
 
     def _whole_periods(self, samples: int) -> int:
         """``samples`` in whole nominal periods, a half-way count rounded up."""

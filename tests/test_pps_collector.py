@@ -208,7 +208,7 @@ def problems(caplog):
     """The collector's warnings and errors, but the detector's per-period ones."""
     return [record.getMessage() for record in caplog.records
             if record.levelno >= logging.WARNING
-            and not record.getMessage().startswith(("PPS period", "no pps after", "not enough samples"))]
+            and not record.getMessage().startswith(("PPS period", "no pps after"))]
 
 
 def test_normal_run_labels_each_period_from_its_edge(run, caplog):
@@ -354,6 +354,22 @@ def test_an_interrupted_agreement_does_not_resync(run, caplog):
     assert not [m for m in caplog.messages if m.startswith("labels resynced")]
 
 
+def test_a_late_frame_beside_the_third_agreeing_one_does_not_resync(run, caplog):
+    # From FIRST+2 the frames are on time and 5 s ahead. FIRST+4 also holds the
+    # late frame of FIRST+3, before its own: not a single frame, so the count
+    # restarts, and the labels move after FIRST+5 to FIRST+7 agree.
+    step_at = LEAD_IN + 2 * SECOND
+    frames = normal_frames(2) + [frame(FIRST + k, value=FIRST + k + 5) for k in (2, 3, 5, 6, 7, 8)]
+    frames += [frame(FIRST + 4, value=FIRST + 3), frame(FIRST + 4, value=FIRST + 9, delay=50_000)]
+    labels = run(stream([SECOND] * 9, frames, clock_steps=[(step_at, 5)]))
+
+    assert labels == [FIRST + k for k in range(8)] + [FIRST + 13]
+    assert [m for m in problems(caplog) if "late in second" in m or "second frame" in m] == [
+        f"UNIX time (IN): {FIRST + 3} late in second {FIRST + 4}; ignored"]
+    assert [m for m in caplog.messages if m.startswith("labels resynced")] == [
+        f"labels resynced by +5 s from second {FIRST + 13}: 3 consecutive on-time frames agree"]
+
+
 def test_on_time_frame_one_second_behind_counts_toward_a_resync(run, caplog):
     # Labels one second ahead: each frame equals its label minus one but is read
     # during its own second, so it is a drift, not a late frame (ADR 0015
@@ -412,8 +428,8 @@ def test_duplicate_frame_is_ignored(run, caplog):
 
 @pytest.mark.parametrize("rate", [50_000, 200_000])
 def test_refuses_a_device_that_declares_another_rate(tmp_path, caplog, rate):
-    # ADR 0013: the D1 bit size, the PPS period and the sample-loss warning all
-    # assume 100 000 samples/s, so another rate would be stamped wrongly without
+    # ADR 0013: the D1 bit size and the PPS period assume
+    # 100 000 samples/s, so another rate would be stamped wrongly without
     # any error. The device is refused before any output is opened or any
     # chunk decoded.
     out = tmp_path / "out.csv"
@@ -829,11 +845,9 @@ def test_full_rate_rows_close_each_second(tmp_path, caplog):
 # A period the labeller drops (before the anchor, off its length, spanning a
 # missed edge, up to ~10**6 samples for a PPS lost for several seconds) writes
 # nothing and the row builder is never asked for it; written periods' rows are
-# unchanged. The partial period before the first edge no longer logs `not enough
-# samples`; the labeller's own errors for dropped periods still are.
+# unchanged. The labeller's own errors for dropped periods are still logged.
 
 dc_module = importlib.import_module("data_collector.data_collector")
-NOT_ENOUGH = "not enough samples"
 LONG_GAP = NO_PPS_LIMIT - 1_000  # 9.99 s without an edge: under the no-PPS limit
 
 
@@ -1008,7 +1022,6 @@ def test_a_dropped_period_builds_no_row(tmp_path, caplog, row_builds, name, rate
                             [f"{line} " for line in expected] + [""]) is None
     assert row_builds == [periods[index] for index in written]
     assert error_messages(caplog) == errors
-    assert not [m for m in caplog.messages if m.startswith(NOT_ENOUGH)]
 
 
 def test_written_rows_keep_their_labels_around_a_dropped_period(tmp_path, caplog, row_builds):
@@ -1042,14 +1055,12 @@ def test_written_rows_keep_their_labels_around_a_dropped_period(tmp_path, caplog
 @pytest.mark.parametrize("rate", [FULL_RATE, 99_999, 5_000])
 def test_the_partial_period_before_the_first_edge_is_not_built(tmp_path, caplog, row_builds,
                                                                rate):
-    # Its 5 000 samples were spread, warned about as `not enough samples` at a
-    # rate of a row per sample, and dropped; now they are only dropped.
+    # Its 5 000 samples were spread, then dropped; now they are only dropped.
     out = run_collector(tmp_path, caplog, rate, stream([SECOND] * 3, normal_frames(3)))
 
     assert [second for second, _, _ in _rows(out)][::min(rate, SECOND)] == [
         FIRST, FIRST + 1, FIRST + 2]
     assert row_builds == [SECOND] * 3
-    assert not [m for m in caplog.messages if m.startswith(NOT_ENOUGH)]
     assert error_messages(caplog) == []
 
 

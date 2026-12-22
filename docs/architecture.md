@@ -750,7 +750,6 @@ answer. One process owns the device at a time, which is what keeps the
 | sample interval | 10 us | 1 / full rate |
 | serialized-time baud | 110 | RS232 rate on D1 (~909 digital samples/bit) |
 | `TIMESTAMP_FRAME_BITS` | 35 | 32 data + start + parity + stop |
-| `SAMPLE_LOSS_WARNING_RATIO` | 0.98 | warn below this fraction of expected samples/s |
 | `SecondLabeller` `resync_after` | 3 | consecutive on-time frames, off by one same offset, that move the labels (ADR 0015) |
 | `GRACEFUL_STOP_TIMEOUT_S` | 10 s | service: no measurements delivered for this long while stopping => escalate |
 | `GRACEFUL_STOP_MAX_S` | 600 s | service: absolute ceiling on the stop drain |

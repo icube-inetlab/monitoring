@@ -13,7 +13,6 @@ hit are also pinned as literals.
 import functools
 import gc
 import importlib
-import logging
 import math
 import random
 import tracemalloc
@@ -24,8 +23,6 @@ import pytest
 
 from data_collector.data_collector import (
     FULL_RATE_OFFSET_CACHE_SIZE,
-    PPK2_SAMPLE_RATE_HZ,
-    SAMPLE_LOSS_WARNING_RATIO,
     average_second_rows,
     exact_mean,
     sample_offset_us,
@@ -371,6 +368,24 @@ class TestFullRateOffsetCache:
     def test_the_cache_size_is_sixteen_lengths(self):
         assert FULL_RATE_OFFSET_CACHE_SIZE == 16
 
+    def test_a_kept_length_is_reused_and_the_seventeenth_evicts_the_oldest(self):
+        # The rows are the same with nothing kept, only slower: count the
+        # lengths computed (misses) and those found again (hits).
+        cache = dc_module._row_offsets_us
+        cache.cache_clear()
+
+        def ask(*lengths):
+            for n in lengths:
+                average_second_rows([1.0] * n, FULL)
+            return cache.cache_info()[:2]
+
+        lengths = range(2_000, 2_016)
+        assert ask(*lengths) == (0, 16)
+        assert ask(*lengths) == (16, 16)
+        assert ask(2_016) == (16, 17)
+        assert ask(*lengths[1:]) == (31, 17)  # still kept
+        assert ask(lengths[0]) == (31, 18)  # evicted
+
     def test_the_same_length_repeated(self):
         for seed in range(4):
             self.check(99_997, seed)
@@ -463,7 +478,7 @@ class TestFullRateOffsetCache:
         assert average_second_rows([], rate) == []
         self.check(99_997, 3)
 
-    def test_the_lengths_kept_stay_bounded(self, caplog):
+    def test_the_lengths_kept_stay_bounded(self):
         # More distinct lengths than are kept (a run whose periods vary widely):
         # once FULL_RATE_OFFSET_CACHE_SIZE lengths have been seen, what the row
         # builder keeps stops growing, and it costs about 8 bytes an offset (ADR
@@ -479,8 +494,6 @@ class TestFullRateOffsetCache:
         assert len(lengths) == 40
         per_offset = 8  # bytes, the ADR's figure
         source = [1.0] * lengths[-1]
-        # No log record (each would be a short period's warning) in the count.
-        caplog.set_level(logging.ERROR, logger="Data collector")
         already = tracemalloc.is_tracing()
         gc.collect()
         if not already:
@@ -532,72 +545,6 @@ class TestSampleOffsetUs:
         rows = average_second_rows(samples_of(n), FULL)
         assert first_difference([sample_offset_us(j, n) for j in range(n)], offsets(rows)) is None
 
-
-class TestSampleLossWarning:
-    # The warning concerns periods written a row per sample: the full rate, or a
-    # rate at or above the period's sample count.
-
-    def test_threshold_is_98000_samples_per_second(self):
-        # Pinned as a literal on purpose. Deriving the expected value from
-        # PPK2_SAMPLE_RATE_HZ * SAMPLE_LOSS_WARNING_RATIO (as the cases below
-        # once did) makes every case move with the constant, so the ratio could
-        # be relaxed to anything at all and the suite would stay green while
-        # dropped samples went unreported.
-        assert PPK2_SAMPLE_RATE_HZ * SAMPLE_LOSS_WARNING_RATIO == 98_000
-
-    def test_warns_when_samples_are_lost(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="Data collector"):
-            average_second_rows([1000] * 97_000, samples_per_sec=97_000)
-        assert "not enough samples: one sec sample len = 97000" in caplog.text
-
-    def test_no_warning_for_a_nearly_full_second(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="Data collector"):
-            average_second_rows([1000] * 99_000, samples_per_sec=99_000)
-        assert "not enough samples" not in caplog.text
-
-    def test_warns_one_sample_below_the_threshold(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="Data collector"):
-            average_second_rows([1000] * 97_999, samples_per_sec=97_999)
-        assert "not enough samples" in caplog.text
-
-    def test_silent_exactly_at_the_threshold(self, caplog):
-        # Strictly below warns; exactly 98000 is acceptable. Without this the
-        # comparison could be loosened to `<=` unnoticed.
-        with caplog.at_level(logging.WARNING, logger="Data collector"):
-            average_second_rows([1000] * 98_000, samples_per_sec=98_000)
-        assert "not enough samples" not in caplog.text
-
-    def test_warns_at_the_full_rate(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="Data collector"):
-            average_second_rows([1000] * 97_999, samples_per_sec=FULL)
-        assert [r.getMessage() for r in caplog.records] == [
-            "not enough samples: one sec sample len = 97999"]
-        assert caplog.records[0].levelno == logging.WARNING
-
-    def test_silent_at_the_full_rate_at_the_threshold(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="Data collector"):
-            average_second_rows([1000] * 98_000, samples_per_sec=FULL)
-        assert caplog.records == []
-
-    def test_warns_for_a_short_period_at_a_rate_above_it(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="Data collector"):
-            average_second_rows([1000] * 50, samples_per_sec=100)
-        assert [r.getMessage() for r in caplog.records] == [
-            "not enough samples: one sec sample len = 50"]
-
-    def test_silent_when_a_reduced_rate_averages_the_period(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="Data collector"):
-            average_second_rows([1000] * 50_000, samples_per_sec=1000)
-        assert caplog.records == []
-
-    def test_silent_for_a_rate_one_below_a_short_period(self, caplog):
-        # R = N - 1 averages one pair, so the period is not written a row per
-        # sample: no warning, as before ADR 0026, though N is below the threshold
-        # (the case next to the R = N ones above, which warn).
-        with caplog.at_level(logging.WARNING, logger="Data collector"):
-            rows = average_second_rows([1000] * 97_999, samples_per_sec=97_998)
-        assert len(rows) == 97_998
-        assert caplog.records == []
 
 
 class TestFirstDifference:
