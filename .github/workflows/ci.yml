@@ -73,7 +73,7 @@ jobs:
       # adecwatts extra (pyserial too) is the Adecwatts MV2 driver's, whose
       # suite (adecwatts/tests) runs here as well. The mcp39f extra (pyserial)
       # runs the MCP39F driver's suite too. The board extras (cm4/cm5) stay out.
-      - run: uv run --extra ppk2 --extra picoscope --extra adecwatts --extra mcp39f pytest
+      - run: uv run --locked --extra ppk2 --extra picoscope --extra adecwatts --extra mcp39f pytest
       - name: Give the work directory back to the runner's user
         if: always()
         run: |
@@ -102,7 +102,7 @@ jobs:
         with:
           path: .uv-cache
           key: uv-ruff-${{ hashFiles('uv.lock') }}
-      - run: uv run --only-group dev ruff check
+      - run: uv run --locked --only-group dev ruff check
       - name: Give the work directory back to the runner's user
         if: always()
         run: |

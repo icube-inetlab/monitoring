@@ -29,8 +29,9 @@ def test_install_sh_runs_in_a_container():
     if shutil.which("docker") is None:
         pytest.skip("docker is not available")
 
+    # No cache: a changed installer, or what it downloads, always runs.
     result = subprocess.run(
-        ["docker", "build", "--quiet",
+        ["docker", "build", "--quiet", "--no-cache",
          "-f", str(DOCKERFILE), "-t", "monitoring-install-test", "."],
         cwd=REPO_ROOT, capture_output=True, text=True, timeout=1200,
     )

@@ -33,7 +33,7 @@ jobs:
       - name: The install tier
         run: |
           log="$RUNNER_TEMP/install.log"
-          uv run --extra ppk2 pytest --run-install -m install -rs --color=no \
+          uv run --locked --extra ppk2 pytest --run-install -m install -rs --color=no \
               tests/test_install.py | tee "$log"
           status=0
           grep -q '^SKIPPED' "$log" || status=$?
