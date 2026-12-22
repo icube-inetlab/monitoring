@@ -127,7 +127,7 @@ the stack, `<name>` or `<name>-ptp`, is stopped first (section 7).
 |---|---|---|---|---|
 | host units | kept | retired (consent) | retired (consent) | left, as today |
 | the monitoring container's stack | that container stopped by hand, `install.sh --ptp host`, then `install-docker.sh --ptp host` to keep the Docker service | replaced (recreated) | that container stopped before `up -d` | `install-docker.sh` replaces it; `install.sh` leaves it |
-| the PTP container | the same, `<name>-ptp` stopped by hand; `install-docker.sh` removes it | removed (`--remove-orphans`) | replaced (recreated) | `install-docker.sh` removes it; `install.sh` leaves it |
+| the PTP container | the same, `<name>-ptp` stopped by hand; `install-docker.sh` removes it (deployed alone: `docker compose down`) | removed (`--remove-orphans`) | replaced (recreated) | `install-docker.sh` removes it; `install.sh` leaves it |
 
 ### 8. The maintainer's answers (2026-10-29)
 

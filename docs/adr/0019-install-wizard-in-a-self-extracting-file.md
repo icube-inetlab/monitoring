@@ -747,9 +747,10 @@ locale is missing): `tests/test_setup_sh.py`, `tests/test_install_sh.py`,
    place included, on Keep.
 2. **An archive's tree is updated by an archive only.** Without `--archive`,
    `install.sh` cannot clone over it and stops: the wizard no longer offers
-   bare metal nor the host's units there, and says why.
+   bare metal there, nor to install the host's units, and says why.
 3. **Two endpoints, two ports.** The data endpoint's port must differ from the
-   control endpoint's when they are typed.
+   control endpoint's when they are typed; Back on the second keeps both as
+   they were.
 4. **One `.env` reader.** The wizard sources `install-docker.sh` in a subshell
    and takes its refusal and its raw values, in place of a copy of 190 lines.
 

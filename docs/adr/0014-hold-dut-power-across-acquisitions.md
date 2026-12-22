@@ -587,4 +587,6 @@ row. Not benched: the path is driver-neutral and no hardware was used.
   sent and an abort keep their own report.
 - **How.** `_output_end` looks at the reader's exit code after the collector's.
   `start_workers` writes the acquisition's `process.pid` itself, so a write
-  that fails ends the workers as any failed start does.
+  that fails ends the workers as any failed start does. A run removes the file
+  only while it names that run: after `--stop`, the next one may have written
+  its own. The service's `stop` of a run that failed replies `terminated`.
