@@ -1124,21 +1124,22 @@ step_ptp() {
 
 # The data IP follows the control IP until an independent IP is accepted; its
 # port is the data endpoint's while that endpoint is valid, else the default,
-# whether the IP follows or not.
+# whether the IP follows or not. Both are taken together: Back keeps the pair.
 ask_endpoints() {
-    local data_default data_port="${DATA_ADDR##*:}"
+    local control="${CONTROL_ADDR}" data_default data_port="${DATA_ADDR##*:}"
     valid_addr "${DATA_ADDR}" || data_port="${DEFAULT_DATA_ADDR##*:}"
     data_default="${DATA_ADDR%:*}:${data_port}"
     local rule="expected HOST:PORT (HOST: letters, digits, '.', '-', ':', '[', ']', not starting with '-'), the port within 1..65535."
-    ask_name "Control endpoint (HOST:PORT)" CONTROL_ADDR "${CONTROL_ADDR}" valid_addr "${rule}" || return 1
+    ask_name "Control endpoint (HOST:PORT)" control "${control}" valid_addr "${rule}" || return 1
     if [ "${DATA_IP_INDEPENDENT}" = "0" ]; then
-        data_default="${CONTROL_ADDR%:*}:${data_port}"
+        data_default="${control%:*}:${data_port}"
     fi
     while true; do
         ask_name "Data endpoint (HOST:PORT)" data_default "${data_default}" valid_addr "${rule}" || return 1
-        [ "${data_default##*:}" -eq "${CONTROL_ADDR##*:}" ] || break
+        [ "${data_default##*:}" -eq "${control##*:}" ] || break
         ui_msg "${data_default}: the control endpoint uses this port. Give the data endpoint another one." || true
     done
+    CONTROL_ADDR="${control}"
     DATA_ADDR="${data_default}"
     if [ "${DATA_ADDR%:*}" != "${CONTROL_ADDR%:*}" ]; then
         DATA_IP_INDEPENDENT=1

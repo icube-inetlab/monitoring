@@ -7742,7 +7742,8 @@ class TestRecordedDockerRuns:
         # ptp-container (neither the default): Cancel or Esc on the input
         # ``at`` goes back to the PPS/PTP menu, ptp-container still
         # highlighted; the screen comes back with the inputs before ``at``
-        # as typed, the rest as recorded; Keep passes them.
+        # as typed, the rest as recorded; Keep passes them. The two endpoints go
+        # together: the control one typed is dropped with the data one.
         host.usb("1-1", "1915", "c00a")
         before = recorded_deployment(host)
         typed = self.TYPED[:at]
@@ -7760,7 +7761,7 @@ class TestRecordedDockerRuns:
         assert highlighted(first_ptp) == "none" and highlighted(again) == "ptp-container"
         labels = ["Image", "Container", "Compose project", "Deployment directory",
                   "Control endpoint", "Data endpoint"]
-        values = {**RECORDED, **{labels[i]: value for i, value in enumerate(typed)
+        values = {**RECORDED, **{labels[i]: value for i, value in enumerate(typed[:4])
                                  if labels[i] != "Deployment directory"}}
         directory = typed[3] if at > 3 else str(host.docker_dir)
         assert screens_named(run, "names")[1]["text"] == names_text(directory, values)
@@ -8608,8 +8609,8 @@ def test_aborting_after_template_work_reports_kept_files_truthfully(host, saved)
 
 
 @pytest.mark.parametrize("status", [1, 255], ids=["cancel", "esc"])
-def test_canceling_inherited_data_proposal_retains_previously_accepted_endpoint(host, status):
-    """Accepting control must not commit a data suggestion before its own OK."""
+def test_canceling_the_data_endpoint_retains_the_previous_pair(host, status):
+    """Neither the control typed nor the data suggestion is taken before the data's own OK."""
     command = "\n".join([
         f"source {shlex.quote(str(host.setup_sh))}",
         "CONTROL_ADDR=192.0.2.10:9200; DATA_ADDR=192.0.2.10:9201",
@@ -8622,7 +8623,7 @@ def test_canceling_inherited_data_proposal_retains_previously_accepted_endpoint(
     result = subprocess.run(["bash", "-c", command], cwd=host.root, env=host.env(),
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == ["1", "192.0.2.20:9200", "192.0.2.10:9201", "0"]
+    assert result.stdout.splitlines() == ["1", "192.0.2.10:9200", "192.0.2.10:9201", "0"]
     assert_nothing_changed(host)
 
 
@@ -14077,6 +14078,30 @@ class TestDataEndpointPort:
         env, _ = printed_command(run.stdout)
         assert {"MONITORING_CONTROL_ADDR=127.0.0.1:9100",
                 "MONITORING_DATA_ADDR=127.0.0.1:9101"} <= set(env)
+
+    def test_esc_after_the_refusal_keeps_the_pair_before(self, host):
+        # Esc without a refusal: TestRecordedDockerRuns's. The next Change starts
+        # from the pair before too, the data IP following the control's.
+        host.model(PI4B)
+        before = recorded_deployment(host)
+        names_typed = [text("rec-image"), text("rec-container"), text("rec-project"),
+                       text(str(host.docker_dir))]
+        run = run_setup(host, [*TO_NAMES, yes(), *names_typed, text("0.0.0.0:9001"),
+                               text("0.0.0.0:9001"), esc("inputbox"),
+                               checklist("ppk2"), yes(), *names_typed, text("192.0.2.5:9100"),
+                               esc("inputbox"), checklist("ppk2"), no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "names", *["input"] * 6, "msgbox", "input",
+                              "drivers", "names", *["input"] * 6, "drivers", "names", "summary"]
+        assert [screen["text"] for screen in screens_named(run, "names")] == [
+            names_text(host.docker_dir, RECORDED)] * 3
+        inits = [screen["init"] for screen in screens_named(run, "input")]
+        assert inits[4:7] == ["127.0.0.1:9100", "0.0.0.0:9101", "0.0.0.0:9001"]
+        assert inits[11:] == ["127.0.0.1:9100", "192.0.2.5:9101"]
+        env, _ = printed_command(run.stdout)
+        assert {"MONITORING_CONTROL_ADDR=127.0.0.1:9100",
+                "MONITORING_DATA_ADDR=127.0.0.1:9101"} <= set(env)
+        assert_nothing_changed(host, before)
 
     def test_keep_takes_the_recorded_endpoints(self, host):
         # Not typed: a deployment in place on one port, two hosts, is kept.
