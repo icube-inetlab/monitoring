@@ -217,7 +217,7 @@ check_ptp_stack() {
         mapfile -t found < <(foreign_ptp_processes)
         if [ "${#found[@]}" -gt 0 ]; then
             echo "[ERROR] A PPS/PTP stack already runs outside this host's units: ${found[*]}." >&2
-            echo "[ERROR] Stop it first (the monitoring container: redeploy it with install-docker.sh --ptp host)." >&2
+            echo "[ERROR] Stop what runs it (a container: sudo docker stop -t 35 <its name>), then run this again; to keep the Docker service, run install-docker.sh --ptp host after it, with the deployment's own settings." >&2
             exit 1
         fi
         return
@@ -483,7 +483,7 @@ clone_repo() {
         return
     fi
 
-    if [ -d "${INSTALL_DIR}/.git" ]; then
+    if [ -e "${INSTALL_DIR}/.git" ]; then
         echo "[INFO] Repository already exists in ${INSTALL_DIR}, updating the driver submodules."
         ensure_git
         git -C "${INSTALL_DIR}" submodule update --init --recursive -- "${DRIVER_SUBMODULES[@]}"
@@ -598,27 +598,28 @@ check_archive_tree() {
 
 # Install the code from ARCHIVE in place of a clone (ADR 0016). An earlier
 # install's code is replaced; its environment (.venv, its CPython in .python)
-# and helpers (bin/: uv, testptp) stay.
-install_from_archive() {
+# and helpers (bin/: uv, testptp) stay. A subshell, whose exit removes the
+# unpacked copy.
+install_from_archive() (
     local tmp
     case "${INSTALL_DIR}" in
         ""|/)
             echo "[ERROR] Refusing to install into '${INSTALL_DIR}'." >&2
             exit 1 ;;
     esac
-    if [ -d "${INSTALL_DIR}/.git" ]; then
+    if [ -e "${INSTALL_DIR}/.git" ]; then # a file in a linked worktree
         echo "[ERROR] ${INSTALL_DIR} is a git checkout: update it with git, or remove it to install from an archive." >&2
         exit 1
     fi
     tmp="$(mktemp -d)"
+    trap 'rm -rf -- "${tmp}"' EXIT
     unpack_archive "${tmp}"
     check_archive_tree "${ARCHIVE_ROOT}"
     echo "[INFO] Installing ${ARCHIVE} into ${INSTALL_DIR}..."
     mkdir -p "${INSTALL_DIR}"
     find "${INSTALL_DIR}" -mindepth 1 -maxdepth 1 ! -name .venv ! -name .python ! -name bin -exec rm -rf {} +
     cp -a "${ARCHIVE_ROOT}/." "${INSTALL_DIR}/"
-    rm -rf "${tmp}"
-}
+)
 
 board_model() {
     # stderr silenced first: a failed input redirection reports before it.

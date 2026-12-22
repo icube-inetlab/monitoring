@@ -10,7 +10,9 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,7 +34,6 @@ from archive_download_support import (
     curl_calls,
     expected_error,
     installer_lines,
-    option,
     serve,
     write_curl_stub,
 )
@@ -41,6 +42,7 @@ from device_tree_support import fake_device_tree
 from drivers.registry import DRIVERS
 from service_support import service_stop_worst_case_s
 from shellcheck_support import shellcheck_at_error_level
+from signal_support import terminal_signals
 
 INSTALL_SH = Path(__file__).resolve().parent.parent / "install.sh"
 DOCKERFILE = INSTALL_SH.parent / "docker" / "Dockerfile"
@@ -156,6 +158,19 @@ CM4 = "Raspberry Pi Compute Module 4 Rev 1.1"
 CM5 = "Raspberry Pi Compute Module 5 Rev 1.0"
 PI4B = "Raspberry Pi 4 Model B Rev 1.5"
 
+# The .git of a linked worktree: a file naming the main checkout's directory for it.
+GITFILE = "gitdir: /srv/monitoring/.git/worktrees/bench\n"
+
+
+def _git_entry(directory: Path, linked: bool) -> Path:
+    """The .git making ``directory`` a git checkout: a directory, or a linked worktree's file."""
+    entry = directory / ".git"
+    if linked:
+        entry.write_text(GITFILE)
+    else:
+        entry.mkdir()
+    return entry
+
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 class TestDrivers:
@@ -203,8 +218,9 @@ class TestDrivers:
             f"git -C {target} submodule update --init --recursive -- {submodules}",
         ]
 
-    def test_an_existing_checkout_updates_the_driver_submodules_only(self, tmp_path):
-        (tmp_path / ".git").mkdir()
+    @pytest.mark.parametrize("linked", [False, True], ids=["checkout", "linked-worktree"])
+    def test_an_existing_checkout_updates_the_driver_submodules_only(self, tmp_path, linked):
+        _git_entry(tmp_path, linked)
         result, commands = call(f"INSTALL_DIR={tmp_path}; resolve_drivers; clone_repo")
         assert result.returncode == 0, result.stderr
         assert commands == [f"git -C {tmp_path} submodule update --init --recursive -- ppk2"]
@@ -1132,6 +1148,14 @@ class TestPtpContainerStack:
         run = self._main(tmp_path, ["--ptp", "host"], processes={"ptp4l": [4242], "phc2sys": [4243]})
         assert (run.result.returncode, run.calls) == (1, [])
         assert "outside this host's units: ptp4l[4242] phc2sys[4243]" in run.result.stderr
+        # The steps that work, in order: install-docker.sh --ptp host alone would
+        # be refused, the host's units not being installed yet.
+        steps = run.result.stderr.splitlines()[-1]
+        assert steps.startswith("[ERROR] Stop what runs it (a container: sudo docker stop -t 35 "
+                                "<its name>), then run this again; "), steps
+        places = [steps.find(step) for step in (
+            "docker stop -t 35 ", "run this again", "install-docker.sh --ptp host")]
+        assert places == sorted(places) and places[0] > 0, steps
 
     @pytest.mark.parametrize(("args", "env"), [
         ([], {"PTP_STACK": "ptp-container"}), (["--ptp", "ptp-container"], {}),
@@ -2465,17 +2489,80 @@ class TestArchive:
         assert result.returncode == 1
         assert message in result.stderr
 
-    def test_a_git_checkout_is_not_overwritten(self, tmp_path):
+    @pytest.mark.parametrize("linked", [False, True], ids=["checkout", "linked-worktree"])
+    def test_a_git_checkout_is_not_overwritten(self, tmp_path, linked):
         source = tmp_path / "source"
         _tree(source / "monitoring")
         archive = _pack(source, tmp_path / "m.tar.gz")
         target = tmp_path / "opt"
-        (target / ".git").mkdir(parents=True)
-        result, _ = call(f"INSTALL_DIR={target}; ARCHIVE={archive}; resolve_drivers; "
-                         "install_from_archive")
-        assert result.returncode == 1
+        target.mkdir()
+        entry = _git_entry(target, linked)
+        result, commands = call(f"INSTALL_DIR={target}; ARCHIVE={archive}; resolve_drivers; "
+                                "install_from_archive")
+        assert (result.returncode, commands) == (1, [])
         assert "is a git checkout" in result.stderr
         assert sorted(p.name for p in target.iterdir()) == [".git"]
+        assert (entry.read_text() == GITFILE) if linked else entry.is_dir()
+
+    # The unpacked copy goes with the installer, however the install ends (the
+    # successes and the failed downloads: TestArchiveDownload's).
+
+    @pytest.mark.parametrize("ending", ["corrupt", "not-the-project", "failed-copy"])
+    def test_a_failed_install_leaves_no_temporary_directory(self, tmp_path, ending):
+        source, archive = tmp_path / "source", tmp_path / "m.tar.gz"
+        if ending == "corrupt":
+            archive.write_text("not a gzip file")
+        elif ending == "not-the-project":
+            (source / "x").mkdir(parents=True)
+            _pack(source, archive)
+        else:
+            _tree(source / "monitoring")
+            _pack(source, archive)
+        tmpdir, made = tmp_path / "tmpdir", tmp_path / "made"
+        tmpdir.mkdir()
+        result, commands = call("\n".join([
+            f'mktemp() {{ command mktemp "$@" | tee -a {shlex.quote(str(made))}; }}',
+            "cp() { return 1; }" if ending == "failed-copy" else "",
+            f"INSTALL_DIR={tmp_path / 'opt'}; main --archive {archive}"]),
+            {"INSTALL_SERVICES": "0", "TMPDIR": str(tmpdir)})
+        assert result.returncode != 0
+        assert commands == []
+        # The control: one was made there.
+        assert [Path(line).parent for line in made.read_text().splitlines()] == [tmpdir]
+        assert list(tmpdir.iterdir()) == []
+
+    @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["ctrl-c", "sigterm"])
+    def test_an_interrupted_install_leaves_no_temporary_directory(self, tmp_path, sig):
+        # To the whole group, as a terminal sends it, while tar unpacks.
+        archive = tmp_path / "m.tar.gz"
+        archive.write_text("never read")
+        stubs, tmpdir, unpacking = tmp_path / "stubs", tmp_path / "tmpdir", tmp_path / "unpacking"
+        stubs.mkdir()
+        tmpdir.mkdir()
+        (stubs / "tar").write_text(
+            f"#!/bin/sh\ntouch {shlex.quote(str(unpacking))}\nexec sleep 30\n")
+        (stubs / "tar").chmod(0o755)
+        proc = subprocess.Popen(
+            ["bash", "-c", _script(f"INSTALL_DIR={tmp_path / 'opt'}; main --archive {archive}")],
+            env={"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "INSTALL_SERVICES": "0",
+                 "TMPDIR": str(tmpdir)},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            start_new_session=True, preexec_fn=terminal_signals)
+        try:
+            deadline = time.monotonic() + 30
+            while not unpacking.exists():
+                assert proc.poll() is None and time.monotonic() < deadline, "never unpacked"
+                time.sleep(0.05)
+            assert len(list(tmpdir.iterdir())) == 1
+            os.killpg(proc.pid, sig)
+            out, _ = proc.communicate(timeout=20)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        assert proc.returncode != 0
+        assert _commands(out) == []
+        assert list(tmpdir.iterdir()) == []
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["normal", "caller-disables-errexit"])
@@ -4019,11 +4106,8 @@ class TestArchiveDownload:
         assert run.later == [], run.later
         assert run.tree() == run.before
         assert "Installing" not in run.result.stdout, run.result.stdout
-        # Nothing unpacked either: in the temporary directory at most the download.
-        output = Path(option(run.curl[0], "--output", "-o"))
-        left = sorted(run.tmpdir.rglob("*"))
-        assert [p for p in left if not p.is_dir()] in ([], [output]), left
-        assert [p for p in left if p.is_dir()] in ([], [output.parent]), left
+        # Nothing left in the temporary directory, the download included.
+        assert sorted(run.tmpdir.rglob("*")) == []
 
     def _policy(self, run: DownloadRun, url: str) -> None:
         """One curl call with the bounded policy, its body into the temporary directory,
