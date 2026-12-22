@@ -375,7 +375,8 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
     `get_samples()` then `digital_channels()`. It declares `sample_rate_hz` =
     100 000.
 - `picoscope_adapter.py`: the PicoScope as `DRIVER` (S8, S9). The parent never
-  loads Pico's SDK; everything that does runs in the spawn helper:
+  loads Pico's SDK: what it needs from it runs in the spawn helper, and the
+  reader loads its own:
   - importing the adapter checks there that the SDK loads
     (`picoscope_mso.sdk.check_loadable`) and raises its error again here, so
     `load_driver("picoscope")`, and `--list-drivers`, tell a missing submodule,
@@ -709,8 +710,7 @@ the last teardown step is `data_collector` flushing its queue backlog, and that
 backlog grows with run duration, so a fixed wall-clock budget cannot bound it
 without discarding measured data. It escalates only when nothing has been
 delivered for `GRACEFUL_STOP_TIMEOUT_S` (the acquisition is stuck) or when the
-`GRACEFUL_STOP_MAX_S` ceiling is reached, and the `stop` reply reports which of
-the two happened. The escalation is `SIGTERM` then
+`GRACEFUL_STOP_MAX_S` ceiling is reached. The escalation is `SIGTERM` then
 `SIGKILL` **on the whole process group**, not just the main PID. `monitor.py` is
 spawned with `start_new_session=True`, so it leads its own process group; killing
 the group is required because its `multiprocessing` workers (one of which holds
@@ -790,8 +790,8 @@ time, so below 1x means a backlog:
 
 Reduced rates now run above real time. **Full rate is still marginally below**,
 where the remaining cost is the output path rather than the decode, so a long
-full-rate acquisition still accumulates a backlog (six times slower than before)
-- prefer a reduced `--samples` for long sessions. The ADC conversion is still
+full-rate acquisition still accumulates a backlog (six times slower than before):
+prefer a reduced `--samples` for long sessions. The ADC conversion is still
 intentionally un-vectorized (ADR 0003); what changed is that its *inputs* are no
 longer re-derived per sample (ADR 0010).
 

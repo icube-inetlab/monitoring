@@ -23,7 +23,7 @@ picoscope = [
 adecwatts = [
     "pyserial>=3.5",
 ]
-# The read-only MCP39F driver's serial port.
+# The MCP39F511N driver's serial port (ADR 0023).
 mcp39f = [
     "pyserial>=3.5",
 ]

@@ -30,18 +30,17 @@ limitations still apply. See
 [hardware validation](hardware-validation.md#cm5-usb-hub-workaround).
 
 It asks for bare metal (`install.sh`) or Docker (`install-docker.sh`, arm64
-or x86_64), the drivers (preselected from the USB devices found; a CP2102,
-the Adecwatts MV2's generic USB-serial chip, and an MCP2221, the MCP39F511N
+or x86_64), the drivers (preselected: `ppk2`, and `picoscope` when found on
+USB; a CP2102, the Adecwatts MV2's generic USB-serial chip, and an MCP2221, the MCP39F511N
 board's, are reported but never ticked),
 where the PPS/PTP stack runs (host, container, a container of its own or none,
 never two: ADR 0016, ADR 0022; not the monitoring container with records
 drivers only on Docker, the Adecwatts MV2, the MCP39F511N or both, ADR 0021,
 ADR 0023; on bare metal, the PTP container only when one
 runs; preselected: the place the deployment in place uses, its `.env`'s or
-its units', even when they are not all active; a new install gets
-`container`, or `none` with records drivers only on Docker, never the PTP
-container nor the `host` whose units the wizard would install), the TCP
-service as a systemd unit on bare metal, the Docker names and endpoints, the
+its units', even when they are not all active; a new install gets `host` on
+bare metal, `container` on Docker, or `none` there with records drivers
+only), the TCP service as a systemd unit on bare metal, the Docker names and endpoints, the
 Adecwatts MV2's and the MCP39F511N's TOML and serial port, and, on bare
 metal only, adding the non-root user who ran `sudo` to those of `dialout` and
 `gpio` that exist and it is not in yet. With the MV2 on Docker it asks for its
@@ -137,9 +136,10 @@ installers' own flags.
 Run as root (`sudo ./install.sh`) from a checkout or an unpacked archive. The
 script:
 
-- clones the project into `/opt/monitoring` (if not already present), checking
-  out the submodule of each selected driver only, or installs it from an
-  archive (`--archive`, [below](#installing-from-an-archive));
+- clones the project into `/opt/monitoring`, checking out the submodule of each
+  selected driver only, or installs it from an archive (`--archive`,
+  [below](#installing-from-an-archive)). A clone already there keeps its
+  commit: to update, `sudo git -C /opt/monitoring pull` first;
 - creates and configures the Python environment in `/opt/monitoring/.venv`
   using `uv`, with the board extra (`cm4`/`cm5`) and each selected driver's
   extra, on the Python 3.12 the project pins (a CPython that uv downloads, when
@@ -173,7 +173,7 @@ after it, `sudo DRIVERS=ppk2,picoscope ./install.sh`):
 | `--ptp host`, `container` or `ptp-container` (`PTP_STACK`) | where the PPS/PTP stack runs, never split ([One PPS/PTP stack](#one-ppsptp-stack)); asked on a terminal, else `host` |
 | `INSTALL_SERVICES=0` | install no PPS/PTP unit, for a host without PPS/PTP |
 | `STOP_HOST_PTP=1` | with a container's stack, stop and disable the host's units without asking |
-| `--tcp-service` (`TCP_SERVICE=1`) | the TCP service as the unit `monitoring-service` ([below](#the-tcp-service-unit)), with `MONITORING_CONTROL_ADDR`, `MONITORING_DATA_ADDR` and, with `adecwatts`, `MONITORING_ADECWATTS_CONFIG` |
+| `--tcp-service` (`TCP_SERVICE=1`) | the TCP service as the unit `monitoring-service` ([below](#the-tcp-service-unit)), with `MONITORING_CONTROL_ADDR`, `MONITORING_DATA_ADDR` and each records driver's TOML, `MONITORING_ADECWATTS_CONFIG` and `MONITORING_MCP39F_CONFIG` |
 | `--archive FILE` or URL (`ARCHIVE`) | install from an archive instead of a clone ([below](#installing-from-an-archive)) |
 | `FORCE_EXTRA=cm4` or `cm5` | the board's extra instead of the detected one; set but empty: no GPIO extra; any other value is refused before any change |
 | `TESTPTP_REF` | the Linux ref `testptp.c` is fetched from (default `master`; [below](#testptp-source-acquisition)) |
@@ -275,8 +275,8 @@ and what the package installs: the driver's
 The Adecwatts MV2 needs a TOML that declares the device, its modules and its
 channels (`adecwatts/examples/adecwatts.example.toml`;
 `adecwatts/docs/configuration.md`); `monitoring --driver adecwatts
---driver-config <toml> --check` checks it against the device. The user
-reading its port needs the `dialout` group. The TCP service unit reads it from
+--driver-config <toml> --format rich --check` checks it against the device. The
+user reading its port needs the `dialout` group. The TCP service unit reads it from
 `MONITORING_ADECWATTS_CONFIG` in `/etc/default/monitoring-service`: without
 it, the service refuses an `adecwatts` start (ADR 0021). `install.sh` writes
 that line:

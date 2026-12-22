@@ -19,7 +19,7 @@ third driver, the **Adecwatts MV2 / 6I** mains wattmeter, is a *records*
 driver (ADR 0021): it timestamps on the host clock and formats its own lines
 (legacy, or rich JSON records of voltage, current and power per channel).
 The fourth driver, **MCP39F511N**, uses the same records boundary and neutral
-configuration/channel options (ADR 0023). It polls registers at 50 Hz, one
+configuration/channel options (ADR 0023). It polls registers, one
 result per 2^N line cycles: N=0 (about 50 results/s) without `-s`, N set
 from `-s` at each run's start, its only write (ADR 0024); required TOML
 resolutions determine units.
@@ -63,7 +63,7 @@ history starts at the publication commit.
   docs. Validated from the host and through a service
   ([`hardware-validation.md`](hardware-validation.md)). Installed as the MV2: `install.sh` (CLI, and the
   TCP unit with `MONITORING_MCP39F_CONFIG`) and `install-docker.sh`
-  (`MCP39F_CONFIG`, `MCP39F_PORT`); wizard support deferred.
+  (`MCP39F_CONFIG`, `MCP39F_PORT`).
 - Driver boundary: `drivers/` -- the device-agnostic interface, error taxonomy,
   driver registry, spawn helper and the PPK2, PicoScope, Adecwatts and MCP39F adapters (ADR 0013, 0021). `monitor.py` selects the driver
   and unit (`--driver`, `--device`), checks the options against the driver's

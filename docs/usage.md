@@ -34,8 +34,7 @@ The TCP service takes the same options as JSON
 Configuration files and channel selection are independent driver capabilities
 ([ADR 0023](adr/0023-driver-neutral-configuration.md)). The MV2 and MCP39F support
 both; the PPK2 and PicoScope support neither. A records pipeline alone enables
-neither option. A refused option fails before hardware is opened. Use full option
-names: `--dr` through `--drive` and `--c` / `--ch` are now ambiguous; the old
+neither option. Use full option names: `--dr` through `--drive` and `--c` / `--ch` are now ambiguous; the old
 `--adecwatts-config` / `--adecwatts-channels` names have no aliases.
 
 - PicoScope start-up: detection runs in a short-lived helper process, so the
@@ -152,13 +151,13 @@ A records driver's rich lines end with `"\n"` everywhere.
   (N=4). The run's start writes N when the chip holds another; `--check`
   never writes. Polling is every 10 ms at N=0, 20 ms otherwise. Mains silence emits
   events and resumes in a new segment; after a mains return the chip's
-  start-up adds two short silences and unflagged first results (zeros, then
-  about 240 V), marked by `status_changed` events; the run re-writes N after
-  such a restart (an `accumulation_n_set` event). Port loss ends the run. No
-  energy or calibration writes. With `-s N`, the first bucket's rows can
-  precede the `run` record's `t` by less than 1/N s, as for the MV2, and a
-  bucket's events come out when it closes, that is when the meter answers
-  again. Formats and limits:
+  first results are not valid and carry no flag (zeros, then up to about
+  400 V at N=0); `status_changed` events come with them. The run writes its N
+  again if the restart changed it (an `accumulation_n_set` event). Port loss
+  ends the run. No energy or calibration writes. With `-s N`, the first
+  bucket's rows can precede the `run` record's `t` by less than 1/N s, as for
+  the MV2, and a bucket's events come out when it closes, that is when the
+  meter answers again. Formats and limits:
   [`mcp39f/docs/output-formats.md`](https://github.com/icube-inetlab/mcp39f-api-python/blob/HEAD/docs/output-formats.md),
   [`mcp39f/docs/capabilities.md`](https://github.com/icube-inetlab/mcp39f-api-python/blob/HEAD/docs/capabilities.md).
 
@@ -169,7 +168,7 @@ the benches:
 ## Channel mapping and wiring
 | Signal | PPK2 | PicoScope 2000A MSO |
 |--------|------|---------------------|
-| current (uA) | calibrated ADC (the frozen measurement core) | CH A volts / (shunt_ohm * gain), DC coupling, a range of the model |
+| current | calibrated ADC (the frozen measurement core) | CH A volts / (shunt_ohm * gain), DC coupling, a range of the model |
 | D0: PPS | bit 0 of the digital word | PORT0 bit 0 |
 | D1: Unix time, RS232 110 baud | bit 1 of the digital word | PORT0 bit 1 |
 | unused | D2..D7 | CH B disabled; PORT0 D2..D7 ignored; PORT1 disabled |

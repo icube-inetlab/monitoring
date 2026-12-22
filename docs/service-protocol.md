@@ -61,8 +61,7 @@ that changed since its last `status` cannot turn one into the other:
   the run's `rows`.
 - A run whose stream is still arriving is still `running` (ADR 0018): its
   `stop` waits for its rows; `power_off` is refused until it has ended.
-- A repeated `stop` of one run gets the same reply as the first, which it
-  waits for.
+- A `stop` repeated before the first one has replied gets the same reply.
 - `power_off` never cuts a run, another client's included: send `stop`, then
   `power_off`. A repeated `power_off` gets `already_off`.
 
@@ -238,8 +237,7 @@ for each registered driver that requires a configuration file. Its internal
 `driver_configs` mapping keeps those paths separate; a start receives only its
 driver's path, passed to `monitor.py` as `--driver-config`. The MV2 keeps
 `MONITORING_ADECWATTS_CONFIG`; no client parameter can supply or replace it.
-MCP39F uses `MONITORING_MCP39F_CONFIG`; its installer does not yet manage
-that variable. Start a host-run service with it supplied explicitly.
+MCP39F uses `MONITORING_MCP39F_CONFIG`. The installers set both.
 The JSON `channels` field, its syntax and its null handling are unchanged.
 A driver without channel selection refuses a supplied `channels` with
 `'channels' does not apply to driver <driver>: it has no channel selection`
@@ -299,7 +297,7 @@ driver timestamps, aligns and formats its own lines
 `adecwatts/docs/output-formats.md` and `adecwatts/docs/capabilities.md`).
 `samples` absent writes every value: 100 rows/s per 6I series, 25 per master
 series (the master's values are fresh one frame in four); `samples` N (1..100)
-writes one row per series every 1/N s. `pps_ptp` absent or false changes
+writes at most one row per series every 1/N s. `pps_ptp` absent or false changes
 nothing. The `argv` carries `--driver-config` with the node's file:
 
 ```
@@ -400,8 +398,8 @@ a single missed PPS edge, written as two seconds (ADR 0015, amendment 5), the
 closing edge brings both seconds' blocks at once, after about two seconds of
 silence.
 
-`--no-pps-ptp` mode does not behave this way; it writes on every queue chunk,
-i.e. every few milliseconds. A consumer that needs a steady trickle more than it
+`--no-pps-ptp` mode does not behave this way; it writes each row as soon as
+its samples are in, after a 0.5 s warm-up. A consumer that needs a steady trickle more than it
 needs PPS-anchored timestamps should use that mode.
 
 **A consumer must therefore not treat a ~1 s silence on the data socket as a
@@ -432,8 +430,8 @@ Consequences for a client:
 The service keeps waiting for as long as the acquisition is still delivering
 measurements. It only escalates to `SIGTERM`/`SIGKILL` when nothing has been
 delivered for a while (the acquisition is stuck, so waiting would achieve
-nothing) or when an absolute ceiling is reached. The `stop` field says which
-happened:
+nothing) or when an absolute ceiling is reached. The `stop` field says how
+it ended:
 
 | `stop` | Meaning |
 |--------|---------|

@@ -10,7 +10,7 @@ and do not replace them. They come from section 7 of
 below are ADR 0013's addenda (A2 to A25), where every bench run is recorded
 with its setup, commands and figures, for V4 the effort's phases (P2, P5) and
 the driver's procedures H1 to H19 ([V4](#v4----adecwatts-mv2)), and for V5
-that effort's P6 and the driver's tests M1 to M13 ([V5](#v5----mcp39f511n)).
+that effort's P6 and the driver's tests M1 to M16 ([V5](#v5----mcp39f511n)).
 The commits cited here up to 2026-12-04 belong to the development history
 before publication, kept in the laboratory's internal repository; the public
 history starts at the publication commit, and later records cite its commits.
@@ -558,14 +558,15 @@ line, and the session leaves no `process.pid`. A refused request
 
 **In the container.** The same client, against an image built with the
 PicoScope ([`../docker/README.md`](../docker/README.md#build)) and run as the
-deploy compose file does, its endpoints on the loopback. The container runs its
-own PTP, so on a host with the units stop them first (one PTP owner), and
-restore them afterwards as in [Preparing a session](#preparing-a-session):
+deploy compose file does, its endpoints on the loopback. The container uses the
+same ports and runs its own PTP: first stop the service above and, on a host
+with them, the units, and restore them afterwards as in
+[Preparing a session](#preparing-a-session):
 
 ```sh
 docker build -f docker/Dockerfile --build-arg DRIVERS=ppk2,picoscope -t monitoring-service:pico .
 sudo systemctl stop pps-enable ptp4l-client phc2sys-client
-docker run -d --name monitoring-pico --network host --init --privileged --stop-timeout 35 \
+docker run -d --name monitoring-pico --network host --privileged --stop-timeout 35 \
     -v /dev/bus/usb:/dev/bus/usb -e PTP_IFACE=eth0 \
     -e MONITORING_CONTROL_ADDR=127.0.0.1:9000 -e MONITORING_DATA_ADDR=127.0.0.1:9001 \
     monitoring-service:pico

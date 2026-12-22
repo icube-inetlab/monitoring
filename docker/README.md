@@ -130,7 +130,7 @@ Inside the container, these variables steer the entrypoint and the service
 | `PTP_IFACE`, `PTP_DEVICE` | `eth0`, `/dev/ptp0` | the NIC `ptp4l` runs on and the PHC whose periodic output is the PPS |
 | `MONITORING_LOG_LEVEL` | `INFO` | the service's log level (`service/server.py`) |
 | `MONITORING_DIR` | the repository root | where the service finds `monitor.py` and keeps `process.pid` |
-| `SELFTEST`, `SELFTEST_PTP_WAIT` | unset, `15` | run pytest with these flags instead of the service, after that many seconds for PTP (the `docker` test tier) |
+| `SELFTEST`, `SELFTEST_PTP_WAIT` | unset, `15` | run pytest with these flags instead of the service, after that many seconds for PTP (the `docker` test tier); the image must be built with `INSTALL_DEV=1` |
 
 The development compose file ([docker-compose.yml](docker-compose.yml)) also
 takes `MONITORING_GPIO_EXTRA` (default `cm4`), the image's `GPIO_EXTRA` build
@@ -225,8 +225,8 @@ Pico's native `libps2000a` from Pico's apt repository,
 `https://labs.picotech.com/picoscope7/debian/`). This project never
 redistributes `libps2000a`: build such an image on the node that runs it, and
 never push it to a registry. Build on the host that runs it (or with `docker
-buildx --platform linux/arm64` for a Pi). `adecwatts` adds the Adecwatts MV2
-driver (the `adecwatts` extra, pyserial; submodule `adecwatts`).
+buildx --platform linux/arm64` for a Pi). `adecwatts` and `mcp39f` add the
+records drivers (the extra and the submodule of the same name, pyserial).
 
 ## An Adecwatts MV2 host
 
@@ -441,9 +441,9 @@ docker exec monitoring-service /opt/monitoring/bin/testptp -d /dev/ptp0 -p 10000
 ```
 
 Timestamps then land exactly on second boundaries again (`1786014328.000000`),
-which is the signature to check. `entrypoint.sh` does this by itself at every
-start, once `ptp4l` reports `SLAVE` (`PPS_REARM_TIMEOUT`, `PPS_REARM_INTERVAL`),
-so restarting the container is the other way out.
+which is the signature to check. Restarting the stack does this too, once
+`ptp4l` reports `SLAVE`: `docker restart` the container that runs it or, with
+the host's units, `sudo systemctl restart pps-enable.service`.
 
 ## Status
 
@@ -522,10 +522,10 @@ power-only session and powers the DUT off, like any other. Details in
 
 ### Without the service
 
-The CLI still does this on its own, which is the route on a node with no service
-running (or an `install.sh` deployment -- see the
-[docs/usage.md](../docs/usage.md#programming-a-dut-cabled-in-ampere-meter-mode)). Inside the
-container:
+The CLI also powers a DUT without acquiring (`--power-only`), which is the route
+on a node with no service running (or an `install.sh` deployment -- see
+[docs/usage.md](../docs/usage.md#programming-a-dut-cabled-in-ampere-meter-mode)).
+Inside the container:
 
 ```sh
 # DUT powered, no acquisition (returns immediately, the process stays in background)
