@@ -110,7 +110,7 @@ Manage the deployed service afterwards:
 
 ```sh
 docker logs -f monitoring-service
-docker compose -p monitoring -f /opt/monitoring-docker/docker-compose.yml down
+(cd /opt/monitoring-docker && docker compose down)
 ```
 
 If the host's systemd PPS/PTP services (from `install.sh`) are in use and the
@@ -148,35 +148,31 @@ submodules of the image's drivers are checked out.
 ```sh
 # 1) bring the checkout to the wanted commit (however this host receives it)
 sudo git -C /opt/monitoring pull
-sudo git -C /opt/monitoring submodule update --init --recursive ppk2   # + picoscope_mso, adecwatts
+sudo git -C /opt/monitoring submodule update --init --recursive ppk2   # + picoscope_mso, adecwatts, mcp39f
 
-# 2) rebuild the image (build context = the repository root) with what the
-#    deployed image has: its drivers and its board's GPIO extra (cm4, cm5, or
-#    empty for none); the Dockerfile's defaults are DRIVERS=ppk2, GPIO_EXTRA=cm4
+# 2) rebuild the image (build context = the repository root) under the deployed
+#    image's name (MONITORING_IMAGE_NAME in the deployment's .env) with what it
+#    has: its drivers and its board's GPIO extra (cm4, cm5, or empty for none);
+#    the Dockerfile's defaults are DRIVERS=ppk2, GPIO_EXTRA=cm4
 sudo docker build -f /opt/monitoring/docker/Dockerfile -t monitoring-service \
     --build-arg DRIVERS=ppk2 --build-arg GPIO_EXTRA=cm4 /opt/monitoring
 
 # 3) swap the running container for one on the new image
-docker compose -p monitoring -f /opt/monitoring-docker/docker-compose.yml up -d --force-recreate
+(cd /opt/monitoring-docker && docker compose up -d --force-recreate monitoring)
 ```
 
-`-p monitoring` is the Compose project `install-docker.sh` uses; without it,
-Compose derives the project from the file's directory (`monitoring-docker`), does
-not recognize the deployed container as its own, and tries to **create** one
-instead of replacing it -- colliding with the fixed `container_name`. (A
-deployment whose directory holds the `.env` install-docker.sh writes since ADR
-0016 names its project there, `COMPOSE_PROJECT_NAME`.) Step 3 **interrupts any running acquisition** and restarts
-the container's `ptp4l`/`phc2sys`, so do it between runs and let PTP re-converge
-(check `docker logs -f monitoring-service` for the ptp4l `SLAVE` state) before
-trusting the timestamps. With the PTP container (`ptp-container`, below), name
-the service, `... up -d --force-recreate monitoring`: the PTP container keeps
-running, and PTP and the PPS are left alone.
+The `.env` in that directory names the deployment's project and compose files, so
+give neither `-p` nor `-f`: `-f` alone would drop a records driver's port and
+TOML. Step 3 **interrupts any running acquisition**. When this container runs the
+PPS/PTP stack, it restarts `ptp4l`/`phc2sys` too: let PTP re-converge (check
+`docker logs -f monitoring-service` for the ptp4l `SLAVE` state) before trusting
+the timestamps. A PTP container (`ptp-container`, below) keeps running.
 
 A host installed from an archive has no checkout to pull (`/opt/monitoring` has
-no `.git`): run `install-docker.sh --archive <new archive>` again, with the
-deployment's settings (its `.env` records them; the `MONITORING_*` names if
-they were overridden). It rebuilds the image and replaces the container the
-same way.
+no `.git`): run `install-docker.sh --archive <new archive>` again with all the
+first run's settings, `DRIVERS` (default `ppk2`), `--ptp` and a records driver's
+TOML and port included: the `.env` does not hold them all. It rebuilds the image
+and recreates the deployment's containers, a PTP container included.
 
 On a second host of the same architecture, copy the image instead of building it
 twice, then run step 3 there. An image built with the PicoScope holds Pico's

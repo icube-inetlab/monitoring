@@ -6,8 +6,7 @@
 # deleted once the image is built; this small manifest is the ONLY file kept on
 # the host (copied to a stable directory, default /opt/monitoring-docker) so the
 # container can be managed afterwards:
-#   docker compose -p monitoring -f docker-compose.yml up -d
-#   docker compose -p monitoring -f docker-compose.yml down
+#   cd /opt/monitoring-docker && docker compose up -d   # or: down
 #
 # `privileged` grants every device present when the container starts; the USB
 # mount below lets the PicoScope be plugged in or re-enumerated afterwards.
