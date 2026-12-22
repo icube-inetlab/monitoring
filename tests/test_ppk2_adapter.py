@@ -25,6 +25,46 @@ from ppk2_support import FakeDevice
 INFO = DeviceInfo(driver="ppk2", model="PPK2", serial="E6F6FC62", location="/dev/ttyACM0")
 
 
+class Port:
+    """The serial port of a real PPK2_API; answers its n-th metadata request with ``answers[n]``."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.requests = 0
+        self.pending = b""
+
+    @property
+    def in_waiting(self):
+        return len(self.pending)
+
+    def write(self, data):
+        if data == b"\x19":  # GET_META_DATA
+            self.pending += self.answers[self.requests].encode()
+            self.requests += 1
+
+    def read(self, size):
+        data, self.pending = self.pending[:size], self.pending[size:]
+        return data
+
+    def reset_input_buffer(self):
+        self.pending = b""
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def real_api(monkeypatch):
+    """Open a real PPK2_API on a Port with the given metadata answers, its voltage set."""
+    def open_api(*answers):
+        monkeypatch.setattr("ppk2.ppk2.EfficientSerial", lambda port, **kwargs: Port(answers))
+        api = PPK2_API("/dev/ttyACM0")
+        api.set_source_voltage(3300)  # without one, no sample decodes
+        return api
+
+    return open_api
+
+
 class TestRegistration:
     def test_load_driver_returns_the_adapter_driver(self):
         # The real registry entry and the real import, PPK2 driver included.
@@ -443,8 +483,10 @@ class TestReadCalibration:
         def get_modifiers(self):
             self.reads += 1
             self.events.append(("read",))
-            if self.reads >= self.calibrated_after:
-                self.modifiers["Calibrated"] = True
+            if self.reads < self.calibrated_after:
+                return None
+            self.modifiers["Calibrated"] = "0"
+            return True
 
         @property
         def ser(self):
@@ -474,3 +516,26 @@ class TestReadCalibration:
         device = self.Device(calibrated_after=99)
         assert ppk2_adapter.read_calibration(device, attempts=4) is False
         assert device.reads == 4
+
+    # Answers of the real unit's form. The malformed one stores its marker, and
+    # a first number, before the number that cannot be read.
+    GOOD = "Calibrated: 0\nR0: 1001.5\nR1: 101.5\nEND\n"
+    MALFORMED = "Calibrated: 0\nR0: 7.5\nR1: 1o1.5\nEND\n"
+    UNMARKED = "R0: 1001.5\nR1: 101.5\nEND\n"
+
+    @pytest.mark.parametrize("answers, accepted", [
+        ([GOOD], True),
+        ([MALFORMED] * 3, False),
+        ([MALFORMED, UNMARKED], False),
+        ([MALFORMED, GOOD], True),
+    ], ids=["good", "malformed", "malformed-then-unmarked", "malformed-then-good"])
+    def test_only_a_whole_marked_answer_is_accepted(self, monkeypatch, real_api, answers, accepted):
+        # Through the driver's own parser. A malformed answer leaves default
+        # numbers in place: accepting it measures with a wrong calibration.
+        monkeypatch.setattr(ppk2_adapter.time, "sleep", lambda _: None)
+        api = real_api(*answers)
+        assert ppk2_adapter.read_calibration(api, attempts=len(answers)) is accepted
+        assert api.ser.requests == len(answers)
+        if accepted:
+            assert api.modifiers["Calibrated"] == "0"
+            assert (api.modifiers["R"]["0"], api.modifiers["R"]["1"]) == (1001.5, 101.5)

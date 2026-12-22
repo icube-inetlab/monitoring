@@ -103,14 +103,15 @@ def read_calibration(ppk2_device: PPK2_API, attempts: int = 5) -> bool:
     The device may still be streaming binary samples from a previous session; a
     failed read would silently leave the default modifiers in place and corrupt
     every current measurement. So flush stale bytes and retry, and let the caller
-    abort rather than measure uncalibrated.
+    abort rather than measure uncalibrated. A malformed answer stores the entries
+    before its error: an attempt counts only if its whole answer parses.
     """
     for _ in range(attempts):
         ppk2_device.stop_measuring()
         time.sleep(0.1)
         ppk2_device.ser.reset_input_buffer()
-        ppk2_device.get_modifiers()
-        if ppk2_device.modifiers["Calibrated"] is not None:
+        ppk2_device.modifiers["Calibrated"] = None
+        if ppk2_device.get_modifiers() and ppk2_device.modifiers["Calibrated"] is not None:
             return True
     return False
 
