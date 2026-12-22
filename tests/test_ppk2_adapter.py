@@ -540,8 +540,8 @@ class TestReadCalibration:
     def test_reports_failure_after_the_attempts(self, monkeypatch):
         monkeypatch.setattr(ppk2_adapter.time, "sleep", lambda _: None)
         device = self.Device(calibrated_after=99)
-        assert ppk2_adapter.read_calibration(device, attempts=4) is False
-        assert device.reads == 4
+        assert ppk2_adapter.read_calibration(device) is False
+        assert device.reads == 5
 
     # Answers of the real unit's form. The malformed one stores its marker, and
     # a first number, before the number that cannot be read.
@@ -565,3 +565,25 @@ class TestReadCalibration:
         if accepted:
             assert api.modifiers["Calibrated"] == "0"
             assert (api.modifiers["R"]["0"], api.modifiers["R"]["1"]) == (1001.5, 101.5)
+
+    # Refused at its last number, every value before it stored.
+    MALFORMED_LATE = "Calibrated: 0\nHW: 9\nO0: 40\nR0: 7.5\nGS0: 3\nUG0: 2\nUG4: 1o0\nEND\n"
+
+    @pytest.mark.parametrize("good", ["Calibrated: 0\nR0: 0\nR1: 101.5\nEND\n",
+                                      "Calibrated: 0\nR1: 101.5\nEND\n"], ids=["null", "absent"])
+    def test_a_good_answer_without_an_r0_measures_with_the_default_one(self, monkeypatch, real_api,
+                                                                       good):
+        # Whatever refused answers came before it: the same raw samples, all in
+        # range 0, decode as on a device that gave only the good answer.
+        monkeypatch.setattr(ppk2_adapter.time, "sleep", lambda _: None)
+        raw = struct.pack("<3I", 500, 1000, 16000)
+        retried = real_api(self.MALFORMED, self.MALFORMED_LATE, good)
+        assert ppk2_adapter.read_calibration(retried, attempts=3) is True
+        currents, _ = retried.get_samples(raw)
+
+        direct = real_api(good)
+        assert ppk2_adapter.read_calibration(direct, attempts=1) is True
+        assert len(currents) == 3
+        assert currents == direct.get_samples(raw)[0]
+        assert retried.modifiers == direct.modifiers
+        assert (retried.modifiers["R"]["0"], retried.modifiers["R"]["1"]) == (1031.64, 101.5)

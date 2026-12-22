@@ -6,6 +6,7 @@ and calibrates the device, which the reader and the collector inherit through
 ``fork``.
 """
 
+import copy
 import logging
 import subprocess
 import termios
@@ -90,13 +91,15 @@ def read_calibration(ppk2_device: PPK2_API, attempts: int = 5) -> bool:
     failed read would silently leave the default modifiers in place and corrupt
     every current measurement. So flush stale bytes and retry, and let the caller
     abort rather than measure uncalibrated. A malformed answer stores the entries
-    before its error: an attempt counts only if its whole answer parses.
+    before its error: an attempt starts from the defaults and counts only if its
+    whole answer parses.
     """
+    defaults = {**copy.deepcopy(ppk2_device.modifiers), "Calibrated": None}
     for _ in range(attempts):
         ppk2_device.stop_measuring()
         time.sleep(0.1)
         ppk2_device.ser.reset_input_buffer()
-        ppk2_device.modifiers["Calibrated"] = None
+        ppk2_device.modifiers = copy.deepcopy(defaults)
         if ppk2_device.get_modifiers() and ppk2_device.modifiers["Calibrated"] is not None:
             return True
     return False
