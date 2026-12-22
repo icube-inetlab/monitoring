@@ -66,8 +66,10 @@ install it (ADR 0019, amendment 5).
 
 On Docker, `host` is offered when the host's three PPS/PTP units are active,
 or when `install.sh` can install them: no container runs the stack (stop it
-first, then run the wizard again), and `/opt/monitoring` is not a git checkout
-that an archive would overwrite. When the units are not all active, the wizard
+first, then run the wizard again), and `/opt/monitoring` is neither a git
+checkout that an archive would overwrite nor, without an archive, a tree that
+an archive installed: only another archive updates that one. The same holds
+for bare metal. When the units are not all active, the wizard
 runs `install.sh --ptp host` first, then `install-docker.sh --ptp host`
 (ADR 0019, amendment 2). The `install.sh` run is the whole bare-metal install
 without the TCP unit: `/opt/monitoring`, its environment, the `monitoring`
@@ -99,13 +101,15 @@ name has two characters at least), an endpoint's host does not start with
 component and does not consist only of slashes (`/`, `//`...).
 `MONITORING_DOCKER_DIR` given to the wizard names the deployment directory it
 reads; when it is not `/opt/monitoring-docker`, Keep passes the six settings.
+With an archive, whenever `install.sh` runs (on Docker too, for the host's
+units), neither a TOML nor the deployment directory may be reached through
+`/opt/monitoring` at any step (a link there, wherever it points, or one
+elsewhere leading into it): the install replaces that tree.
 On Docker, a TOML screen refuses the deployment's copy of any selected
 driver's TOML, which the install replaces. On bare metal, the TCP unit's TOML
-cannot hold a newline or a backslash, end with a space or a tab, nor, with an
-archive, be reached through `/opt/monitoring` at any step (a link there,
-wherever it points, or one elsewhere leading into it), which the install
-replaces; `install.sh` refuses them too, and the wizard names the first rule
-broken in `install.sh`'s order (ADR 0019, amendment 5).
+cannot hold a newline or a backslash, nor end with a space or a tab;
+`install.sh` refuses them too, and the wizard names the first rule broken in
+`install.sh`'s order (ADR 0019, amendment 5).
 
 For the MV2, choose **Use existing TOML** or **Save example TOML**. The latter
 copies `adecwatts/examples/adecwatts.example.toml` from the bundled source to

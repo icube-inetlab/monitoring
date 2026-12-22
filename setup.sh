@@ -39,6 +39,7 @@ DEVICE_TREE_MODEL="${DEVICE_TREE_MODEL:-/proc/device-tree/model}"
 SYS_ROOT="${SYS_ROOT:-/sys}"
 DEV_ROOT="${DEV_ROOT:-/dev}"
 INSTALL_DIR="${INSTALL_DIR:-/opt/monitoring}"
+TCP_SERVICE_UNIT="${TCP_SERVICE_UNIT:-/etc/systemd/system/monitoring-service.service}"
 # The deployment directory whose .env a re-run reads: the wizard's own input,
 # passed to install-docker.sh by the command when it differs from the default.
 DEFAULT_DOCKER_DIR="/opt/monitoring-docker"
@@ -578,7 +579,7 @@ archive_version() {
 probe_versions() {
     EXISTING_BARE="none"
     INSTALLED_VERSION=""
-    if [ -d "${INSTALL_DIR}/.git" ]; then
+    if [ -e "${INSTALL_DIR}/.git" ]; then # a file in a linked worktree
         EXISTING_BARE="git"
         INSTALLED_VERSION="$(git -C "${INSTALL_DIR}" rev-parse --short HEAD 2>/dev/null || true)"
     elif [ -f "${INSTALL_DIR}/monitor.py" ]; then
@@ -714,10 +715,17 @@ probe_all() {
 
 # --------------------------------------------------------------- choices ----
 
-# Whether install.sh can install here: it does not overwrite a git checkout
-# in INSTALL_DIR with an archive.
+# Why install.sh cannot install over the tree in INSTALL_DIR, if it cannot: an
+# archive never replaces a git checkout, and a clone needs an empty directory.
+bare_metal_refusal() {
+    case "${EXISTING_BARE}:${ARCHIVE:+archive}" in
+        git:archive) echo "install.sh does not overwrite the git checkout ${INSTALL_DIR} with an archive" ;;
+        tree:) echo "${INSTALL_DIR} was installed from an archive: update it with --archive or a .run file" ;;
+    esac
+}
+
 bare_metal_possible() {
-    [ "${EXISTING_BARE}" != "git" ] || [ -z "${ARCHIVE}" ]
+    [ -z "$(bare_metal_refusal)" ]
 }
 
 # Whether the host's three PPS/PTP units are active.
@@ -1167,7 +1175,7 @@ step_target() {
     local -a choices items=()
     mapfile -t choices < <(target_choices)
     if [ "${#choices[@]}" -eq 0 ]; then
-        ui_msg "Nothing can be installed here: ${INSTALL_DIR} is a git checkout (install.sh does not overwrite it with an archive), and Docker is offered on aarch64 and x86_64 only."
+        ui_msg "Nothing can be installed here: $(bare_metal_refusal), and Docker is offered on aarch64 and x86_64 only."
         exit 1
     fi
     local text="How should the software be installed?" choice
@@ -1177,8 +1185,8 @@ step_target() {
             docker) items+=(docker "In a container: the TCP service (${DOCKER_DIR})") ;;
         esac
     done
-    if [ "${EXISTING_BARE}" = "git" ] && [ -n "${ARCHIVE}" ]; then
-        text+=$'\n\n'"Not offered: bare metal (${INSTALL_DIR} is a git checkout)."
+    if ! bare_metal_possible; then
+        text+=$'\n\n'"Not offered: bare metal ($(bare_metal_refusal))."
     fi
     case "${ARCH}" in
         aarch64|x86_64) ;;
@@ -1212,12 +1220,11 @@ step_drivers() {
             picoscope "PicoScope 2000 MSO (USB: ${found_pico})" "${pico}" \
             adecwatts "Adecwatts MV2 / 6I (USB: CP2102 ${found_cp2102}, a generic chip)" "${mv2}" \
             mcp39f "Microchip MCP39F511N (USB: MCP2221 ${found_mcp2221}, a generic chip)" "${mcp39f}")" || return 1
-        DRIVERS="$(echo "${answer}" | grep -x -e ppk2 -e picoscope -e adecwatts -e mcp39f | paste -sd, -)" || true
-        if [ -n "${DRIVERS}" ]; then
-            break
-        fi
+        answer="$(echo "${answer}" | grep -x -e ppk2 -e picoscope -e adecwatts -e mcp39f | paste -sd, -)" || true
+        [ -z "${answer}" ] || break
         ui_msg "Select at least one driver." || true
     done
+    DRIVERS="${answer}"
     # A message box has only OK: Esc dismisses it too, and the step goes on.
     if [[ ",${DRIVERS}," == *,picoscope,* ]] && [ "${TARGET}" = "bare-metal" ] && [ "${PICO_LIB}" = "0" ]; then
         ui_msg "The PicoScope needs Pico's libps2000a, which the bare-metal install does not add: install it afterwards (README, 'PicoScope SDK'). Until then 'monitoring --list-drivers' reports the picoscope driver unusable." || true
@@ -1263,7 +1270,7 @@ step_ptp() {
             text+=$'\n\n'"Not offered: host (a stack already runs outside the host's units: ${FOREIGN_PTP[*]}; stop that container first, then run the wizard again)."
         fi
         if ! bare_metal_possible; then
-            text+=$'\n\n'"Not offered: host (install.sh, which installs the host's units, does not overwrite the git checkout ${INSTALL_DIR} with an archive)."
+            text+=$'\n\n'"Not offered: host ($(bare_metal_refusal))."
         fi
     fi
     local container_offered=0
@@ -1341,7 +1348,12 @@ ask_endpoints() {
     if [ "${DATA_IP_INDEPENDENT}" = "0" ]; then
         data_default="${CONTROL_ADDR%:*}:${data_port}"
     fi
-    ask_addr "Data endpoint" DATA_ADDR "${data_default}" || return 1
+    while true; do
+        ask_addr "Data endpoint" data_default "${data_default}" || return 1
+        [ "${data_default##*:}" -eq "${CONTROL_ADDR##*:}" ] || break
+        ui_msg "${data_default}: the control endpoint uses this port. Give the data endpoint another one." || true
+    done
+    DATA_ADDR="${data_default}"
     if [ "${DATA_ADDR%:*}" != "${CONTROL_ADDR%:*}" ]; then
         DATA_IP_INDEPENDENT=1
     fi
@@ -1372,6 +1384,10 @@ ask_dir() {
         value="$(ui_input "$1:" "${value}")" || return 1
         if ! valid_dir "${value}"; then
             ui_msg "${value}: expected an absolute path (letters, digits, '.', '_', '-', '/') without '.' or '..' components, other than the root directory." || true
+            continue
+        fi
+        if replaced_by_archive "${value}"; then
+            ui_msg "${value}: inside ${INSTALL_DIR}, which install.sh, run first, replaces with the archive's tree. Choose a directory outside it, and move a deployment that is there." || true
             continue
         fi
         refusal=""
@@ -1405,6 +1421,9 @@ check_ports_free() {
 step_service() {
     if [ "${TARGET}" = "bare-metal" ]; then
         local text="Run the TCP service (the control and data endpoints of the Docker deployment) on this host, as the systemd unit monitoring-service?"
+        if [ -f "${TCP_SERVICE_UNIT}" ]; then
+            text+=$'\n\n'"The unit is installed already. No keeps its endpoints: restart it afterwards to run the new code. Yes replaces them (${TCP_SERVICE_ENV}) with those of the next screens and restarts it."
+        fi
         if [ "${EXISTING_DOCKER}" = "1" ] || [ -n "${DOCKER_CONTAINER}" ]; then
             text+=$'\n\n'"A Docker deployment exists here: both cannot use the same ports."
         fi
@@ -1429,6 +1448,7 @@ step_service() {
                      "${CONTROL_ADDR}" "${DATA_ADDR}")
     local -a checks=(valid_image valid_container valid_project : valid_addr valid_addr)
     local text="Current Docker settings:" refused="" line i
+    local -a notes=()
     for i in "${!labels[@]}"; do
         line="- ${labels[i]}: $(shown "${values[i]}")"
         if ! "${checks[i]}" "${values[i]}"; then
@@ -1441,10 +1461,15 @@ step_service() {
         text+=$'\n\n'"Recorded MONITORING_PTP_STACK=$(shown "${PTP_REFUSED}") is not accepted; PPS/PTP is unavailable here: none."
     fi
     if [ -n "${RECORDED_REFUSAL}" ]; then
-        line="${RECORDED_ENV}, line ${RECORDED_REFUSAL%%: *}: ${RECORDED_REFUSAL#*: }: install-docker.sh refuses the file. Fix or remove it, or Change the deployment directory."
+        notes+=("${RECORDED_ENV}, line ${RECORDED_REFUSAL%%: *}: ${RECORDED_REFUSAL#*: }: install-docker.sh refuses the file. Fix or remove it, or Change the deployment directory.")
+    fi
+    if replaced_by_archive "${DOCKER_DIR}"; then
+        notes+=("${DOCKER_DIR} is inside ${INSTALL_DIR}, which install.sh, run first, replaces with the archive's tree. Move the deployment out of it, then Change the directory.")
+    fi
+    for line in "${notes[@]}"; do
         text+=$'\n\n'"${line}"
         refused+=$'\n'"- ${line}"
-    fi
+    done
     text+=$'\n\n'"Change these names and endpoints (for a test deployment beside another one)?"
     local rc
     while true; do
@@ -1464,7 +1489,7 @@ step_service() {
                 return 0 ;;
             1)
                 if [ -n "${refused}" ]; then
-                    ui_msg "These settings from ${RECORDED_ENV} are not accepted by the wizard:${refused}"$'\n\n'"Choose Change to enter valid values." || true
+                    ui_msg "These settings${RECORDED_ENV:+ from ${RECORDED_ENV}} are not accepted by the wizard:${refused}"$'\n\n'"Choose Change to enter valid values." || true
                     continue
                 fi
                 # Keep keeps the values shown, an earlier change included; those
@@ -1552,9 +1577,12 @@ save_mv2_template() {
     save_template adecwatts "$1"
 }
 
-# Whether reaching the file $1 goes through INSTALL_DIR, which an archive
-# install replaces: install.sh's own check (ADR 0019, amendment 5).
-inside_install_dir() {
+# Whether reaching the file or directory $1 goes through INSTALL_DIR when this
+# install runs install.sh with an archive, which replaces that tree: install.sh's
+# own check (ADR 0019, amendment 5).
+replaced_by_archive() {
+    [ -n "${ARCHIVE}" ] || return 1
+    [ "${TARGET}" = "bare-metal" ] || host_units_install || return 1
     installer_call path_through "${INSTALL_DIR}" "$1"
 }
 
@@ -1617,8 +1645,7 @@ ask_records_toml() {
             ui_msg "${value}: a path ending with a space or a tab cannot go into ${TCP_SERVICE_ENV}, which the TCP unit reads." || true
         elif [ ! -f "${path}" ] || [ ! -r "${path}" ]; then
             ui_msg "Not a readable file: ${value}" || true
-        elif [ "${TARGET}" = "bare-metal" ] && [ -n "${ARCHIVE}" ] && inside_install_dir "${path}"; then
-            # install.sh refuses it too: the archive install deletes it.
+        elif replaced_by_archive "${path}"; then
             ui_msg "${value}: inside ${INSTALL_DIR}, which the archive install replaces: keep the TOML outside it." || true
         elif [ -n "${copy}" ]; then
             ui_msg "${value}: this is the deployment's copy (${copy}), which the install replaces: give the original or a copy elsewhere." || true
@@ -1824,7 +1851,9 @@ run_wizard() {
 
 next_steps() {
     if [ "${TARGET}" = "bare-metal" ]; then
-        echo "Check it:  monitoring --list-drivers; monitoring --check"
+        local check=""
+        [[ ",${DRIVERS}," != *,ppk2,* ]] || check="; monitoring --check"
+        echo "Check it:  monitoring --list-drivers${check}"
         if [ "${TCP_SERVICE}" = "1" ]; then
             echo "Service:   systemctl status monitoring-service"
         fi

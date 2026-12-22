@@ -335,8 +335,13 @@ def lines(result: subprocess.CompletedProcess) -> list[str]:
     return result.stdout.splitlines()
 
 
+# The .git of a linked worktree: a file naming the main checkout's directory for it.
+GITFILE = "gitdir: /srv/monitoring/.git/worktrees/bench\n"
+
+
 class TestTargetChoices:
-    """Bare metal unless an archive would overwrite a git checkout; Docker on arm64/x86_64."""
+    """Bare metal unless an archive would overwrite a git checkout, or an archive's tree is
+    there and none is given; Docker on arm64/x86_64."""
 
     @pytest.mark.parametrize(("installed", "archive", "arch", "expected"), [
         (None, "", "aarch64", ["bare-metal", "docker"]),
@@ -344,21 +349,28 @@ class TestTargetChoices:
         ("git", "", "aarch64", ["bare-metal", "docker"]),
         ("git", "/srv/m.tar.gz", "aarch64", ["docker"]),
         ("git", "/srv/m.tar.gz", "x86_64", ["docker"]),
+        ("worktree", "", "aarch64", ["bare-metal", "docker"]),
+        ("worktree", "/srv/m.tar.gz", "aarch64", ["docker"]),
         ("tree", "/srv/m.tar.gz", "aarch64", ["bare-metal", "docker"]),
+        ("tree", "", "aarch64", ["docker"]),
+        ("tree", "", "armv7l", []),
         (None, "", "armv7l", ["bare-metal"]),
         (None, "", "i686", ["bare-metal"]),
         ("git", "/srv/m.tar.gz", "armv7l", []),
     ], ids=["fresh-arm64", "fresh-x86_64", "git-clone", "git-archive", "git-archive-x86_64",
-            "tree-archive", "armv7l", "i686", "nothing"])
+            "worktree", "worktree-archive", "tree-archive", "tree-no-archive",
+            "tree-no-archive-armv7l", "armv7l", "i686", "nothing"])
     def test_the_targets(self, tmp_path, installed, archive, arch, expected):
         # The install in place is probed from INSTALL_DIR: a git checkout, or
         # the tree an archive left.
         install_dir = tmp_path / "opt" / "monitoring"
         if installed == "git":
             (install_dir / ".git").mkdir(parents=True)
-        elif installed == "tree":
+        elif installed:
             install_dir.mkdir(parents=True)
             (install_dir / "monitor.py").write_text("# monitor\n")
+            if installed == "worktree":
+                (install_dir / ".git").write_text(GITFILE)
         result = source(f"probe_versions; ARCH={arch}; ARCHIVE={shlex.quote(archive)}; "
                         "target_choices",
                         {"INSTALL_DIR": str(install_dir),
@@ -1307,7 +1319,24 @@ class TestNextSteps:
         assert "--driver-config" in line
         assert "MONITORING_ADECWATTS_CONFIG" in line
         # The other lines, those of an install without it.
-        assert [step for step in steps if step != line] == next_steps(DRIVERS="ppk2", **self.BARE)
+        assert [step for step in steps if step != line] == next_steps(
+            DRIVERS=self.without_adecwatts(drivers), **self.BARE)
+
+    @staticmethod
+    def without_adecwatts(drivers: str) -> str:
+        """A PPK2 or a PicoScope install to compare with: the "Check it:" line follows the PPK2."""
+        return "ppk2" if "ppk2" in drivers.split(",") else "picoscope"
+
+    @pytest.mark.parametrize(("drivers", "check"), [
+        ("ppk2", "monitoring --list-drivers; monitoring --check"),
+        ("picoscope,ppk2", "monitoring --list-drivers; monitoring --check"),
+        ("picoscope,adecwatts,mcp39f", "monitoring --list-drivers"),
+    ])
+    def test_the_check_is_offered_with_the_ppk2_only(self, drivers, check):
+        # monitoring --check opens the PPK2, the CLI's default driver.
+        steps = next_steps(DRIVERS=drivers, **self.BARE)
+        assert [line for line in steps if line.startswith("Check it:")] == [f"Check it:  {check}"]
+        assert "--check" not in "\n".join(step for step in steps if not step.startswith("Check it:"))
 
     @pytest.mark.parametrize("answers", [{}, MV2_ANSWERS], ids=["no-answer", "answers-left"])
     @pytest.mark.parametrize("drivers", ["adecwatts", "ppk2,adecwatts", "picoscope,adecwatts"])
@@ -1327,7 +1356,7 @@ class TestNextSteps:
             assert part in line, line
         assert MV2_PORT not in line
         assert [step for step in steps if step != line] == next_steps(
-            DRIVERS="ppk2", TCP_SERVICE="1", **self.BARE)
+            DRIVERS=self.without_adecwatts(drivers), TCP_SERVICE="1", **self.BARE)
 
     @pytest.mark.parametrize("deployment", ["default", "test"])
     @pytest.mark.parametrize("drivers", ["adecwatts", "ppk2,adecwatts", "picoscope,adecwatts",
@@ -1892,6 +1921,8 @@ class Host:
         self.queue = self.root / "queue.json"
         self.index = self.root / "queue.index"
         self.record = self.root / "installer.record"
+        # The TCP service's unit: not installed unless a test writes it.
+        self.tcp_unit = self.root / "monitoring-service.service"
 
     def model(self, model: str | None) -> None:
         path = Path(self.probes["DEVICE_TREE_MODEL"])
@@ -1944,6 +1975,7 @@ class Host:
             "PATH": f"{self.bin}{os.pathsep}{self.path}",
             "WHIPTAIL": str(self.whiptail), **self.probes,
             "INSTALL_DIR": str(self.install_dir), "MONITORING_DOCKER_DIR": str(self.docker_dir),
+            "TCP_SERVICE_UNIT": str(self.tcp_unit),
             "LOG_FILE": str(self.log_file), "STUB_SCREENS": str(self.screens_log),
             "STUB_CALLS": str(self.calls_log), "STUB_QUEUE": str(self.queue),
             "STUB_INDEX": str(self.index), "INSTALLER_RECORD": str(self.record), **self.extra,
@@ -4476,8 +4508,11 @@ PTP_QUESTION = "Where should the PPS/PTP stack (pps-enable, ptp4l, phc2sys) run?
 FOREIGN_NAMES = "ptp4l[4242] phc2sys[4243]"
 FOREIGN_HOST_NOTE = ("Not offered: host (a stack already runs outside the host's units: "
                      f"{FOREIGN_NAMES}; stop that container first, then run the wizard again).")
-GIT_HOST_NOTE = ("Not offered: host (install.sh, which installs the host's units, does not "
-                 "overwrite the git checkout {} with an archive).")
+# Why install.sh cannot run (bare metal, or the host's units for Docker), {} INSTALL_DIR.
+GIT_REFUSAL = "install.sh does not overwrite the git checkout {} with an archive"
+TREE_REFUSAL = "{} was installed from an archive: update it with --archive or a .run file"
+GIT_HOST_NOTE = f"Not offered: host ({GIT_REFUSAL})."
+TREE_HOST_NOTE = f"Not offered: host ({TREE_REFUSAL})."
 # The notes kept as they were (controls), and the one retired.
 MV2_CONTAINER_NOTE = ("Not offered: container (with the Adecwatts MV2 alone the container runs "
                       "unprivileged, without the stack: ptp-container runs it in a container of "
@@ -4487,8 +4522,8 @@ STACK_RUNS_NOTE = (f"A stack already runs ({FOREIGN_NAMES}): with container, it 
 BARE_FOREIGN_NOTE = f"Not offered: host (a stack already runs outside the host's units: {FOREIGN_NAMES})."
 RETIRED_HOST_NOTE = ("Not offered: host (the host's units are not all active; install.sh --ptp "
                      "host installs them).")
-PTP_NOTES = {"foreign": FOREIGN_HOST_NOTE, "git": GIT_HOST_NOTE, "runs": STACK_RUNS_NOTE,
-             "mv2": MV2_CONTAINER_NOTE}
+PTP_NOTES = {"foreign": FOREIGN_HOST_NOTE, "git": GIT_HOST_NOTE, "tree": TREE_HOST_NOTE,
+             "runs": STACK_RUNS_NOTE, "mv2": MV2_CONTAINER_NOTE}
 ITEM_DESCRIPTIONS = {C: "In the container (its entrypoint)",
                      P: "In a container of its own, beside the service's (monitoring-service-ptp)",
                      N: "None: acquisitions use --no-pps-ptp"}
@@ -4514,18 +4549,21 @@ UNIT_STATES = {
     "ptp-container-no-foreign": (PTP_STATES["ptp-container-no-foreign"], False, False, False),
 }
 # INSTALL_DIR as an earlier install left it, and the wizard's --archive.
-INSTALLS = {"fresh": (None, None), "tree-archive": ("tree", "m.tar.gz"), "git": ("git", None),
+INSTALLS = {"fresh": (None, None), "tree-archive": ("tree", "m.tar.gz"),
+            "tree-no-archive": ("tree", None), "git": ("git", None),
             "git-archive": ("git", "/srv/m.tar.gz")}
 
 
 def install_in_place(host: Host, kind: str | None) -> dict[str, bytes | None] | None:
-    """INSTALL_DIR as an earlier install left it: a git checkout, an archive's tree, or
-    none; its tree (:func:`tree_of`), None for none."""
+    """INSTALL_DIR as an earlier install left it: a git checkout, a linked worktree, an
+    archive's tree, or none; its tree (:func:`tree_of`), None for none."""
     if kind == "git":
         (host.install_dir / ".git").mkdir(parents=True)
-    elif kind == "tree":
+    elif kind in ("tree", "worktree"):
         host.install_dir.mkdir(parents=True)
         (host.install_dir / "monitor.py").write_text("# monitor\n")
+        if kind == "worktree":
+            (host.install_dir / ".git").write_text(GITFILE)
     else:
         return None
     return tree_of(host.install_dir)
@@ -4573,23 +4611,24 @@ class TestHostUnitsChoices:
 
     Docker with PPS_OK: container (but with the MV2 alone), ptp-container,
     host on the three active units or with no foreign stack and bare metal
-    possible (EXISTING_BARE not git, or no ARCHIVE), none; in that order. Bare
-    metal's and the no-PPS choices unchanged; ptp_default's code unchanged.
+    possible (not a git checkout with an archive, nor an archive's tree
+    without one), none; in that order. Bare metal's and the no-PPS choices
+    unchanged; ptp_default's code unchanged.
     """
 
     @staticmethod
     def docker_choices(drivers: str, active: int, foreign: list[str], bare: str,
                        archive: str) -> list[str]:
-        """Amendment 2 s1's rule, as written there."""
+        """Amendment 2 s1's rule, as written there; an archive's tree needs an archive."""
         alone = set(drivers.split(",")) == {"adecwatts"}
-        possible = not (bare == "git" and archive)
+        possible = {"git": not archive, "tree": bool(archive)}.get(bare, True)
         offered = active == 3 or (not foreign and possible)
         return [*([] if alone else [C]), P, *([H] if offered else []), N]
 
-    INSTALLED = [("none", ""), ("none", "/srv/m.tar.gz"), ("tree", "/srv/m.tar.gz"), ("git", ""),
-                 ("git", "/srv/m.tar.gz"), ("git", "https://example.org/m.tar.gz")]
-    INSTALLED_IDS = ["fresh-clone", "fresh-archive", "tree-archive", "git-clone", "git-archive",
-                     "git-url"]
+    INSTALLED = [("none", ""), ("none", "/srv/m.tar.gz"), ("tree", "/srv/m.tar.gz"), ("tree", ""),
+                 ("git", ""), ("git", "/srv/m.tar.gz"), ("git", "https://example.org/m.tar.gz")]
+    INSTALLED_IDS = ["fresh-clone", "fresh-archive", "tree-archive", "tree-no-archive", "git-clone",
+                     "git-archive", "git-url"]
 
     @staticmethod
     def _choices(tmp_path, target, drivers, active, foreign, bare, archive, pps=1) -> list[str]:
@@ -4611,6 +4650,8 @@ class TestHostUnitsChoices:
         ("ppk2", 0, [], "none", "", [C, P, H, N]),
         ("ppk2", 2, [], "git", "", [C, P, H, N]),
         ("ppk2", 0, [], "tree", "/srv/m.tar.gz", [C, P, H, N]),
+        ("ppk2", 0, [], "tree", "", [C, P, N]),
+        ("ppk2", 3, [], "tree", "", [C, P, H, N]),
         ("ppk2", 0, [], "git", "/srv/m.tar.gz", [C, P, N]),
         ("ppk2", 2, [], "git", "/srv/m.tar.gz", [C, P, N]),
         ("ppk2", 3, [], "git", "/srv/m.tar.gz", [C, P, H, N]),
@@ -4622,7 +4663,8 @@ class TestHostUnitsChoices:
         ("adecwatts", 0, ["ptp4l[4242]"], "none", "", [P, N]),
         ("adecwatts", 3, ["ptp4l[4242]"], "git", "/srv/m.tar.gz", [P, H, N]),
         ("ppk2,adecwatts", 0, [], "none", "/srv/m.tar.gz", [C, P, H, N]),
-    ], ids=["fresh", "git-clone-two-active", "tree-archive", "git-archive", "git-archive-two-active",
+    ], ids=["fresh", "git-clone-two-active", "tree-archive", "tree-no-archive",
+            "tree-no-archive-units-active", "git-archive", "git-archive-two-active",
             "git-archive-units-active", "foreign", "foreign-tree-archive", "foreign-units-active",
             "mv2-alone-tree-archive", "mv2-alone-git-archive", "mv2-alone-foreign",
             "mv2-alone-everything-units-active", "mv2-beside-ppk2"])
@@ -4996,6 +5038,8 @@ class TestHostUnitsScreens:
         ("all-active", "git-archive", "ppk2", CM4, [C, P, H, N], H, HOST_ACTIVE_UNITS, []),
         ("nothing", "git-archive", "ppk2", CM4, [C, P, N], C, None, ["git"]),
         ("enabled", "git-archive", "ppk2", CM4, [C, P, N], C, None, ["git"]),
+        ("nothing", "tree-no-archive", "ppk2", CM4, [C, P, N], C, None, ["tree"]),
+        ("all-active", "tree-no-archive", "ppk2", CM4, [C, P, H, N], H, HOST_ACTIVE_UNITS, []),
         ("foreign", "fresh", "ppk2", CM4, [C, P, N], C, None, ["foreign", "runs"]),
         ("foreign-enabled", "tree-archive", "ppk2", CM4, [C, P, N], C, None, ["foreign", "runs"]),
         ("foreign", "git-archive", "ppk2", CM4, [C, P, N], C, None, ["foreign", "git", "runs"]),
@@ -5015,7 +5059,8 @@ class TestHostUnitsScreens:
     ]
     MENU_IDS = ["cm4-nothing", "cm4-enabled", "cm4-one-active-tree-archive", "cm4-two-active-git",
                 "cm4-all-active", "cm4-all-active-git-archive", "cm4-git-archive",
-                "cm4-enabled-git-archive", "cm4-foreign", "cm4-foreign-enabled-tree-archive",
+                "cm4-enabled-git-archive", "cm4-tree-no-archive", "cm4-all-active-tree-no-archive",
+                "cm4-foreign", "cm4-foreign-enabled-tree-archive",
                 "cm4-foreign-git-archive", "cm4-foreign-all-active-git-archive",
                 "cm4-mv2-alone-nothing", "cm4-mv2-alone-enabled-git-archive", "cm4-mv2-alone-foreign",
                 "cm4-mv2-beside-enabled", "cm5-nothing", "cm5-enabled", "cm5-foreign",
@@ -13051,12 +13096,15 @@ class TestTomlReachedThroughTheTree:
         env, _ = printed_command(run.stdout)
         assert f"{var}={good}" in env
 
+    # The wizard's answers with which install.sh replaces the tree, for replaced_by_archive.
+    ARCHIVED = "ARCHIVE=/srv/m.tar.gz; TARGET=bare-metal; "
+
     @pytest.mark.parametrize("kind", REFUSED + TAKEN)
-    def test_inside_install_dir_is_install_sh_s_walk(self, host, kind):
+    def test_replaced_by_archive_is_install_sh_s_walk(self, host, kind):
         # Sourced: the wizard's check on the absolute path it passes.
         value, refused, cwd = self._case(host, "adecwatts", kind)
-        result = source(f"INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
-                        f"if inside_install_dir {shlex.quote(self._absolute(value, cwd))}; "
+        result = source(f"{self.ARCHIVED}INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
+                        f"if replaced_by_archive {shlex.quote(self._absolute(value, cwd))}; "
                         "then echo through; else echo clear; fi", cwd=host.root)
         assert (result.stdout, result.stderr) == ("through\n" if refused else "clear\n", "")
 
@@ -13070,8 +13118,8 @@ class TestTomlReachedThroughTheTree:
         for index in range(1, links):
             (chain / f"c{index}").symlink_to(f"c{index + 1}")
         (chain / f"c{links}").symlink_to(host.install_dir / "x")
-        result = source(f"INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
-                        f"if inside_install_dir {shlex.quote(str(chain / 'c1' / 'meter.toml'))}; "
+        result = source(f"{self.ARCHIVED}INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
+                        f"if replaced_by_archive {shlex.quote(str(chain / 'c1' / 'meter.toml'))}; "
                         "then echo through; else echo clear; fi", cwd=host.root)
         assert (result.stdout, result.stderr) == (f"{expected}\n", "")
 
@@ -13083,8 +13131,8 @@ class TestTomlReachedThroughTheTree:
         host.install_dir.mkdir(parents=True)
         host.toml("file.toml")
         value = f"{host.root}/{step}/../opt/monitoring/meter.toml"
-        result = source(f"INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
-                        f"if inside_install_dir {shlex.quote(value)}; "
+        result = source(f"{self.ARCHIVED}INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
+                        f"if replaced_by_archive {shlex.quote(value)}; "
                         "then echo through; else echo clear; fi", cwd=host.root)
         assert (result.stdout, result.stderr) == ("through\n", "")
         assert not (host.root / "gone").exists()
@@ -13099,8 +13147,8 @@ class TestTomlReachedThroughTheTree:
         outside = host.toml(f"opt/{sibling}/meter.toml")
         verdicts = []
         for value in (inside, outside):
-            result = source(f"INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
-                            f"if inside_install_dir {shlex.quote(str(value))}; "
+            result = source(f"{self.ARCHIVED}INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
+                            f"if replaced_by_archive {shlex.quote(str(value))}; "
                             "then echo through; else echo clear; fi", cwd=host.root)
             verdicts.append((result.stdout, result.stderr))
         assert verdicts == [("through\n", ""), ("clear\n", "")]
@@ -13119,8 +13167,8 @@ class TestTomlReachedThroughTheTree:
         else:
             (host.root / "l1").symlink_to("l2")
             (host.root / "l2").symlink_to("l1")
-        result = source(f"INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
-                        f"if inside_install_dir {shlex.quote(str(host.root / 'l1' / 'meter.toml'))}; "
+        result = source(f"{self.ARCHIVED}INSTALL_DIR={shlex.quote(str(host.install_dir))}; "
+                        f"if replaced_by_archive {shlex.quote(str(host.root / 'l1' / 'meter.toml'))}; "
                         "then echo through; else echo clear; fi", cwd=host.root)
         assert (result.stdout, result.stderr) == (f"{expected}\n", "")
 
@@ -13798,3 +13846,249 @@ class TestRefusedRecordedValues:
         (shown,) = screens_named(run, "names")
         assert shown["text"] == names_text(host.docker_dir, RECORDED)
         assert_nothing_changed(host, before)
+
+
+# A deployment directory inside INSTALL_DIR when install.sh runs first with an
+# archive: the box of the typed one, the note of the one in place ({} the
+# directory, then INSTALL_DIR).
+INSIDE_DIR_REFUSAL = ("{}: inside {}, which install.sh, run first, replaces with the archive's tree. "
+                      "Choose a directory outside it, and move a deployment that is there.")
+INSIDE_DIR_NOTE = ("{} is inside {}, which install.sh, run first, replaces with the archive's tree. "
+                   "Move the deployment out of it, then Change the directory.")
+
+
+class TestDockerPathsInsideTheReplacedTree:
+    """ADR 0019: Docker with the host's units to install and an archive runs install.sh
+    first, which replaces INSTALL_DIR: a records TOML or a deployment directory
+    reached through it is refused, typed or in place. Otherwise the tree stays:
+    both are taken. Bare metal's TOMLs are TestTomlTheUnitWouldLose's and
+    TestTomlReachedThroughTheTree's. A CM4, a tree in place."""
+
+    @staticmethod
+    def _path(host: Host, name: str, link: bool) -> str:
+        """``name`` in INSTALL_DIR, through a link outside it with ``link``."""
+        if not link:
+            return f"{host.install_dir}/{name}"
+        (host.root / "alias").symlink_to(host.install_dir, target_is_directory=True)
+        return f"{host.root}/alias/{name}"
+
+    @staticmethod
+    def _change(*directories: str) -> list:
+        """Change on the names screen: the defaults, ``directories`` typed in turn."""
+        return [yes(), text("monitoring-service"), text("monitoring-service"), text("monitoring"),
+                *[text(directory) for directory in directories],
+                text("0.0.0.0:9000"), text("0.0.0.0:9001")]
+
+    @pytest.mark.parametrize(("driver", "link"), [("adecwatts", False), ("mcp39f", True)],
+                             ids=["adecwatts", "mcp39f-through-a-link"])
+    def test_a_toml_is_refused(self, host, driver, link):
+        install_in_place(host, "tree")
+        write, action, config, _ = TOML_DRIVERS[driver]
+        write(host, "opt/monitoring/meter.toml")
+        good = write(host, "keep/good.toml")
+        bad = self._path(host, "meter.toml", link)
+        before = tree_of(host.install_dir)
+        if driver == "adecwatts":
+            port, key = host.serial(LINK_1, target="/dev/null"), "ADECWATTS"
+        else:
+            port, key = mcp_port(host, MCP_1, target="/dev/zero"), "MCP39F"
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist(driver), menu("host"), no(),
+                               menu("existing"), text(bad), text(str(good)), menu(Path(port).name),
+                               yes()], "--dry-run", *ARCHIVE_ARGS)
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "names", action, config, "msgbox", config,
+                              f"{driver.replace('adecwatts', 'mv2')}_port", "summary"]
+        (box,) = screens_named(run, "msgbox")
+        assert box["text"] == INSIDE_REFUSAL.format(bad, host.install_dir)
+        assert screens_named(run, config)[1]["init"] == bad
+        assert printed_commands(run.stdout) == [
+            ([f"DRIVERS={driver}"], ["bash", str(host.install_sh), *ARCHIVE_ARGS, "--ptp", "host"]),
+            (docker_env(host, f"DRIVERS={driver}", f"{key}_CONFIG={good}", f"{key}_PORT={port}"),
+             ["bash", str(host.install_docker_sh), *ARCHIVE_ARGS, "--ptp", "host"])]
+        assert_nothing_changed(host, installed=before)
+
+    @pytest.mark.parametrize("link", [False, True], ids=["direct", "through-a-link"])
+    def test_a_typed_directory_is_refused(self, host, link):
+        before = install_in_place(host, "tree")
+        bad, good = self._path(host, "deploy", link), str(host.root / "srv" / "deploy")
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), menu("host"),
+                               *self._change(bad, good), yes()], "--dry-run", *ARCHIVE_ARGS)
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "names", *["input"] * 4, "msgbox",
+                              *["input"] * 3, "summary"]
+        (box,) = screens_named(run, "msgbox")
+        assert box["text"] == INSIDE_DIR_REFUSAL.format(bad, host.install_dir)
+        assert screens_named(run, "input")[4]["init"] == bad
+        _, (env, _) = printed_commands(run.stdout)
+        assert f"MONITORING_DOCKER_DIR={good}" in env
+        assert_nothing_changed(host, installed=before)
+
+    @pytest.mark.parametrize("link", [False, True], ids=["direct", "through-a-link"])
+    def test_keep_is_refused_for_a_directory_in_place(self, host, link):
+        # The reason on the settings screen, then in Keep's box; the same
+        # screen again; Change to a directory outside goes on.
+        install_in_place(host, "tree")
+        host.docker_dir = Path(self._path(host, "deploy", link))
+        deployment = recorded_deployment(host, stack="host")
+        before = tree_of(host.install_dir)
+        good = str(host.root / "srv" / "deploy")
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), menu("host"), no(),
+                               *self._change(good), yes()], "--dry-run", *ARCHIVE_ARGS)
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "names", "msgbox", "names", *["input"] * 6,
+                              "summary"]
+        note = INSIDE_DIR_NOTE.format(host.docker_dir, host.install_dir)
+        assert [screen["text"] for screen in screens_named(run, "names")] == ["\n".join([
+            "Current Docker settings:", *shown_settings(host.docker_dir, RECORDED), "", note, "",
+            NAMES_QUESTION])] * 2
+        (box,) = screens_named(run, "msgbox")
+        assert box["text"] == (f"These settings from {host.docker_dir}/.env are not accepted by the "
+                               f"wizard:\n- {note}\n\nChoose Change to enter valid values.")
+        _, (env, _) = printed_commands(run.stdout)
+        assert f"MONITORING_DOCKER_DIR={good}" in env
+        assert_nothing_changed(host, deployment, before)
+
+    @pytest.mark.parametrize(("stack", "archive", "active"), [
+        ("host", False, False), ("container", True, False), ("host", True, True),
+    ], ids=["no-archive", "container-stack", "units-active"])
+    def test_both_are_taken_when_install_sh_does_not_replace_the_tree(self, host, stack, archive,
+                                                                      active):
+        # Keep, back from the TOML's screens, then the same directory typed.
+        # Without an archive host is offered over a git checkout only.
+        if active:
+            host.extra.update(PTP_STATES["units-active"])
+        install_in_place(host, "tree" if archive else "git")
+        host.docker_dir = host.install_dir / "deploy"
+        deployment = recorded_deployment(host, stack="none")
+        toml = host.toml("opt/monitoring/bench.toml")
+        port = host.serial(LINK_1, target="/dev/null")
+        before = tree_of(host.install_dir)
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2", "adecwatts"),
+                               menu(stack), no(), cancel("menu"), *self._change(str(host.docker_dir)),
+                               menu("existing"), text(str(toml)), menu(LINK_1), yes()],
+                        "--dry-run", *(ARCHIVE_ARGS if archive else ()))
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "ptp", "names", "mv2_action", "names", *["input"] * 6,
+                              "mv2_action", "mv2_config", "mv2_port", "summary"]
+        assert screens_named(run, "names")[0]["text"] == names_text(host.docker_dir, RECORDED)
+        env, cmd = printed_commands(run.stdout)[-1]
+        assert cmd[:2] == ["bash", str(host.install_docker_sh)]
+        assert {f"MONITORING_DOCKER_DIR={host.docker_dir}", f"ADECWATTS_CONFIG={toml}",
+                f"ADECWATTS_PORT={port}"} <= set(env)
+        assert_nothing_changed(host, deployment, before)
+
+
+class TestInstallInPlace:
+    """What the tree in INSTALL_DIR lets the wizard offer: install.sh neither overwrites a git
+    checkout with an archive nor clones over an archive's tree."""
+
+    REFUSALS = {"git-archive": GIT_REFUSAL, "tree-no-archive": TREE_REFUSAL}
+
+    @pytest.mark.parametrize(("install", "linked"), [
+        ("git-archive", False), ("git-archive", True), ("tree-no-archive", False),
+    ], ids=["git-archive", "worktree-archive", "tree-no-archive"])
+    def test_bare_metal_is_not_offered_and_the_note_says_why(self, host, install, linked):
+        kind, archive = INSTALLS[install]
+        before = install_in_place(host, "worktree" if linked else kind)
+        run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), menu("container"),
+                               no(), yes()], "--dry-run", *(["--archive", archive] if archive else []))
+        assert run.returncode == 0, run.stderr
+        (target,) = screens_named(run, "target")
+        assert target["items"] == ["docker"]
+        reason = self.REFUSALS[install].format(host.install_dir)
+        assert target["text"].split("\n\n")[1:] == [f"Not offered: bare metal ({reason})."]
+        assert_nothing_changed(host, installed=before)
+
+    @pytest.mark.parametrize("install", list(REFUSALS))
+    def test_with_docker_not_offered_either_it_ends(self, host, install):
+        host.extra["STUB_ARCH"] = "armv7l"
+        kind, archive = INSTALLS[install]
+        before = install_in_place(host, kind)
+        run = run_setup(host, [yes(), yes()], "--dry-run",
+                        *(["--archive", archive] if archive else []))
+        assert run.returncode == 1, run.stderr
+        assert names(run) == ["infobox", "welcome", "hardware", "msgbox"]
+        reason = self.REFUSALS[install].format(host.install_dir)
+        assert run.screens[-1]["text"] == (f"Nothing can be installed here: {reason}, and Docker is "
+                                           "offered on aarch64 and x86_64 only.")
+        assert command_lines(run.stdout) == []
+        assert_nothing_changed(host, installed=before)
+
+
+class TestDataEndpointPort:
+    """Typed, the data endpoint's port must differ from the control endpoint's: the service
+    cannot listen twice on one. A Pi 4B."""
+
+    @pytest.mark.parametrize(("target", "typed"), [
+        ("bare-metal", "127.0.0.1:9100"), ("docker", "127.0.0.1:09100"), ("docker", "127.0.0.2:9100"),
+    ], ids=["bare-metal", "docker-leading-zero", "docker-other-host"])
+    def test_the_control_endpoint_s_port_is_refused(self, host, target, typed):
+        host.model(PI4B)
+        before = {"bare-metal": [yes()],
+                  "docker": [yes(), text("mon-image"), text("mon-test"), text("mon-project"),
+                             text("/srv/mon-test")]}[target]
+        run = run_setup(host, [yes(), yes(), menu(target), checklist("ppk2"), *before,
+                               text("127.0.0.1:9100"), text(typed), text("127.0.0.1:9101"), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run)[-5:] == ["input", "input", "msgbox", "input", "summary"]
+        (box,) = screens_named(run, "msgbox")
+        assert box["text"] == (f"{typed}: the control endpoint uses this port. Give the data "
+                               "endpoint another one.")
+        assert screens_named(run, "input")[-1]["init"] == typed
+        env, _ = printed_command(run.stdout)
+        assert {"MONITORING_CONTROL_ADDR=127.0.0.1:9100",
+                "MONITORING_DATA_ADDR=127.0.0.1:9101"} <= set(env)
+
+    def test_keep_takes_the_recorded_endpoints(self, host):
+        # Not typed: a deployment in place on one port, two hosts, is kept.
+        host.model(PI4B)
+        values = {**RECORDED, "Control endpoint": "127.0.0.1:9100", "Data endpoint": "127.0.0.2:9100"}
+        before = recorded_deployment(host, values)
+        run = run_setup(host, [*TO_NAMES, no(), yes()])
+        assert run.returncode == 0, run.stderr
+        assert names(run) == [*START_NAMES, "names", "summary"]
+        assert screens_named(run, "names")[0]["text"] == names_text(host.docker_dir, values)
+        env, _ = printed_command(run.stdout)
+        assert {"MONITORING_CONTROL_ADDR=127.0.0.1:9100",
+                "MONITORING_DATA_ADDR=127.0.0.2:9100"} <= set(env)
+        assert_nothing_changed(host, before)
+
+
+class TestTcpServiceInstalledAlready:
+    """Bare metal: the TCP service question says when its unit is there already, and what each
+    answer does to it. A Pi 4B."""
+
+    QUESTION = ("Run the TCP service (the control and data endpoints of the Docker deployment) on "
+                "this host, as the systemd unit monitoring-service?")
+    INSTALLED = ("The unit is installed already. No keeps its endpoints: restart it afterwards to "
+                 "run the new code. Yes replaces them (/etc/default/monitoring-service) with those "
+                 "of the next screens and restarts it.")
+
+    @pytest.mark.parametrize("installed", [False, True], ids=["absent", "installed"])
+    def test_the_question(self, host, installed):
+        host.model(PI4B)
+        if installed:
+            host.tcp_unit.write_text("[Service]\n")
+        run = run_setup(host, [yes(), yes(), menu("bare-metal"), checklist("ppk2"), no(), yes()])
+        assert run.returncode == 0, run.stderr
+        (service,) = screens_named(run, "service")
+        assert service["text"].split("\n\n") == [self.QUESTION, *([self.INSTALLED] if installed else [])]
+        assert printed_command(run.stdout) == (
+            ["DRIVERS=ppk2", "INSTALL_SERVICES=0"], ["bash", str(host.install_sh)])
+
+
+def test_esc_after_an_empty_driver_list_keeps_the_drivers_chosen(host):
+    # The PicoScope alone chosen; back on the list, an empty choice, then Esc:
+    # nothing was answered, the list shows the PicoScope alone again.
+    host.model(PI4B)
+    run = run_setup(host, [yes(), yes(), menu("docker"), checklist("picoscope"),
+                           esc("yesno"),        # names: Esc, back to the drivers
+                           checklist(),         # none ticked: refused
+                           esc("checklist"),    # to the target
+                           menu("docker"), checklist("picoscope"), no(), yes()])
+    assert run.returncode == 0, run.stderr
+    assert names(run) == [*START_NAMES, "names", "drivers", "msgbox", "drivers", "target", "drivers",
+                          "names", "summary"]
+    assert screens_named(run, "msgbox")[0]["text"] == "Select at least one driver."
+    chosen = {"ppk2": "OFF", "picoscope": "ON", "adecwatts": "OFF", "mcp39f": "OFF"}
+    assert dict(screens_named(run, "drivers")[-1]["items"]) == chosen
