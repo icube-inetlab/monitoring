@@ -56,6 +56,24 @@ GUARDED_MONITOR = FAKE_MONITOR_WITH_KIND.replace(
     'addr = None\n', 'if os.path.exists("process.pid"):\n    sys.exit(1)\n\naddr = None\n')
 assert GUARDED_MONITOR != FAKE_MONITOR_WITH_KIND
 
+# The nominal acquisition, appending the name of each signal it takes to
+# signals.txt. SIGWINCH does nothing else: a test's probe. Python runs the
+# handlers of pending signals in number order, SIGALRM and SIGTERM before
+# SIGWINCH, so once the probe is logged, any stop sent before it is too.
+SIGNAL_LOGGING_MONITOR = FAKE_MONITOR.replace(
+    'signal.signal(signal.SIGALRM, lambda *a: running.__setitem__("v", False))\n'
+    'signal.signal(signal.SIGTERM, lambda *a: running.__setitem__("v", False))\n',
+    'def on_signal(signum, frame):\n'
+    '    with open("signals.txt", "a") as f:\n'
+    '        f.write(signal.Signals(signum).name + "\\n")\n'
+    '    if signum != signal.SIGWINCH:\n'
+    '        running["v"] = False\n'
+    '\n'
+    '\n'
+    'for sig in (signal.SIGALRM, signal.SIGTERM, signal.SIGWINCH):\n'
+    '    signal.signal(sig, on_signal)\n')
+assert SIGNAL_LOGGING_MONITOR != FAKE_MONITOR
+
 # Reproduces the full-rate stop leak: a worker child in the same process group
 # outlives the graceful window (both ignore the SIGALRM graceful stop), so only a
 # group-wide escalation reaps the worker. Mirrors monitor.py's multiprocessing
@@ -189,9 +207,10 @@ assert GATED_DRAINING_MONITOR.count("alarms.txt") == 1
 assert GATED_DRAINING_MONITOR.count("release-stop") == 1
 
 # A run whose stream outlives its process: the process hands its ingest socket
-# to a child and exits; the child writes the run's rows half a second later,
-# records that it is closing the stream, and closes it. Models the service seeing
-# the run's process end before it has read the run's stream (ADR 0018).
+# to a child and exits; once the test creates release-stream (at most 30 s), the
+# child writes the run's rows, records that it is closing the stream, and closes
+# it. Models the service seeing the run's process end before it has read the
+# run's stream (ADR 0018).
 HANDOFF_MONITOR = '''\
 import os, socket, sys, time
 
@@ -211,7 +230,9 @@ s = socket.create_connection((host, int(port)))
 # Let the service take the connection in before this process ends.
 time.sleep(0.2)
 if os.fork() == 0:
-    time.sleep(0.5)
+    deadline = time.time() + 30
+    while not os.path.exists("release-stream") and time.time() < deadline:
+        time.sleep(0.02)
     for i in range(ROWS):
         s.sendall(("1718450000.%06d ; 7.8000\\n" % i).encode())
     open("closed.txt", "w").close()
@@ -455,14 +476,16 @@ time.sleep(30)
 # before any ended. "second" goes silent on a stop like "stall" and ignores the
 # first abort, as monitor.py's workers deaf to its SIGTERM, ending the run on
 # the second. "gated" goes on streaming after a stop, as a long drain, until the
-# test creates release-stop. "slow-off" takes SLOW_OFF_S to exit once its end
-# signal has come (ended_by.txt written first), as a hold powering off a unit.
+# test creates release-stop. "late" reports each run ended before its stream has:
+# the last row, and the stream's end (closed.txt written first), come once the
+# test creates release-stream (at most 30 s). "slow-off" takes SLOW_OFF_S to exit
+# once its end signal has come (ended_by.txt written first), as a hold powering
+# off a unit. A run that drains to its end leaves its last line cut short.
 FAKE_HOLD_TEMPLATE = '''\
 import json, os, select, signal, socket, sys, threading, time
 
 MODE = "@MODE@"
 DRAIN_S = 0.3
-LATE_S = 0.5
 SLOW_OFF_S = 1.0
 
 assert "--hold" in sys.argv, "hold stand-in started without --hold"
@@ -496,7 +519,9 @@ def log(entry):
 
 
 def close_late(sock):
-    time.sleep(LATE_S)
+    deadline = time.time() + 30
+    while not os.path.exists("release-stream") and time.time() < deadline:
+        time.sleep(0.02)
     sock.sendall(("%.6f ; 7.8000\\n" % time.time()).encode())
     open("closed.txt", "w").close()
     sock.close()
@@ -690,8 +715,8 @@ def proc_alive(pid: int) -> bool:
     try:
         with open(f"/proc/{pid}/stat") as f:
             state = f.read().rsplit(")", 1)[1].split()[0]
-    except FileNotFoundError:
-        return False
+    except (FileNotFoundError, ProcessLookupError):
+        return False  # gone before the open, or between it and the read (ESRCH)
     return state != "Z"
 
 

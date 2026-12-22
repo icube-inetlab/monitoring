@@ -43,6 +43,7 @@ from service_support import (
     NEVER_READY_HOLD,
     REAL_MONITOR_FAKE_UNIT,
     REFUSING_HOLD,
+    SIGNAL_LOGGING_MONITOR,
     SLOW_OFF_HOLD,
     SPLIT_MONITOR_TEMPLATE,
     STARTING_MONITOR,
@@ -53,6 +54,7 @@ from service_support import (
     make_service,
     proc_alive,
     read_pid,
+    stop_then,
     wait_consumers,
 )
 
@@ -514,12 +516,14 @@ def test_a_run_stays_running_until_its_stream_ends(tmp_path, ending):
             assert (status["state"], status["session_id"]) == ("running", started["session_id"])
             assert (await cmd(cr, cw, {"action": "start", "params": {}}))["code"] == "already_running"
 
+            release = (tmp_path / "release-stream").touch
             if ending == "stop":
-                stopped = await cmd(cr, cw, {"action": "stop"})
+                stopped = await stop_then(service, cr, cw, release)
                 assert stopped == {"status": "ok", "stop": "graceful", "rows": 50}
                 status = await cmd(cr, cw, {"action": "status"})
                 assert status["state"] == "idle"
             else:
+                release()
                 status = await wait_status(cr, cw, lambda s: s["state"] != "running")
             # Over only once its stream has ended: every row is on its way to the consumer.
             assert (tmp_path / "closed.txt").exists()
@@ -545,7 +549,9 @@ def test_a_stop_inside_a_hold_waits_for_the_runs_stream(tmp_path):
             assert (await cmd(cr, cw, {"action": "power_only", "params": {}}))["status"] == "ok"
             assert (await cmd(cr, cw, {"action": "start", "params": {}}))["status"] == "ok"
 
-            assert (await cmd(cr, cw, {"action": "stop"}))["stop"] == "graceful"
+            stopped = await stop_then(service, cr, cw, (tmp_path / "release-stream").touch,
+                                      when=lambda: service._hold.acquisition is None)
+            assert stopped["stop"] == "graceful"
             assert (tmp_path / "closed.txt").exists()
             assert (await cmd(cr, cw, {"action": "status"}))["state"] == "powering"
             assert (await cmd(cr, cw, {"action": "power_off"}))["stop"] == "powered_off"
@@ -575,7 +581,8 @@ def test_a_stop_during_a_runs_stream_tail_ends_the_run_not_the_hold(tmp_path):
             assert not (tmp_path / "closed.txt").exists()
             assert (await cmd(cr, cw, {"action": "status"}))["state"] == "running"
 
-            assert (await cmd(cr, cw, {"action": "stop"}))["stop"] == "graceful"
+            stopped = await stop_then(service, cr, cw, (tmp_path / "release-stream").touch)
+            assert stopped["stop"] == "graceful"
             assert (tmp_path / "closed.txt").exists()
             status = await cmd(cr, cw, {"action": "status"})
             assert (status["state"], status["session_id"]) == ("powering", held["session_id"])
@@ -787,6 +794,14 @@ def test_a_run_no_longer_running_has_handed_every_row_to_every_consumer(tmp_path
             cr, cw = await asyncio.open_connection(*service.control_addr)
             if in_hold:
                 assert (await cmd(cr, cw, {"action": "power_only", "params": {}}))["status"] == "ok"
+            # What the stream still owes once the run has ended: the standalone
+            # child's rows, the hold's last one.
+            release = (tmp_path / "release-stream").touch
+
+            def run_ended():
+                return (service._hold.acquisition is None if in_hold
+                        else service._proc.returncode is not None)
+
             params = {"time": 1} if in_hold and ending == "by_itself" else {}
             started = await cmd(cr, cw, {"action": "start", "params": params})
             assert started["status"] == "ok"
@@ -795,14 +810,16 @@ def test_a_run_no_longer_running_has_handed_every_row_to_every_consumer(tmp_path
                 if in_hold:
                     await wait_until(lambda: b"\n" in recorder.data, "the run's first row")
                 else:
-                    await wait_until(lambda: service._proc.returncode is not None,
-                                     "the run's process to exit")
-                stopped = await cmd(cr, cw, {"action": "stop"})
+                    await wait_until(run_ended, "the run's process to exit")
+                stopped = await stop_then(service, cr, cw, release, when=run_ended)
                 handed = recorder.data.count(b"\n")
                 assert stopped["stop"] == "graceful"
                 rows = stopped["rows"]
                 status = await cmd(cr, cw, {"action": "status"})
             else:
+                await wait_until(run_ended, "the run's end")
+                assert (await cmd(cr, cw, {"action": "status"}))["state"] == "running"
+                release()
                 status = await wait_status(cr, cw, lambda s: s["state"] != "running")
                 handed = recorder.data.count(b"\n")
                 rows = status["last_run"]["rows"]
@@ -816,7 +833,7 @@ def test_a_run_no_longer_running_has_handed_every_row_to_every_consumer(tmp_path
             else:
                 assert rows == 50
             for reader, _ in consumers:
-                # Longer than the hold's late row comes after its end.
+                # Time for a row handed out after the run's end to show.
                 lines = await read_rows(reader, rows, quiet=1.0)
                 assert b"".join(lines) == bytes(recorder.data)
             for _, w in consumers:
@@ -861,9 +878,12 @@ def test_a_stream_left_open_ends_its_run_cut_short_and_counted(tmp_path, monkeyp
     """Its process has ended, its stream delivers nothing more: the run ends without it (ADR 0018).
 
     Cut short, so the ``stop`` that ends it says ``terminated``; the rows the
-    stream did deliver are counted, in the reply and in ``last_run``.
+    stream did deliver are counted, in the reply and in ``last_run``. The
+    no-progress budget is shortened only once the run was seen going on, and its
+    stop is under way: they need not fit in it.
     """
-    monkeypatch.setattr("service.stopping.GRACEFUL_STOP_TIMEOUT_S", 1.0)
+    def shorten():
+        monkeypatch.setattr("service.stopping.GRACEFUL_STOP_TIMEOUT_S", 1.0)
 
     async def scenario():
         service = make_service(tmp_path, STRAY_MONITOR, "stray_monitor.py")
@@ -884,10 +904,11 @@ def test_a_stream_left_open_ends_its_run_cut_short_and_counted(tmp_path, monkeyp
             assert (status["state"], status["last_run"]) == ("running", None)
 
             if ending == "stop":
-                assert await cmd(cr, cw, {"action": "stop"}) == {"status": "ok", "stop": "terminated",
-                                                                  "rows": 7}
+                assert await stop_then(service, cr, cw, shorten) == {
+                    "status": "ok", "stop": "terminated", "rows": 7}
                 status = await cmd(cr, cw, {"action": "status"})
             else:
+                shorten()
                 status = await wait_status(cr, cw, lambda s: s["state"] != "running")
             assert status["state"] == "idle"
             assert status["last_run"] == {"session_id": started["session_id"], "rows": 7}
@@ -1478,7 +1499,8 @@ def test_a_power_off_during_a_standalone_run_is_refused(tmp_path):
     """``already_running``: the run goes on, its count whole; once it has ended,
     ``power_off`` acts on nothing (``already_off``) and leaves ``last_run`` alone."""
     async def scenario():
-        service = make_service(tmp_path, FAKE_MONITOR)
+        service = make_service(tmp_path, SIGNAL_LOGGING_MONITOR)
+        signals = tmp_path / "signals.txt"
         await service.start_servers()
         try:
             reader, writer = await asyncio.open_connection(*service.data_addr)
@@ -1494,13 +1516,16 @@ def test_a_power_off_during_a_standalone_run_is_refused(tmp_path):
             assert service._proc.returncode is None
             status = await cmd(cr, cw, {"action": "status"})
             assert (status["state"], status["session_id"]) == ("running", started["session_id"])
-            # Not signalled either: a moment later the run is still going (it ends
-            # within 50 ms of a SIGALRM), and only the stop ends it.
-            await asyncio.sleep(0.3)
-            assert proc_alive(service._proc.pid)
+            # Not signalled either: the test's own signal, sent after the refusal, is
+            # the first the run takes, and only the stop ends it.
+            os.kill(service._proc.pid, signal.SIGWINCH)
+            await wait_until(lambda: signals.exists() and "SIGWINCH\n" in signals.read_text(),
+                             "the run to take the test's signal")
+            assert signals.read_text() == "SIGWINCH\n"
 
             assert await cmd(cr, cw, {"action": "stop"}) == {"status": "ok", "stop": "graceful",
                                                               "rows": 5}
+            assert signals.read_text() == "SIGWINCH\nSIGALRM\n"
             run = {"session_id": started["session_id"], "rows": 5}
             assert await cmd(cr, cw, {"action": "power_off"}) == {"status": "ok",
                                                                   "stop": "already_off"}
@@ -1531,6 +1556,7 @@ def test_a_power_off_during_a_runs_stream_tail_is_refused(tmp_path):
             refused = await cmd(cr, cw, {"action": "power_off"})
             assert (refused["status"], refused["code"]) == ("error", "already_running")
 
+            (tmp_path / "release-stream").touch()
             status = await wait_status(cr, cw, lambda s: s["state"] != "running")
             assert (tmp_path / "closed.txt").exists()
             assert (status["state"], status["session_id"]) == ("powering", held["session_id"])
@@ -1565,6 +1591,7 @@ def test_a_power_off_during_a_standalone_runs_stream_tail_is_refused(tmp_path):
             assert (refused["status"], refused["code"]) == ("error", "already_running")
             assert "stop" not in refused
 
+            (tmp_path / "release-stream").touch()
             status = await wait_status(cr, cw, lambda s: s["state"] != "running")
             assert (tmp_path / "closed.txt").exists()
             run = {"session_id": started["session_id"], "rows": 50}

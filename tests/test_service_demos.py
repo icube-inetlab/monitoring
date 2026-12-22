@@ -285,6 +285,9 @@ def test_ctrl_c_powers_the_dut_off(tmp_path, settings):
                                               "ampere_meter", "-v", "3300"]
             assert argv_shown(banner, f"# power-only session {session} (argv: ",
                               "): DUT powered; Ctrl-C powers it off") == asked.upstream["argv"]
+            # The hold is up: one powered off while still starting, before its
+            # process.pid, is terminated and logs no end.
+            await node.wait_status(lambda s: (s.get("hold") or {}).get("device") == "FAKE0001")
             # It waits, polling, while its session is live.
             await until(lambda: len(node.proxy.sent("status")) >= 2, "two polls")
             assert demo.running
