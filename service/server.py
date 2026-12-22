@@ -239,10 +239,13 @@ class MonitoringService:
             return {"status": "ok"}
         if action == "status":
             return self._status()
-        if action == "start":
-            return await self._start(message.get("params") or {})
-        if action == "power_only":
-            return await self._power_only(message.get("params") or {})
+        try:
+            if action == "start":
+                return await self._start(message.get("params") or {})
+            if action == "power_only":
+                return await self._power_only(message.get("params") or {})
+        except CommandError as e:
+            return {"status": "error", "code": e.code, "message": e.message}
         if action == "stop":
             return await self._stop()
         if action == "power_off":
@@ -339,11 +342,8 @@ class MonitoringService:
             busy = self._busy_error()
             if busy is not None:
                 return busy
-            try:
-                argv = build_start_argv(params, (self.ingest_host, self.ingest_port),
-                                        self.driver_configs)
-            except CommandError as e:
-                return {"status": "error", "code": e.code, "message": e.message}
+            argv = build_start_argv(params, (self.ingest_host, self.ingest_port),
+                                    self.driver_configs)
             return await self._spawn(argv, "acquisition")
 
     async def _power_only(self, params: dict) -> dict:
@@ -358,12 +358,8 @@ class MonitoringService:
             busy = self._busy_error()
             if busy is not None:
                 return busy
-            try:
-                argv = build_power_only_argv(params)
-                settings = hold_settings(params)
-            except CommandError as e:
-                return {"status": "error", "code": e.code, "message": e.message}
-            return await self._spawn(argv, "power_only", settings)
+            argv = build_power_only_argv(params)
+            return await self._spawn(argv, "power_only", hold_settings(params))
 
     async def _wait_for_hold(self) -> None:
         """Wait, bounded, for a hold that can acquire to report its unit. Never under ``self._lock``.
@@ -401,11 +397,8 @@ class MonitoringService:
                                "the unit is not open yet"}
         if not hold.alive:
             return None
-        try:
-            argv = build_hold_start_argv(params, hold.settings, hold.serial,
-                                         (self.ingest_host, self.ingest_port))
-        except CommandError as e:
-            return {"status": "error", "code": e.code, "message": e.message}
+        argv = build_hold_start_argv(params, hold.settings, hold.serial,
+                                     (self.ingest_host, self.ingest_port))
         acquisition = hold.begin(uuid.uuid4().hex)
         # Never report the previous acquisition's lag against this one.
         self._broker.reset()

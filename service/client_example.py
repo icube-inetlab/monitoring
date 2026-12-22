@@ -290,18 +290,11 @@ def start_params(args: argparse.Namespace) -> dict:
             "samples": args.samples,
             "pps_ptp": not args.no_pps_ptp,
         }
-    optional = {
-        "time": args.time,
-        "voltage": args.voltage,
-        "driver": args.driver,
-        "device": args.device,
-        "pico_range_mv": args.pico_range_mv,
-        "pico_shunt_ohm": args.pico_shunt_ohm,
-        "pico_gain": args.pico_gain,
-        "format": args.format,
-        "channels": args.channels,
-    }
-    params.update((name, value) for name, value in optional.items() if value is not None)
+    for name in ("time", "voltage", "driver", "device", "pico_range_mv", "pico_shunt_ohm",
+                 "pico_gain", "format", "channels"):
+        value = getattr(args, name)
+        if value is not None:
+            params[name] = value
     return params
 
 

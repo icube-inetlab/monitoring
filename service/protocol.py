@@ -305,15 +305,7 @@ def build_start_argv(params: dict[str, Any], output_addr: tuple[str, int],
     argv += _time_args(params)
     argv += _mode_args(driver, params)
     argv += _voltage_args(driver, params)
-    argv += _samples_args(driver, params)
-    argv += _pps_args(driver, params)
-    argv += _logging_args(params)
-    argv += _pico_args(driver, params)
-    argv += _format_args(driver, params)
-    argv += _config_args(driver, driver_configs)
-    argv += _channels_args(driver, params)
-    argv += _output_args(output_addr)
-    return argv
+    return argv + _acquisition_args(driver, params, output_addr, driver_configs)
 
 
 def _time_args(params: dict[str, Any]) -> list[str]:
@@ -378,9 +370,14 @@ def _format_args(driver: str, params: dict[str, Any]) -> list[str]:
     return ["--format", output_format]
 
 
-def _output_args(output_addr: tuple[str, int]) -> list[str]:
+def _acquisition_args(driver: str, params: dict[str, Any], output_addr: tuple[str, int],
+                      driver_configs: Mapping[str, str] | None = None) -> list[str]:
+    """The options any acquisition takes, from idle or inside a hold."""
     host, port = output_addr
-    return ["--output-addr", f"{host}:{port}"]
+    return [*_samples_args(driver, params), *_pps_args(driver, params), *_logging_args(params),
+            *_pico_args(driver, params), *_format_args(driver, params),
+            *_config_args(driver, driver_configs), *_channels_args(driver, params),
+            "--output-addr", f"{host}:{port}"]
 
 
 def build_hold_start_argv(params: dict[str, Any], hold: HoldSettings, serial: str | None,
@@ -411,11 +408,7 @@ def build_hold_start_argv(params: dict[str, Any], hold: HoldSettings, serial: st
         if given is not None and given != value:
             raise CommandError("invalid_params",
                                f"'{key}' is held by the power-only session: {value}")
-    return [*_time_args(params), *_samples_args(hold.driver, params),
-            *_pps_args(hold.driver, params), *_logging_args(params),
-            *_pico_args(hold.driver, params), *_format_args(hold.driver, params),
-            *_config_args(hold.driver, None), *_channels_args(hold.driver, params),
-            *_output_args(output_addr)]
+    return _time_args(params) + _acquisition_args(hold.driver, params, output_addr)
 
 
 def build_power_only_argv(params: dict[str, Any]) -> list[str]:
