@@ -539,6 +539,29 @@ class TestPowerOffProcess:
         assert signals_sent == [(12345, signal.SIGALRM)]
 
 
+@pytest.mark.parametrize("left", [None, "4242\nacquisition\n"], ids=["removed", "taken-over"])
+@pytest.mark.parametrize("action, kind", [(monitor.stop_process, "acquisition"),
+                                          (monitor.power_off_process, "hold")],
+                         ids=["stop", "power-off"])
+def test_a_process_that_removes_its_pid_file_first_fails_neither(monkeypatch, pid_file, caplog,
+                                                                 action, kind, left):
+    """The process signalled ends, and removes its file, before --stop or --power-off does;
+    a file another process has written there since is not theirs to remove."""
+    pid_file.write_text(f"12345\n{kind}\n")
+
+    def ends_at_once(pid, sig):
+        pid_file.unlink()
+        if left is not None:
+            pid_file.write_text(left)
+
+    monkeypatch.setattr(monitor.os, "kill", ends_at_once)
+    code, logged = _exit_code(action, caplog)
+
+    assert code == 0
+    assert [level for level, _ in logged if level >= logging.ERROR] == []
+    assert (pid_file.read_text() if pid_file.exists() else None) == left
+
+
 @pytest.mark.usefixtures("workers_ended")
 class TestDriverRouting:
     """monitor.py reaches the hardware through drivers/ only (ADR 0013 S3).
@@ -1348,6 +1371,7 @@ class TestStopRightAfterStart:
         proc = standalone_run("--no-pps-ptp", "-f", str(tmp_path / "a.csv"), script=STOP_AT_FORK)
 
         assert proc.wait(timeout=10) == 0
+        assert not (tmp_path / "process.pid").exists()  # no --stop removed it: the run did
         assert _running(tmp_path) == []
         assert (tmp_path / "calls.txt").read_text().split() == [
             "power_on", "start", "power_off", "stop"]
@@ -1600,13 +1624,39 @@ class TestReaderCrash:
 
 # The start fails, as FAIL sets it up, once the reader runs. /dev/full takes the
 # open and refuses the writing (ENOSPC); its link is made once the device
-# starts, after main() has looked for a process.pid.
+# starts, after main() has looked for a process.pid. Left there, it would be read
+# without end: the limit makes that an error before it takes the machine's memory.
 START_FAILS = STANDALONE_SETUP + '''\
-import os
+import os, resource
+
+resource.setrlimit(resource.RLIMIT_AS, (1 << 30, resource.getrlimit(resource.RLIMIT_AS)[1]))
 
 
 def denied(path, *args):
     raise PermissionError(13, "Permission denied", path)
+
+
+def denied_by_anothers(path, mode="r"):
+    # Another session's file, written since main() looked for one, refuses the writing.
+    if "w" in mode:
+        with open(path, "w") as f:
+            f.write("4242\\nacquisition\\n")
+        denied(path)
+    return open(path, mode)
+
+
+def over_quota(path, mode="r"):
+    # The writing fails only as the file is closed.
+    f = open(path, mode)
+    if "w" in mode:
+        close = f.close
+
+        def failing_close():
+            close()
+            raise OSError(122, "Disk quota exceeded")
+
+        f.close = failing_close
+    return f
 
 
 def read_only(path, *args):
@@ -1656,9 +1706,11 @@ class TestStartFailsOnceTheReaderRuns:
         ("monitor.open = os.remove = read_only", 1,
          "OSError: [Errno 30] Read-only file system: 'process.pid'"),
         ("Device.start = disk_full", 1, "OSError: [Errno 28] No space left on device"),
+        ("monitor.open = over_quota", 1, "OSError: [Errno 122] Disk quota exceeded"),
         ("monitor.open = interrupted", -signal.SIGINT, "KeyboardInterrupt"),
         ("monitor.MP_CONTEXT.Pipe = interrupted_pipe", -signal.SIGINT, "KeyboardInterrupt"),
-    ], ids=["denied", "read-only", "disk-full", "interrupt", "interrupt-after-the-readers-start"])
+    ], ids=["denied", "read-only", "disk-full", "over-quota-at-close", "interrupt",
+            "interrupt-after-the-readers-start"])
     def test_the_run_ends_with_the_error(self, standalone_run, tmp_path, fail, status, error):
         proc = standalone_run("--no-pps-ptp", "-f", str(tmp_path / "a.csv"),
                               script=START_FAILS.replace("FAIL", fail))
@@ -1671,18 +1723,24 @@ class TestStartFailsOnceTheReaderRuns:
         assert [call for call in calls if call in ("start", "stop")] == ["start", "stop"]
 
     @pytest.mark.parametrize("mode", ["--power-only", "--hold"])
-    @pytest.mark.parametrize("fail, error", [
-        ("Device.power_on = disk_full_at_power_on", "OSError: [Errno 28] No space left on device"),
-        ("monitor.open = denied", "PermissionError: [Errno 13] Permission denied: 'process.pid'"),
-    ], ids=["disk-full", "denied"])
+    @pytest.mark.parametrize("fail, error, left", [
+        ("Device.power_on = disk_full_at_power_on", "OSError: [Errno 28] No space left on device",
+         None),
+        ("monitor.open = denied", "PermissionError: [Errno 13] Permission denied: 'process.pid'",
+         None),
+        ("monitor.open = denied_by_anothers",
+         "PermissionError: [Errno 13] Permission denied: 'process.pid'", "4242\nacquisition\n"),
+    ], ids=["disk-full", "denied", "denied-by-anothers"])
     def test_a_process_holding_the_power_ends_with_the_error_too(self, standalone_run, tmp_path,
-                                                                 mode, fail, error):
-        # And powers the DUT off: nothing would be left to do it.
+                                                                 mode, fail, error, left):
+        # And powers the DUT off: nothing would be left to do it. The file of
+        # another session, which it could not take, stays that session's.
         proc = standalone_run(mode, script=START_FAILS.replace("FAIL", fail))
 
         assert proc.wait(timeout=10) == 1
         assert (tmp_path / "stderr.txt").read_text().splitlines()[-1] == error
-        assert not os.path.lexists(tmp_path / "process.pid")
+        pid_file = tmp_path / "process.pid"
+        assert (pid_file.read_text() if os.path.lexists(pid_file) else None) == left
         calls = (tmp_path / "calls.txt").read_text().split()
         assert [call for call in calls if call != "close"] == ["power_on", "power_off"]
 
@@ -1740,3 +1798,63 @@ class TestStopAndPowerOffFromTheCommandLine:
         # Over: nothing left for either.
         assert monitor_cli(tmp_path, "--stop").returncode == 1
         assert monitor_cli(tmp_path, "--power-off").returncode == 0
+
+
+# As it powers the DUT off, before its end, the process waits for --stop or
+# --power-off to have removed its process.pid, then another process writes LEFT there.
+FILE_TAKEN_OVER = STANDALONE_SETUP + '''\
+import os
+
+
+def crash(self):
+    raise OSError(5, "Input/output error")
+
+
+def power_off(self):
+    self._note("power_off")
+    deadline = time.monotonic() + 60
+    while os.path.exists(monitor.PID_FILE):
+        if time.monotonic() > deadline:
+            raise TimeoutError("process.pid was not removed")
+        time.sleep(0.01)
+    with open(monitor.PID_FILE, "w") as f:
+        f.write(LEFT)
+
+
+Device.power_off = power_off
+HOOK
+monitor.main(sys.argv[3:])
+'''
+
+
+class TestAnothersPidFile:
+    """--stop and --power-off remove process.pid at once: one written there while the
+    process still winds down is another's, and its end leaves it alone."""
+
+    ANOTHERS = "4242\nacquisition\n"
+    RUN = ("--no-pps-ptp", "-f", "a.csv")
+
+    @pytest.mark.parametrize("argv, hook, status, left", [
+        ((*RUN, "-t", "60"), "", 0, ANOTHERS),
+        (RUN, "", 0, ANOTHERS),
+        (RUN, "Device.read = crash", 1, ANOTHERS),
+        (("--power-only",), "", 0, ANOTHERS),
+        (("--hold",), "", 0, ANOTHERS),
+        # Created and not yet written by its process, or naming nobody.
+        ((*RUN, "-t", "60"), "", 0, ""),
+        (("--hold",), "", 0, "soon\n"),
+    ], ids=["timed", "until-stopped", "reader-crash", "power-only", "hold", "timed-empty",
+            "hold-no-number"])
+    def test_the_end_leaves_it_alone(self, standalone_run, tmp_path, argv, hook, status, left):
+        proc = standalone_run(*argv, script=FILE_TAKEN_OVER.replace("LEFT", repr(left))
+                              .replace("HOOK", hook))
+        written_pid_file(tmp_path / "process.pid", proc)
+        # A crashed reader, or the hold's end of input, already ends its
+        # process, which waits for this one to remove the file.
+        ended = monitor_cli(tmp_path, "--stop" if argv[0] == "--no-pps-ptp" else "--power-off")
+
+        assert ended.returncode == 0, ended.stderr
+        assert proc.wait(timeout=30) == status
+        assert (tmp_path / "process.pid").read_text() == left
+        assert ("Traceback" in (tmp_path / "stderr.txt").read_text()) == (status == 1)
+        assert _running(tmp_path) == []

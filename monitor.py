@@ -25,9 +25,11 @@ import select
 import signal
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from multiprocessing.connection import Connection, wait
 from multiprocessing.queues import Queue
+from pathlib import Path
 from types import FrameType
 from typing import TextIO
 
@@ -468,7 +470,7 @@ def _signal_and_release(pid: int) -> None:
         logger.info(f"Process (PID {pid}) stopped.")
     except ProcessLookupError:
         logger.error("The process no longer exists.")
-    os.remove(PID_FILE)
+    _remove_pid_file(pid)
     sys.exit(0)
 
 
@@ -477,12 +479,13 @@ def _write_pid_file(pid: int, kind: str) -> None:
 
     A partly written file, which would refuse the next run, is removed.
     """
-    with open(PID_FILE, "w") as f:
-        try:
-            print(pid, kind, sep="\n", file=f, flush=True)
-        except BaseException:
-            _remove_pid_file()
-            raise
+    f = open(PID_FILE, "w")
+    try:
+        with f:
+            print(pid, kind, sep="\n", file=f)
+    except BaseException:
+        Path(PID_FILE).unlink(missing_ok=True)
+        raise
 
 
 def _read_pid_file() -> tuple[int, str | None]:
@@ -492,12 +495,14 @@ def _read_pid_file() -> tuple[int, str | None]:
     return int(fields[0]), (fields[1] if len(fields) > 1 else None)
 
 
-def _remove_pid_file() -> None:
-    """Remove the run's PID file, tolerating its absence."""
-    try:
-        os.remove(PID_FILE)
-    except FileNotFoundError:
-        pass
+def _remove_pid_file(pid: int) -> None:
+    """Remove the PID file if it still names ``pid``.
+
+    --stop removes it while the run drains: the next run may have written its own.
+    """
+    with suppress(FileNotFoundError, IndexError, ValueError):
+        if _read_pid_file()[0] == pid:
+            os.remove(PID_FILE)
 
 
 def power_dut_until_stopped(device: Device, driver: str) -> None:
@@ -529,7 +534,7 @@ def power_dut_until_stopped(device: Device, driver: str) -> None:
     finally:
         logger.info(f"turning off {driver}...")
         device.power_off()
-        _remove_pid_file()
+        _remove_pid_file(os.getpid())
     logger.info("Power-only mode ended; DUT power is off.")
 
 
@@ -685,16 +690,15 @@ def _mode_note(config: Config) -> str:
 
 
 def run_acquisition(config: Config, device: Device | RecordDevice) -> None:
-    """Run one acquisition from start to teardown.
+    """Run one acquisition from start to teardown, which removes its PID file.
 
-    Raises:
-        MonitoringDriverError: the reader failed with it (:func:`read_until_stopped`);
-            the run has been torn down and its PID file removed.
+    Raises, once the run is torn down:
+        MonitoringDriverError: the reader failed with it (:func:`read_until_stopped`).
         OSError, MonitoringDriverError: the device failed the teardown; the
-            workers have been released and the PID file removed.
+            workers have been released.
         OutputEndedError: the collector exited with an error (its output
             failed, or it saw no PPS edge: ADR 0017), or the reader did without
-            sending one; the run has been torn down and its PID file removed.
+            sending one.
     """
     time.sleep(0.1)  # Short delay to avoid capturing startup noise
 
@@ -705,26 +709,16 @@ def run_acquisition(config: Config, device: Device | RecordDevice) -> None:
     _wait_for_reader(config, workers)
     try:
         stop_workers(config, device, q, workers)
-    except (OSError, MonitoringDriverError):
-        # The device failed the teardown (an unplugged PPK2), which released
-        # the workers all the same: the run is over, and a PID file left
-        # behind would refuse the next one (ADR 0014 A6).
-        _remove_pid_file()
-        raise
-
-    # Clean up PID file if monitoring was for a fixed time
-    if config.time is not None:
-        _remove_pid_file()
-
-    failure = _reader_failure(workers)
-    if failure is not None:
-        _remove_pid_file()
-        raise failure
-    output_end = _output_end(workers)
-    if output_end is not None:
-        # Also without -t: the PID file would refuse the next run.
-        _remove_pid_file()
-        raise OutputEndedError(output_end)
+        failure = _reader_failure(workers)
+        if failure is not None:
+            raise failure
+        output_end = _output_end(workers)
+        if output_end is not None:
+            raise OutputEndedError(output_end)
+    finally:
+        # The run is over, even when the device failed the teardown (an
+        # unplugged PPK2): the file would refuse the next one (ADR 0014 A6).
+        _remove_pid_file(workers.reader.pid)
 
 
 def _wait_for_reader(config: Config, workers: Workers) -> None:
@@ -841,7 +835,7 @@ def hold_until_ended(config: Config, device: Device, serial: str,
             logger.info(f"turning off {config.driver}...")
             device.power_off()
             device.close()
-            _remove_pid_file()
+            _remove_pid_file(holder)
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
     logger.info("Hold ended; DUT power is off.")
