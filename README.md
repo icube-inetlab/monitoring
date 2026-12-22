@@ -33,6 +33,10 @@ second, and the serialized Unix time on D1 labels it. The design:
 [docs/architecture.md](docs/architecture.md) and
 [ADR 0013](docs/adr/0013-multi-driver-monitoring-architecture.md).
 
+It runs from the command line, writing to a file, to stdout or to a TCP
+endpoint, or as a [TCP service](#the-tcp-service) that can keep the DUT powered
+between acquisitions.
+
 ## Motivation
 The connected objects of a testbed (M3, A8, LoPy 4 / ESP32, OpenMote...) are
 each administered by a gateway, a Raspberry Pi compute module. This tool adds
@@ -43,18 +47,6 @@ PTP-disciplined clock, so each timestamp stays aligned with the sample it
 labels ([ADR 0001](docs/adr/0001-timestamping-via-ppk2-digital-channels.md);
 the project report:
 [documentation/monitoring_FR.md](documentation/monitoring_FR.md), in French).
-
-## Features
-- Monitor the power consumption of an IoT device with a PPK2 or a PicoScope 2000A MSO, chosen with `--driver`; measure mains loads with an Adecwatts MV2 / 6I (`--driver adecwatts`, voltage, current and power per channel, `--format rich`)
-- Timestamp measurements with microsecond-level accuracy from a PPS and the serialized Unix time on two digital channels; `--no-pps-ptp` stamps them with the system time, on any host
-- The PPS/PTP stack on the host (systemd units), in the service's container, or in a container of its own, never split ([ADR 0016](docs/adr/0016-archive-install-and-one-ptp-stack.md), [ADR 0022](docs/adr/0022-pps-ptp-stack-in-its-own-container.md))
-- Save measurement data to a file, or stream it to a TCP endpoint
-- Adjustable sampling rate, and on the PPK2 voltage and mode (ampere meter by default)
-- Power a DUT cabled in ampere-meter mode without acquiring, to flash its firmware for instance (`--power-only`)
-- A TCP service (Docker or a systemd unit): JSON control commands, one data stream for every consumer, power-only sessions that keep the DUT powered across acquisitions ([ADR 0014](docs/adr/0014-hold-dut-power-across-acquisitions.md)), and each run's row count, so a consumer knows it has every row ([ADR 0018](docs/adr/0018-end-a-run-with-its-stream-and-count-its-rows.md))
-- Check an installation and a unit (`--list-drivers`, `--check`) without acquiring
-- Install from one file, through a wizard that offers only what the host can use ([ADR 0019](docs/adr/0019-install-wizard-in-a-self-extracting-file.md))
-- Debug and verbose logging for detailed execution tracking
 
 ## Installation
 

@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes the components of the energy-monitoring tool, their
-responsibilities, the main data flows and the major design choices. It targets a
+responsibilities and the main data flows. It targets a
 developer (human or AI) discovering the project. For the rationale behind
 specific decisions, see the [Architecture Decision Records](adr/). The French
 end-user/validation report lives in [`documentation/monitoring_FR.md`](../documentation/monitoring_FR.md).
@@ -17,18 +17,6 @@ sits behind a driver boundary (`drivers/`): the pipeline that timestamps,
 averages and writes is the same for every samples device (the PPK2, the
 PicoScope); a records driver (the MV2 or MCP39F, ADR 0021) timestamps and formats its own
 lines, which the records pipeline writes ([below](#drivers----device-agnostic-driver-interface)).
-
-## Major design choices (summary)
-
-| Choice | Why | ADR |
-|--------|-----|-----|
-| Timestamping via the device's **digital channels** (PPS on D0, serialized Unix time on D1), first on the PPK2, then on PicoScope PORT0 | The sample stream and the time reference share the same acquisition clock, so the second boundary is located *inside* the sample stream | [0001](adr/0001-timestamping-via-ppk2-digital-channels.md) |
-| PPK2 driver kept as a **separate GPL-2.0 git submodule** | Keep the BSD-3-Clause tree free of GPL source | [0002](adr/0002-ppk2-driver-as-gpl-submodule.md) |
-| **Measurement core is frozen**; only the output path is optimized | Preserve bit-for-bit measurement results | [0003](adr/0003-freeze-measurement-core.md) |
-| The **arithmetic** stays frozen, but how its inputs are obtained may be optimized, gated by a **golden master** | The per-sample decode kept the collector below real time; re-deriving immutable lookups per sample is not part of the result | [0010](adr/0010-bind-decode-constants-per-buffer.md) |
-| **Opt-in hardware test tiers** | Keep CI and dev machines hardware-free while still testing on the bench | [0004](adr/0004-opt-in-hardware-test-tiers.md) |
-| Each second **labelled from the PPS count**; the D1 frames only anchor and check the labels, judged by the time their chunk was read (revises 0005, supersedes 0009) | A skipped or late frame must not shift the rest of the run, and a corrupt, late or stale frame must not anchor it | [0015](adr/0015-label-seconds-from-the-pps-count.md) |
-| **Several drivers** behind one interface, selected at run time; the PicoScope driver a separate BSD-3-Clause submodule; the main process never loads Pico's SDK | A second device (above 1 A, fixed ranges) without duplicating the pipeline, nor imposing its proprietary SDK on PPK2 users | [0013](adr/0013-multi-driver-monitoring-architecture.md) |
 
 ## Components
 
@@ -465,67 +453,18 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
   only the node can tell: whether the driver is installed and a unit
   connected.
 
-### `services/` + `install.sh` -- clock infrastructure
+### `services/` and the installers
 
-> **`service/` vs `services/`** -- the one-letter difference is easy to misread:
-> the **singular** `service/` (above) is the Python TCP front-end; the **plural**
-> `services/` (here) holds the systemd unit files. They are unrelated.
+> **`service/` vs `services/`**: the singular (above) is the Python TCP
+> front-end, the plural holds the host's systemd units.
 
-- The target board (Raspberry Pi CM4/CM5) runs as a **PTP client**:
-  - `ptp4l-client.service` disciplines the NIC PHC to a PTP Grand Master,
-  - `phc2sys-client.service` disciplines the system clock to the PHC,
-  - `pps-enable.service` configures the PPS on `/dev/ptp0`, and again once
-    `ptp4l` is SLAVE (`pps-enable.sh`, as the entrypoint does; ADR 0016 A1).
-- That PPS/PTP stack runs in one place, all of it (ADR 0016): on the host, as
-  these units, in the container, where `docker/entrypoint.sh` runs the same
-  commands (`MONITORING_PTP_STACK=container`, the default; `host` runs none), or
-  in a PTP container of its own beside the service's (`ptp-container`,
-  `MONITORING_ROLE=ptp`, ADR 0022). The choices, and how to move between them:
-  [docker/README.md](../docker/README.md), "PTP: host vs. container".
-  `ptp4l` runs through `ptp4l-compat.sh`, which adds `--ptp_minor_version=0`
-  where `ptp4l` accepts it (linuxptp 4.x, whose PTP 2.1 the CM4's PHY does not
-  timestamp; 3.1.1 refuses the option).
-- `install.sh` installs the project under `/opt/monitoring`, builds the `uv`
-  environment (uv in `bin/`, a CPython it downloads in `.python`, none of it in
-  root's home: ADR 0016 A2), installs a system-wide `monitoring` command that
-  every user can run and, with the host
-  stack (`--ptp host`), the services; with `--ptp container` or `--ptp
-  ptp-container` it installs none and stops and disables the host's units in
-  use. The `INSTALL_SERVICES` / `SKIP_CLONE` flags exist so it can be exercised
-  inside a container (see the `install` test tier).
-- Both installers take `--archive` (a `.zip`, `.tar.gz` or `.tgz`, path or
-  URL) in place of a clone, for a host that cannot clone the repository;
-  `make-archive.sh` builds it from a checkout: the commit and its driver
-  submodules at their pinned commits (ADR 0016).
-- `DRIVERS` (comma-separated among `ppk2`, `picoscope`, `adecwatts` and `mcp39f`, default `ppk2`)
-  selects the drivers `install.sh` installs (ADR 0013 S6): it checks out only
-  their submodules and runs `uv sync --extra cm4|cm5 --extra <driver>...`; a
-  driver's extra bears its name. The default installs what earlier versions
-  did. Pico's `libps2000a` is not installed by it. The image's `DRIVERS`
-  build argument (default `ppk2`) passes the same selection to `install.sh`,
-  and with `picoscope` the build also installs `libps2000a` from Pico's apt
-  repository; `install-docker.sh` takes `DRIVERS` too, fetches those
-  submodules and hands it to the build.
-- The records drivers deploy alike (ADR 0021 A1, ADR 0023): `install.sh
-  --tcp-service` writes each one's `MONITORING_<DRIVER>_CONFIG` line, set,
-  kept or removed on its own; `install-docker.sh` takes each one's TOML and
-  port (`ADECWATTS_*`, `MCP39F_*`) and deploys its compose override,
-  unprivileged with records drivers only, privileged beside the PPK2 or the
-  PicoScope. The wizard offers both.
-- `setup.sh` is a whiptail wizard over the two installers (ADR 0019): it
-  probes the board (`/proc/device-tree/model`: the stack only on a CM4/CM5
-  whose `/dev/ptp0` has a periodic output), the stack in place, Docker, the
-  USB devices; offers only what the host can use; then runs the installer with
-  every answer as a flag or a variable, and none of their other settings
-  from its own environment (the command shown is the one run: ADR 0019,
-  amendment 4; for
-  Docker with the host's units not yet installed, `install.sh --ptp host`
-  first, then `install-docker.sh --ptp host`: amendment 2). `make-archive.sh -o X.run` wraps the archive and the
-  wizard in one self-extracting file. A third stack value, `none`, runs no
-  stack (`INSTALL_SERVICES=0` on bare metal, `--ptp none` for Docker); the
-  image's `GPIO_EXTRA` build argument (`cm4`, `cm5` or none) lets it run where
-  there is no PPS/PTP, an x86_64 host included. `install.sh --tcp-service`
-  installs the TCP service as the host unit `monitoring-service.service`.
+`services/` holds the units of the PPS/PTP stack (`ptp4l`, `phc2sys`,
+`pps-enable`) and of the TCP service ([services/README.md](../services/README.md)).
+That stack runs in one place, all of it: the host, the service's container or a
+container of its own ([docker/README.md](../docker/README.md), ADR 0016, ADR 0022).
+`install.sh` deploys on bare metal and `install-docker.sh` in Docker; `setup.sh`
+is the wizard over both, and `make-archive.sh` packs them for a host without
+access to the repository ([installation.md](installation.md)).
 
 ## Main data flow (PPS/PTP mode)
 
@@ -636,43 +575,6 @@ environment without the `cm4`/`cm5` extra).
 - In `--hold` mode the same workers are forked for each acquisition from the
   long-lived hold, and their shutdown skips the DUT power off: the DUT is
   powered off once, when the hold ends.
-
-### The PicoScope's data path
-
-The PicoScope keeps Pico's SDK out of the main process (ADR 0013, addenda A1
-and A3): every call that loads it runs in a short-lived child started with
-`spawn` (`drivers/spawn_helper.py`), or in a forked worker that loads its own.
-
-1. **Loading.** `load_driver("picoscope")` imports the adapter, which runs
-   `picoscope_mso.sdk.check_loadable` in the helper; a missing submodule,
-   extra or `libps2000a` comes back as the registry's driver error.
-2. **Detection.** `detect()` runs the driver's `discover()` in the helper:
-   `ps2000aEnumerateUnits`, then for each unit `ps2000aOpenUnit`,
-   `ps2000aGetUnitInfo` (the variant), `ps2000aMaximumValue` and
-   `ps2000aCloseUnit`, about 1 s plus 3 s per unit. Each unit returns as a
-   `PicoScopeUnit`, plain data. `open()` checks `--pico-range-mv` against the
-   model table and touches no hardware; the parent's `power_on`, `start`,
-   `stop`, `power_off` and `close` do nothing.
-3. **Streaming, in the reader.** `reader_session()` calls
-   `picoscope_mso.open_stream(serial, range_mv)`, which loads the SDK in the
-   reader: `ps2000aOpenUnit` (about 3.5 s, inside `-t`), CH A on DC coupling
-   (`ps2000aSetChannel`), CH B and PORT1 disabled, PORT0 at a threshold of 9000
-   (`ps2000aSetDigitalPort`), one 100 000-sample ring per source
-   (`ps2000aSetDataBuffer`), then `ps2000aRunStreaming` at 10 000 ns, any other
-   interval being an error. `read()` polls `ps2000aGetStreamingLatestValues`
-   every 10 ms; its callback copies each new block, 4864 samples about every
-   48 ms, out of both rings, and the read returns them as a `Samples`, which
-   pickles onto the queue. Leaving the session stops the stream and closes the
-   unit (`ps2000aStop`, `ps2000aCloseUnit`), on error too.
-4. **Decoding, in the collector.** `decode()` converts CH A to volts with
-   `picoscope_mso.convert.adc_to_volts` (numpy, loaded there), multiplies them
-   by `1 000 000 / (shunt_ohm * gain)` for microamperes, and extracts D0 and D1
-   with `digital_line`. A read holds whole samples, so nothing carries over
-   between reads. From there the pipeline is the PPK2's.
-5. **Failures.** A driver error in the reader (a failed SDK call, a wrong
-   interval, a poll failing mid-run) reaches the parent through a pipe
-   (`read_until_stopped`); the parent tears the run down as usual, removes
-   `process.pid`, prints the error and exits with status 1.
 
 ### Signals and the stop protocol
 

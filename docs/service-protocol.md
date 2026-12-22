@@ -464,20 +464,10 @@ from that consumer's side the delay is indistinguishable from the node running
 behind. There is no drop policy and no blocking policy: a slow consumer never
 stalls the acquisition, and no consumer is ever silently dropped mid-run.
 
-This was measured rather than assumed. Running the real GUI consumer and a
-raw-socket probe against the same node simultaneously (20 s runs, PPS/PTP),
-the two track each other to ~1% at both 1000 S/s and 100000 S/s,
-and the probe reads no faster alone than with the GUI attached. The shortfall at
-100000 S/s (~0.86x real time, as a speed: the convention of `architecture.md`, Performance note) is the acquisition's output path, which
-`data_lag_s` reports; the broker contributes nothing measurable, and a second
-attached consumer costs nothing measurable either.
-
-The caveat is the one the measurement could not cover: both consumers kept up.
-A consumer that genuinely cannot -- a slow link, a stalled reader -- still grows
-the service's buffer without bound. Consumers on a constrained link should read
-continuously and drop on their own side rather than relying on the broker to
-throttle. Its backlog is still in the service, and on the link, when the run
-ends: see below for how it knows when it has read it all.
+A consumer that cannot keep up (a slow link, a stalled reader) grows that buffer
+without bound: read continuously, and drop on your own side if needed. Its
+backlog is still in the service, and on the link, when the run ends: see below
+for how it knows when it has read it all.
 
 ## Knowing you have every row
 

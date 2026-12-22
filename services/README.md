@@ -13,44 +13,21 @@ The units a bare-metal host runs, which `install.sh` installs
 starts it. The steps below do the same by hand, from an installed
 `/opt/monitoring`.
 
-### Enable and start `pps-enable.service`
-`pps-enable.sh` runs `/opt/monitoring/bin/testptp`, which `install.sh` builds
-with the host stack (`BUILD_TESTPTP=1` builds it without the units):
-```bash
-sudo cp /opt/monitoring/services/pps-enable.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable pps-enable.service
-sudo systemctl start pps-enable.service
-```
+### The PPS/PTP stack
+`ptp4l-client.service` synchronizes the NIC's PHC with the PTP grandmaster and
+`phc2sys-client.service` the system clock with the PHC. Start them first:
 `pps-enable.sh` arms the PPS, then again once `ptp4l` is SLAVE (at most 60 s
-later), so the unit is ordered after `ptp4l-client.service` and `start` returns
-once re-armed.
-
-### Check status
+later), and its `start` returns once re-armed. It runs
+`/opt/monitoring/bin/testptp`, which `install.sh` builds with the host stack
+(`BUILD_TESTPTP=1` builds it without the units).
 ```bash
-systemctl status pps-enable.service
-journalctl -u pps-enable.service -b
-```
-
-### Enable and start PTP client services (time synchronization):
-These services are installed by `install.sh` and configure the board as a PTP client (slave):
-
-- `ptp4l-client.service`: synchronizes the NIC PHC with the PTP Grand Master.
-- `phc2sys-client.service`: synchronizes the system clock (CLOCK_REALTIME) with the NIC PHC.
-
-To enable and start them manually:
-```bash
-sudo cp /opt/monitoring/services/ptp4l-client.service /opt/monitoring/services/phc2sys-client.service /etc/systemd/system/
+cd /opt/monitoring/services
+sudo cp ptp4l-client.service phc2sys-client.service pps-enable.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable ptp4l-client.service phc2sys-client.service
-sudo systemctl start ptp4l-client.service phc2sys-client.service
-```
-
-To monitor their status and logs:
-```bash
-systemctl status ptp4l-client.service phc2sys-client.service
-journalctl -u ptp4l-client.service -f
-journalctl -u phc2sys-client.service -f
+sudo systemctl enable --now ptp4l-client.service phc2sys-client.service
+sudo systemctl enable --now pps-enable.service
+systemctl status ptp4l-client.service phc2sys-client.service pps-enable.service
+journalctl -b -u ptp4l-client.service -u phc2sys-client.service -u pps-enable.service
 ```
 
 ### The TCP service on the host (`monitoring-service.service`)

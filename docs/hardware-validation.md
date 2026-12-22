@@ -59,41 +59,9 @@ MCP39F status (2026-12-12):
 | Monitoring adapter, CLI and service on the live meter | pass (P6): `--check`, rich and legacy runs, `-s 1` and `-s 3`, a host-run service (start, stop, every line received, refusals); fake-meter coverage belongs to the default tier |
 | Mapping, soak, rates, loss/recovery and write audit | pass (P6, M5-M13): channel 1 = monitor B; 30-min soak with 0 failed polls; mains and USB cycles; only allowed frames written. A mains return adds the chip's own start-up silences and artifacts (recorded) |
 | Comparison with the MV2 (M4) | recorded: U -1.71 %, I +4.28 % and +4.09 %, P -1.87 % and -1.75 %; U and I outside the summed percentage terms; which meter is off is not known |
-| Docker deployment | pass on an x86_64 dev PC (Ubuntu 24.04) on 2026-11-18 at `d7d55ff`. `install-docker.sh` deployed `monitoring-mcp39f` beside the MV2's container, unprivileged, its port mapped; `--check` and a 20 s rich run through its service at the same time as the MV2's, every row received. On 2026-12-11 at `ae37756`, beside the PPK2 in one privileged container (`docker-compose.mcp39f-privileged.yml`), installed through the wizard (below) |
+| Docker deployment | pass on an x86_64 dev PC (Ubuntu 24.04) on 2026-11-18 at `d7d55ff`. `install-docker.sh` deployed `monitoring-mcp39f` beside the MV2's container, unprivileged, its port mapped; `--check` and a 20 s rich run through its service at the same time as the MV2's, every row received. On 2026-12-11 at `ae37756`, beside the PPK2 in one privileged container (`docker-compose.mcp39f-privileged.yml`), installed through the wizard ([ADR 0019](adr/0019-install-wizard-in-a-self-extracting-file.md), amendment 5) |
 | Accumulation interval N=0..3 (ADR 0024) | pass on the x86_64 dev PC (2026-11-19 and 2026-11-20, the driver's M14 to M16): every `-s` at the N it picks through the driver, `monitor.py` and a host-run service, the start's write only when the chip held another N, none from a check; a 30-min N=0 soak through the service with 0 failed polls, every line received and 3 false losses; a mains cut at N=0 (M15): N written back on the restoring reading, in a new segment; finding: the chip's first results after its start-up out of range (396 V, then 272 V) |
-| Wizard | pass on the x86_64 dev PC on 2026-12-11 at `ae37756`: a Docker install of the MCP39F beside the PPK2, PPS/PTP `none`; its dry run with the MCP39F on 2026-12-12 at `3226282` (below) |
-
-On 2026-12-11 the maintainer ran the install wizard on the x86_64 dev PC from
-a checkout at `ae37756`
-([ADR 0019](adr/0019-install-wizard-in-a-self-extracting-file.md), amendment
-5): Docker, the `ppk2` and `mcp39f` drivers, the MCP39F's port its MCP2221
-`/dev/serial/by-id` link and its TOML, PPS/PTP `none`, image, container and
-Compose project `monitoring-multi` in `/opt/monitoring-multi-docker`,
-endpoints `127.0.0.1:9200` / `127.0.0.1:9201`. The command it showed and ran,
-`env ... bash install-docker.sh --ptp none`, exited 0: `docker-compose.yml`
-and `docker-compose.mcp39f-privileged.yml` (privileged, since the PPK2 is
-selected), on the host network; no group question, which the wizard asks on
-bare metal only (the user is in `dialout`, and the PC has no `gpio` group).
-Through its service (`service.client_example`, 10 s each): the PPK2
-`CEEE1D3DB694` in
-ampere-meter mode, no DUT, `--no-pps-ptp` at `-s 100`, twice: 950 rows each
-(the first 0.5 s skipped), about 0 mA, every row received; the MCP39F511N on
-mains: a rich run of 5799 records, 1001 of 1001 polls valid, 227.5 to
-228.5 V, 6.4 and 6.5 mA on its two channels; legacy runs with `--channels
-m0.ch1` and `m0.ch2`, 500 rows each, and without `--channels` refused as
-documented (the TOML enables two channels, a legacy line carries one).
-Finding: `install-docker.sh` printed a Bash diagnostic ending in
-`/proc/device-tree/model: No such file or directory` (harmless: GPIO extra
-none), fixed in `4a26a9d`. The
-deployment was removed afterwards.
-
-On 2026-12-12 the maintainer ran the wizard's dry run (`sudo ./setup.sh
---dry-run`) on the same PC from a checkout at `3226282`, with the MCP39F511N
-(its outlets empty): every screen as expected, the summary showing the
-command with `--ptp none` (below the summary box's fold: scroll to see it),
-exit 0; nothing was installed or written, and the two deployment directories
-kept on the PC stayed byte-identical. The Adecwatts MV2's dry run waits for
-access to the machine that now holds it.
+| Wizard | pass on the x86_64 dev PC on 2026-12-11 at `ae37756`: a Docker install of the MCP39F beside the PPK2, PPS/PTP `none`; its dry run with the MCP39F on 2026-12-12 at `3226282` ([ADR 0019](adr/0019-install-wizard-in-a-self-extracting-file.md), amendment 5) |
 
 V1 ran after S6 on both PPK2 nodes (2026-10-12), and after S12, which changed
 how the reader reports errors to the parent, on `custom-22` (A10, 2026-10-13).
@@ -641,61 +609,14 @@ an unplug in the middle of a monitoring run, a slow link (table above).
 
 ## V5 -- MCP39F511N
 
-Host-only on the x86_64 dev PC, using spare loopback service ports: the permanent MV2
-container and all bench services stay untouched. One owner per serial port.
-The driver sent only the ID probe and allowlisted register reads. Its TOML
-declares the board's register resolutions; 50 Hz and accumulation N=4 were
-then the only ones supported. `--device` selects a configured name, not a
-hardware serial. Since ADR 0024 each run's `-s` picks N (0..4) and its start
-writes it (last bullet below).
-
-P6 ran them on 2026-11-17 (driver `4a11963`, monitoring `553634c`, the
-service on 127.0.0.1:19000/19001); commands, figures and verdicts are M4 to
-M13 of the driver's
-[`docs/hardware-testing.md`](https://github.com/icube-inetlab/mcp39f-api-python/blob/HEAD/docs/hardware-testing.md):
-
-- Five-minute MCP39F and MV2 captures on the two monitors (M4): U -1.71 %,
-  I +4.28 % and +4.09 %, P -1.87 % and -1.75 % against the MV2, recorded
-  without changing calibration or acceptance limits. U and I exceed the sum
-  of the two meters' percentage terms (1.5 % and 2 %); which meter is off is
-  not known.
-- With the maintainer operating each load (M5): channel 1 is monitor B,
-  channel 2 monitor A; the MCP39F's edges came 41 to 298 ms after the MV2's,
-  within one result period plus one poll.
-- A 30-minute rich soak through the service (M6): 0 failed polls of 90001,
-  every line received, latency to the consumer median 3.6 ms, CPU 4.8 % of a
-  core. `-s 1` and `-s 3` in both formats (M7): exactly N rows per complete
-  second per series; the first bucket's `t` can precede the run record's, as
-  with the MV2.
-- The host-run service (M8): `start` and `stop`, summary, received lines equal
-  to `last_run.rows`, the port released; `pps_ptp`, `samples` 4 and an
-  unconfigured driver refused, an undeclared channel refused by the run.
-- Configuration, absent, permission and busy-port failures (M9). Mains cut at
-  open and mid-run (M10): the mains hint, then silence and restore segments,
-  plus two start-up silences of the chip and its first zero and 240 V
-  results. USB unplugged mid-run (M11): `port_lost`, the next run works after
-  the replug.
-- The `--run-mcp39f -m mcp39f` tier (M12): pass. The transmitted bytes (M13):
-  only the probe and the allowed read frames.
-- The accumulation interval N (ADR 0024; 2026-11-19, driver `15c7821`,
-  monitoring `a4ad8e5`, the service run on the host on 127.0.0.1:19200/19201;
-  the driver's M14 and M16): every `-s` ran at the N it picks through the
-  driver's CLI, `monitor.py` (rich and legacy) and the service, with the
-  start's write and its `accumulation_n_set` event only when the chip held
-  another N; 0 failed polls; about 50 results per second per series at N=0;
-  the opt-in tier passed at N=0 and N=4. A 30-minute N=0 soak through the
-  service: every line received, 3 false losses (one per 10 minutes, each one
-  result and a new segment), monitoring's reader at 6.2 % of a core. The
-  transmitted bytes: only the twelve requests, nothing written by a check.
-- A mains cut mid-run at N=0, twice through `monitor.py` (2026-11-20, driver
-  `113f607`, monitoring `1d42754`; the driver's M15 and M16): the restart
-  guard wrote N=0 back on the restoring reading, which carried
-  `device_restored` and `accumulation_n_set` (found 4, set 0) in a new
-  segment; the first row 397 to 409 ms later; only the twelve requests, the
-  second write 3.5 ms after that reading. Finding: the chip's first results
-  after its start-up are out of range at N=0 (396 V, then 272 V, within
-  100 ms after the settle; 5 % high at N=4 in M10) and are emitted. The
-  follow-up remains open.
+Run host-only on the x86_64 dev PC, on spare loopback service ports, one owner
+per serial port, the MV2's container and the bench services untouched: the
+driver, `monitor.py` and the service on 2026-11-17, the accumulation interval N
+(ADR 0024) on 2026-11-19, a mains cut at N=0 on 2026-11-20. Setup, commands,
+figures and verdicts are M4 to M16 of the driver's
+[`docs/hardware-testing.md`](https://github.com/icube-inetlab/mcp39f-api-python/blob/HEAD/docs/hardware-testing.md).
+Open: the voltage and current differences from the MV2 (M4), and the chip's
+first results after its start-up, out of range yet emitted (M10, M15).
 
 Formats and limits:
 [`output-formats.md`](https://github.com/icube-inetlab/mcp39f-api-python/blob/HEAD/docs/output-formats.md),

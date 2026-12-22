@@ -447,78 +447,15 @@ the host's units, `sudo systemctl restart pps-enable.service`.
 
 ## Status
 
-Validated end-to-end on the CM4 bench (Raspberry Pi Compute Module 4): the arm64
-image builds, the in-container PTP converges (ptp4l SLAVE, phc2sys offset ~tens of
-ns), a real PPK2 acquisition streams over the data socket with PPS-aligned Unix
-timestamps, and `docker stop` powers the DUT off cleanly.
+Bench results: [docs/hardware-validation.md](../docs/hardware-validation.md#status).
+The PTP container (`--ptp ptp-container`, `--ptp-only`,
+[ADR 0022](../docs/adr/0022-pps-ptp-stack-in-its-own-container.md)) is tested in
+the default tier only: its bench has not run yet.
 
-Built with `DRIVERS=ppk2,picoscope`, validated on the PicoScope testbed (CM4,
-PS2206B MSO): the service's PicoScope sessions in the container, with
-`pps_ptp` false and true, give what they give bare metal
-([ADR 0013](../docs/adr/0013-multi-driver-monitoring-architecture.md), addendum
-A13). `sudo DRIVERS=ppk2,picoscope ./install-docker.sh` deploys it end to end,
-through Debian's `docker-compose` 1.29.2 and through Compose v5.6.0 without
-buildx (addendum A14).
+## Commands and power-only mode
 
-With the host's units (`--ptp host`): validated on CM4 bench nodes, PPS
-proven by data
-([docs/hardware-validation.md](../docs/hardware-validation.md#benches)). The PTP
-container (`--ptp ptp-container`, `--ptp-only`,
-[ADR 0022](../docs/adr/0022-pps-ptp-stack-in-its-own-container.md)) is tested
-in the default tier only: its bench has not run yet.
-
-## Commands (control endpoint)
-
-```
--> {"action":"start","params":{"time":30,"mode":"ampere_meter","voltage":3300,"samples":1000,"pps_ptp":true}}
-<- {"status":"ok","session_id":"...","argv":["-t","30","-m","ampere_meter","-v","3300","-s","1000","--output-addr","127.0.0.1:NNNNN"]}
--> {"action":"status"}   <- {"status":"ok","state":"running","session_id":"...","started_at":...,"consumers":1,...}
--> {"action":"stop"}     <- {"status":"ok","stop":"graceful","rows":12000}
--> {"action":"ping"}     <- {"status":"ok"}
--> {"action":"power_only","params":{"voltage":3300}}
-<- {"status":"ok","session_id":"...","argv":["--hold","-m","ampere_meter","-v","3300"]}
--> {"action":"power_off"} <- {"status":"ok","stop":"powered_off"}
-```
-
-The `params` mirror the CLI options (`time`, `mode`, `voltage`, `samples`,
-`pps_ptp`, `debug`, `verbose`, and the driver selection `driver`, `device`,
-`pico_range_mv`, `pico_shunt_ohm`, `pico_gain`, `format`, `channels`); all are optional and fall back
-to the CLI defaults, except `pico_shunt_ohm` and `pico_gain`, which a
-`"driver": "picoscope"` start requires. An absent `driver` is the PPK2, with the
-argv it always had. A PicoScope `start` needs an image built with `picoscope`
-in `DRIVERS` ([Build](#build)); in another it is answered `ok`, then its session
-ends with the error in the service's log. See
-[Selecting the driver](../docs/service-protocol.md#selecting-the-driver-driver-device-pico_-format-channels). Invalid values get
-`{"status":"error","code":"invalid_params","message":"..."}`. A second `start`
-while one runs gets `code:"already_running"`. The full mapping is in
-[../service/protocol.py](../service/protocol.py).
-
-The service exposes a **subset** of the CLI: the measurements always stream on
-the data socket (`-f`/`--file` CSV output is replaced by `--output-addr`).
-
-## Power-only mode
-
-Powering a DUT cabled in ampere-meter mode without acquiring (to flash firmware,
-see [docs/usage.md](../docs/usage.md#programming-a-dut-cabled-in-ampere-meter-mode)) is
-a control command, `power_only` ([ADR 0011](../docs/adr/0011-power-only-as-a-control-command.md)),
-ended by `power_off` ([ADR 0020](../docs/adr/0020-stop-ends-acquisitions-power-off-ends-dut-power.md)):
-
-```
--> {"action":"power_only","params":{}}   <- {"status":"ok","session_id":"...", ...}
--> {"action":"status"}                   <- {"status":"ok","state":"powering", ...}
-   ... flash the DUT from the host (esptool, pio run -t upload, ...) ...
--> {"action":"power_off"}                <- {"status":"ok","stop":"powered_off"}
-```
-
-`status` reports `powering` (not `running`) and no `data_lag_s`, since nothing is
-being measured. A `start` during a power-only session acquires inside it, the
-DUT staying powered, and `stop` then ends that acquisition only
-([ADR 0014](../docs/adr/0014-hold-dut-power-across-acquisitions.md)); `stop`
-never ends the session, and `power_off` is refused while an acquisition runs
-inside it.
-`power_only` during an acquisition gets `already_running`. `docker stop` ends a
-power-only session and powers the DUT off, like any other. Details in
-[../docs/service-protocol.md](../docs/service-protocol.md#power_only-powering-a-dut-without-acquiring).
+The control commands, power-only sessions included:
+[../docs/service-protocol.md](../docs/service-protocol.md).
 
 ### Without the service
 

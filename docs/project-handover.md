@@ -87,45 +87,6 @@ history starts at the publication commit.
 - Docs: this `docs/` tree (architecture + ADRs) and the existing
   `documentation/` tree (French report, PTP config, captures, images).
 
-## Major refactors already done
-
-- **State and testability:** global config → frozen `Config` dataclass + `main()`;
-  `detect_ppk2()` extracted; `process_arguments(argv=…)` injectable; stateful
-  decoders extracted from `nonlocal` closures into `PpsDetector` / `UnixTimeDecoder`.
-- **Bug fixes (high-impact):** reliable calibration read (flush + retry, else
-  abort -- a silent failure mis-scaled current ~15×); first-Unix-time validation
-  against the local clock (ADR 0005); sample-loss threshold made relative to the
-  rate; `--stop` fixed; automatic `--no-pps-ptp` fallback when GPIO is absent;
-  robust metadata read on slow USB CDC links.
-- **Performance:** output path optimized (single-element-bucket fast path, guarded
-  debug line, batched CSV writes) → full rate from ~5× to ~1.7× real time, output
-  byte-identical. Those factors predate ADR 0010 and count the time taken per
-  real second (the inverse of the speed now used); current speeds, in times real
-  time (0.96x at full rate), are in
-  [`architecture.md`](architecture.md#performance-note).
-- **Licensing:** GPL driver extracted to its own repo and consumed as a submodule
-  (ADR 0002); provenance/attribution documented. Driver later cleaned up and
-  re-type-annotated, verified byte-identical by golden-master replay. The
-  project stays BSD-3-Clause, and a distribution with `ppk2/` is under GPL-2.0
-  as a whole (ADR 0002, amendment 1).
-- **Tests/CI:** opt-in hardware tiers (ADR 0004); GitHub Actions for the default
-  tier (ADR 0025).
-- **Containerized service (ADR 0006):** a TCP front-end (`service/`, `docker/`)
-  wrapping the CLI -- JSON control commands, a plain-text data stream, in-container
-  PTP/PPS. The CLI is unchanged (an opt-in output sink was added). Validated
-  end-to-end on the CM4 bench (build, PTP convergence, real acquisition, graceful
-  `docker stop`). Note: don't run host PTP and the container's PTP at once.
-
-## Current architecture
-
-See [`architecture.md`](architecture.md). In short: `monitor.py` opens the
-selected driver's unit and spawns `unix_time` (emits serialized time on
-GPIO17 -> D1), `reader` (the device's reads -> queue), and `data_collector`
-(the device's decode, then PPS-delimited per-second timestamp, average, CSV).
-The driver in `ppk2/` does the serial transport and the frozen ADC-to-current
-conversion; the one in `picoscope_mso/` streams CH A and PORT0 through Pico's
-SDK, which only the reader loads.
-
 ## Known risks
 
 1. **Full rate runs marginally below real time** (0.96x replayed, 0.912x live;
