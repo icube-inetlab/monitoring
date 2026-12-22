@@ -23,16 +23,18 @@ Fixed:
   accepted, the currents then computed with default resistances. A second
   without data no longer adds a made-up sample, nor starts the timeline of a
   `--no-pps-ptp` run.
+- `process.pid` is removed only by the run or session it names: a late end or
+  a late `stop` could delete the next one's.
 - Service: a `stop` that comes as a timed run's reader ends lets the run drain
-  instead of killing it, and no longer deletes the next session's
-  `process.pid`; a last line cut short no longer runs into the next run's
-  first one (ADR 0018); an IPv6 endpoint (`[::1]:9000`) works.
+  instead of killing it, and a run that failed is stopped as `terminated`, not
+  `graceful`; a last line cut short no longer runs into the next run's first
+  one (ADR 0018); an IPv6 endpoint (`[::1]:9000`) works.
 
 Removed:
 - The `not enough samples` warning, which nothing could trigger any more (ADR
   0026).
 
-### MCP39F511N: times with `-s` never step back
+### MCP39F511N: a clock set back no longer gives `-s` rows earlier times
 
 Fixed:
 - With `-s`, a host clock set back between two segments while the last values
@@ -57,7 +59,7 @@ Fixed:
 
 Changed:
 - Installs and images no longer carry pytest and ruff (`INSTALL_DEV=1` adds
-  them). The containers' logs are bounded, from their next recreation.
+  them). The containers' logs are bounded, from the next `install-docker.sh` run.
 
 ### PPS/PTP: no false missed PPS edge on a long run
 
