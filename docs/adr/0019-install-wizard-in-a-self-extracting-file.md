@@ -20,7 +20,7 @@ Two facts decide most of it:
   - Only a CM4 or a CM5 has the PHC's PPS output pin (`sync_out`). The PPS/PTP mode also needs the GPIO that sends the serialized Unix time (GPIO17 to D1).
   - A Pi 4B or a Pi 5 has no `sync_out`.
   - A host that is not a Raspberry Pi has no such GPIO.
-  - Runs there can only use `--no-pps-ptp`. They fall back to it by themselves when gpiozero is absent (`monitor.py` `_resolve_ppsptp`), which `install.sh` arranges by installing the GPIO extra on a CM4 or CM5 only.
+  - Runs there can only use `--no-pps-ptp`. They fall back to it by themselves when gpiozero is absent (`monitor.py`), which `install.sh` arranges by installing the GPIO extra on a CM4 or CM5 only.
 - **The PPS/PTP stack in place** (ADR 0016): the host's units, a container's stack, or none.
 
 Beside these, the Docker image could not serve a host without PPS/PTP. It

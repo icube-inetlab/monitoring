@@ -232,23 +232,19 @@ def _build_parser(add_help: bool = True) -> argparse.ArgumentParser:
     # The actions other than running: at most one per invocation.
     actions = parser.add_mutually_exclusive_group()
 
-    # Argument to stop the running acquisition process
     actions.add_argument("-stop", "--stop", action="store_true",
                          help="Stop the running acquisition. Refuses a --power-only or --hold process, "
                               "which holds the DUT power: --power-off ends it.")
 
-    # Argument to end the process that holds the DUT power (ADR 0020)
     actions.add_argument("--power-off", action="store_true",
                          help="End the running --power-only or --hold process, powering the DUT off "
                               "(a --hold process stops its running acquisition first). Refuses an "
                               "acquisition: --stop ends it.")
 
-    # Argument to specify the monitoring duration (in seconds)
     parser.add_argument("-t", "--time", type=int, default=None,
                         help="Duration of the acquisition in seconds (default: until --stop).")
 
-    # Argument to specify the monitoring mode (source_meter or ampere_meter).
-    # Defaults to ampere_meter as a fail-safe: forgetting -m must not make the
+    # -m defaults to ampere_meter as a fail-safe: forgetting it must not make the
     # PPK2 source voltage into an (externally-)powered DUT (see ADR 0007). The
     # default is applied in device_settings, once the driver is known.
     parser.add_argument("-m", "--mode", type=str, choices=list(MODES),
@@ -257,54 +253,35 @@ def _build_parser(add_help: bool = True) -> argparse.ArgumentParser:
                              f"default = {DEFAULT_MODE}). "
                              "source_meter powers the DUT from the PPK2 and must be requested explicitly.")
 
-    # Argument to specify the output file
     parser.add_argument("-f", "--file", type=str,
                         help="Output file for the rows (default: stdout; --output-addr streams them instead).")
 
-    # Argument to set source voltage; its range and default are the driver's
-    # (device_settings).
     parser.add_argument("-v", "--voltage", type=int, default=None,
                         help=f"PPK2 only: the source voltage in mV (must be between {VOLTAGE_MIN_MV} "
                              f"and {VOLTAGE_MAX_MV}mV, default = {DEFAULT_VOLTAGE_MV}mV); "
                              "the other drivers refuse it.")
 
-    # Argument to set samples per second; its default depends on the driver's
-    # pipeline (process_arguments).
     parser.add_argument("-s", "--samples", type=int, default=None,
                         help=f"Specifies the number of samples per second (must be between "
                              f"{SAMPLES_MIN} and {SAMPLES_MAX}, default = {DEFAULT_SAMPLES}). "
                              "A records driver takes 1 to its own maximum and writes every value "
                              "when it is omitted.")
 
-    # Enable debug mode for detailed logging
     parser.add_argument("-d", "--debug", action="store_true",
                         help="Enable debug mode to display detailed execution logs.")
 
-    # Enable verbose mode for more detailed output
     parser.add_argument("-V", "--verbose", action="store_true",
                         help="Enable verbose mode to provide more detailed output.")
 
-    # PPS/PTP is used by default; this flag disables it. There is no positive
-    # form: it would be redundant with the default and would mean changing the
-    # historical default behavior (PPS/PTP is the tool's primary mode).
-    parser.add_argument("-npps", "--no-pps-ptp", action="store_true",
+    parser.add_argument("-npps", "--no-pps-ptp", dest="ppsptp", action="store_false",
                         help="Disable the use of PPS and PTP for time synchronization. Use system time for timestamping (continuous timeline anchored on the first read). --samples selects the output rate by averaging consecutive raw samples.")
 
-    # Stream measurements as plain-text lines to a TCP endpoint instead of writing
-    # a CSV. Used by the containerized service (service/); the data_collector
-    # connects to HOST:PORT and streams the same text it would print. Mutually
-    # exclusive with -f/--file.
     parser.add_argument("--output-addr", type=str, default=None,
                         help="Stream measurements as text lines to HOST:PORT (TCP) instead of writing to a file/stdout. Mutually exclusive with -f.")
 
-    # Power the DUT without acquiring: a DUT cabled in ampere-meter mode is only
-    # powered while the PPK2 lets current flow, so flashing firmware onto it
-    # requires keeping the PPK2 conducting from another shell (see README).
     parser.add_argument("-P", "--power-only", action="store_true",
                         help="Only power the DUT, without acquiring: keep the PPK2 conducting so a DUT cabled in ampere-meter mode stays powered (e.g. to flash firmware from another shell). Runs until Ctrl-C, SIGTERM, or --power-off.")
 
-    # The service's power-only session (ADR 0014): the DUT stays powered while
-    # acquisitions start and stop on the JSON commands read from stdin.
     parser.add_argument("--hold", action="store_true",
                         help="Power the DUT, then run acquisitions on the JSON commands read from stdin, "
                              "keeping the DUT powered between them; events are written to stdout "
@@ -341,8 +318,6 @@ def _build_parser(add_help: bool = True) -> argparse.ArgumentParser:
                         help="Gain of the amplifier between the shunt and PicoScope CH A. Required "
                              "with --driver picoscope.")
 
-    # A records driver's output format and capability-controlled driver options
-    # (ADRs 0021 and 0023). Checked in device_settings, once the driver is known.
     parser.add_argument("--format", type=str, choices=list(OUTPUT_FORMATS), default=None,
                         dest="output_format",
                         help=f"Line format of a records driver: legacy (\"<t> ; <mA>\", one channel) or "
@@ -364,32 +339,9 @@ def _fail(parser: argparse.ArgumentParser, message: str) -> None:
     sys.exit(1)
 
 
-def _configure_logging(verbose: bool, debug: bool) -> None:
-    """Set the root log level from the verbosity flags.
-
-    basicConfig is called at most once, and with the level the flags actually
-    ask for. Calling it twice (once per flag) silently kept the first level,
-    which made ``-V -d`` quietly drop the debug logs.
-    """
-    if debug:
-        logging.basicConfig(level=logging.DEBUG)
-    elif verbose:
-        logging.basicConfig(level=logging.INFO)
-
-
-def _resolve_ppsptp(no_pps_ptp: bool, driver: str) -> bool:
-    """Whether PPS/PTP timestamping is used, given the flag, the driver and this machine.
-
-    Never for a records driver, which timestamps its own lines (ADR 0021).
-    """
-    if registry.is_records(driver):
-        logger.info(f"PPS/PTP does not apply to driver {driver}: it timestamps its own lines.")
-        return False
-    ppsptp = not no_pps_ptp
-    if ppsptp and not UNIX_TIME_AVAILABLE:
-        logging.warning("Warning: PPS/PTP (unix_time/gpiozero) is not available on this architecture. Forcing --no-pps-ptp mode.")
-        ppsptp = False
-    return ppsptp
+def _log_level(options: argparse.Namespace | Config) -> int:
+    """The log level -d and -V ask for."""
+    return logging.DEBUG if options.debug else logging.INFO if options.verbose else logging.WARNING
 
 
 def _resolve_output_addr(parser: argparse.ArgumentParser,
@@ -410,13 +362,6 @@ def _resolve_output_addr(parser: argparse.ArgumentParser,
     except ValueError:
         _fail(parser, "Error: --output-addr port must be an integer.")
     return None  # unreachable: _fail exits
-
-
-def _resolve_samples(samples: int | None, driver: str) -> int | None:
-    """-s as given; omitted, DEFAULT_SAMPLES for a samples driver, None for a records one."""
-    if samples is None and not registry.is_records(driver):
-        return DEFAULT_SAMPLES
-    return samples
 
 
 def _validate(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -458,37 +403,24 @@ def process_arguments(argv: list[str] | None = None, *, for_hold: bool = False) 
     parser = _build_parser(add_help=not for_hold)
     args = parser.parse_args(argv)
 
-    if not for_hold:
+    if not for_hold and (args.verbose or args.debug):
         # Configure logging first, so the validation errors below are reported
         # at the verbosity the caller asked for.
-        _configure_logging(args.verbose, args.debug)
+        logging.basicConfig(level=_log_level(args))
     _validate(parser, args)
 
-    return Config(
-        time=args.time,
-        file=args.file,
-        voltage=args.voltage,
-        samples=_resolve_samples(args.samples, args.driver),
-        mode=args.mode,
-        ppsptp=_resolve_ppsptp(args.no_pps_ptp, args.driver),
-        stop=args.stop,
-        power_off=args.power_off,
-        output_addr=_resolve_output_addr(parser, args),
-        power_only=args.power_only,
-        hold=args.hold,
-        driver=args.driver,
-        device=args.device,
-        list_drivers=args.list_drivers,
-        check=args.check,
-        pico_range_mv=args.pico_range_mv,
-        pico_shunt_ohm=args.pico_shunt_ohm,
-        pico_gain=args.pico_gain,
-        output_format=args.output_format,
-        driver_config=args.driver_config,
-        channels=args.channels,
-        debug=args.debug,
-        verbose=args.verbose,
-    )
+    if registry.is_records(args.driver):
+        # It timestamps its own lines, and writes every value without -s (ADR 0021).
+        logger.info(f"PPS/PTP does not apply to driver {args.driver}: it timestamps its own lines.")
+        args.ppsptp = False
+    else:
+        if args.samples is None:
+            args.samples = DEFAULT_SAMPLES
+        if args.ppsptp and not UNIX_TIME_AVAILABLE:
+            logging.warning("Warning: PPS/PTP (unix_time/gpiozero) is not available on this architecture. Forcing --no-pps-ptp mode.")
+            args.ppsptp = False
+    args.output_addr = _resolve_output_addr(parser, args)
+    return Config(**vars(args))
 
 
 def stop_process() -> None:
@@ -971,7 +903,7 @@ def _hold_command(line: bytes, hold: Config, device: Device, events: TextIO,
                 raise HoldCommandError("an acquisition is already running")
             run = _hold_run_config(hold, command.get("argv"))
             # The run's -d or -V, set before its workers fork so they log at it too.
-            logging.getLogger().setLevel(_run_log_level(run, state.log_level))
+            logging.getLogger().setLevel(min(_log_level(run), state.log_level))
             try:
                 state.run = _start_run(run, device)
             except (OSError, MonitoringDriverError) as error:
@@ -1032,17 +964,6 @@ def _hold_run_config(hold: Config, argv: object) -> Config:
         raise HoldCommandError("an acquisition inside a hold writes to --output-addr or -f: "
                                "stdout carries the hold's events")
     return run
-
-
-def _run_log_level(run: Config, hold_level: int) -> int:
-    """The root log level while ``run`` runs: the more verbose of its own and the hold's."""
-    if run.debug:
-        level = logging.DEBUG
-    elif run.verbose:
-        level = logging.INFO
-    else:
-        level = logging.WARNING
-    return min(level, hold_level)
 
 
 def _start_run(config: Config, device: Device) -> HoldRun:
