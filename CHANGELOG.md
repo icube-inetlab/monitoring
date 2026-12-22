@@ -9,6 +9,56 @@ kept in the laboratory's internal repository.
 
 ## Unreleased
 
+### Runs and the service: failures reported, stops that drain
+
+Fixed:
+- A reader that crashes or is killed (a PPK2 unplugged mid-run) ends the run
+  with exit status 1, or `ended` with an `error` inside a hold, as `the
+  acquisition's reader failed (exit code N)`; it was status 0, and without
+  `-t` it left `process.pid` (ADR 0014, A7).
+- A `process.pid` that cannot be written (a full disk) ends the run with its
+  error, `--power-only` with the DUT off: a run never exited, `--power-only`
+  left the DUT powered.
+- PPK2: a malformed calibration answer is refused and asked for again; it was
+  accepted, the currents then computed with default resistances. A second
+  without data no longer adds a made-up sample, nor starts the timeline of a
+  `--no-pps-ptp` run.
+- Service: a `stop` that comes as a timed run's reader ends lets the run drain
+  instead of killing it, and no longer deletes the next session's
+  `process.pid`; a last line cut short no longer runs into the next run's
+  first one (ADR 0018); an IPv6 endpoint (`[::1]:9000`) works.
+
+Removed:
+- The `not enough samples` warning, which nothing could trigger any more (ADR
+  0026).
+
+### MCP39F511N: times with `-s` never step back
+
+Fixed:
+- With `-s`, a host clock set back between two segments while the last values
+  were still being averaged gave the next rows earlier times: the new segment
+  now starts at the last time given out, as it does without `-s`.
+
+### Installers: nothing lost in the replaced tree, no test tools in an install
+
+Fixed:
+- The wizard refuses a TOML or a deployment directory inside `/opt/monitoring`
+  whenever an archive replaces that tree, on Docker with the host's units too:
+  it was accepted, then deleted. It no longer offers bare metal over an
+  archive's tree without an archive, and wants two different ports (ADR 0019,
+  amendment 6).
+- `install-docker.sh` refuses an invalid `MONITORING_PROJECT` before any change,
+  and ends on commands that name the deployment it made.
+- `install.sh --ptp host` beside a container's stack names the steps that work
+  (ADR 0022), and a failed archive install leaves no temporary copy.
+- The update commands of `docker/README.md` use the deployment's own `.env`:
+  the previous ones made a records-only container privileged and dropped its
+  port and its TOML.
+
+Changed:
+- Installs and images no longer carry pytest and ruff (`INSTALL_DEV=1` adds
+  them). The containers' logs are bounded, from their next recreation.
+
 ### PPS/PTP: no false missed PPS edge on a long run
 
 Fixed:
