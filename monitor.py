@@ -174,7 +174,7 @@ class HoldCommandError(Exception):
 
 
 class OutputEndedError(Exception):
-    """An acquisition's output ended: its collector exited with an error (ADR 0014 A3)."""
+    """An acquisition's collector failed, or its reader without a driver error (ADR 0014 A3, A7)."""
 
 
 @dataclass(frozen=True)
@@ -757,8 +757,8 @@ def run_acquisition(config: Config, device: Device | RecordDevice) -> None:
         OSError, MonitoringDriverError: the device failed the teardown; the
             workers have been released and the PID file removed.
         OutputEndedError: the collector exited with an error (its output
-            failed, or it saw no PPS edge: ADR 0017); the run has been torn
-            down and its PID file removed.
+            failed, or it saw no PPS edge: ADR 0017), or the reader did without
+            sending one; the run has been torn down and its PID file removed.
     """
     time.sleep(0.1)  # Short delay to avoid capturing startup noise
 
@@ -825,15 +825,19 @@ def _join_reader(workers: Workers) -> None:
 
 
 def _output_end(workers: Workers) -> str | None:
-    """How the run's output ended if its collector failed; None if it exited normally.
+    """How the run's output ended if a worker failed; None if both exited normally.
 
-    The collector has ended. One that ended the run for want of a PPS edge, or
+    Both have ended. A collector that ended the run for want of a PPS edge, or
     of a Unix time to anchor the labels, is named as such (ADR 0017 and its
-    amendment 1).
+    amendment 1). A reader normally exits with 0, or on the SIGALRM of a stop
+    that reaches it before its handler is set.
     """
     code = workers.collector.exitcode
     if code == 0:
-        return None
+        reader_code = workers.reader.exitcode
+        if reader_code in (0, -signal.SIGALRM):
+            return None
+        return f"the acquisition's reader failed (exit code {reader_code})"
     if code == NO_PPS_EXIT_CODE:
         return (f"the acquisition ended: no PPS edge on D0 for {NO_PPS_TIMEOUT_S} s "
                 f"(collector exit code {code})")

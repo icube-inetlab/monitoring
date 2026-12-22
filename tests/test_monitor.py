@@ -1058,7 +1058,7 @@ class TestReaderFailure:
         assert calls == ["start", "power_off", "stop"]
         assert not (tmp_path / "process.pid").exists()
 
-    def test_main_reports_it_and_exits_with_status_1(self, config, monkeypatch, capsys):
+    def test_main_reports_it_and_exits_with_status_1(self, config, monkeypatch, capsys, caplog):
         info = DeviceInfo(driver="picoscope", model="PicoScope 2206B MSO", serial="S1",
                           location=None)
         monkeypatch.setattr(monitor, "open_device", lambda config: (info, FailingSession()))
@@ -1070,6 +1070,8 @@ class TestReaderFailure:
         assert capsys.readouterr().err.splitlines() == [
             "error[device_init_failed]: picoscope/PicoScope 2206B MSO: ps2000aOpenUnit failed "
             "for unit S1 (PICO_NOT_FOUND)"]
+        # Reported alone: the reader's exit code 1 is not a second error.
+        assert [m for m in caplog.messages if "reader failed" in m] == []
 
     def test_a_reader_that_ends_normally_raises_nothing(self, config, tmp_path):
         calls = []
@@ -1247,6 +1249,8 @@ class TestOutputEndedFirst:
                               script=OUTPUT_ENDED_FIRST)
 
         assert proc.wait(timeout=10) == 1
+        assert ("the acquisition's output ended (collector exit code 1)"
+                in (tmp_path / "stderr.txt").read_text())
         assert not (tmp_path / "process.pid").exists()
 
 
@@ -1422,18 +1426,25 @@ class TestNoUnixTime:
 
 class TestOutputEndMessage:
     """How ``_output_end`` names a collector's end: by its cause for codes 2 and 3
-    (ADR 0017 and its amendment 1), generically for any other failure."""
+    (ADR 0017 and its amendment 1), generically for any other failure; then a
+    reader's, unless it ended normally or by a stop's SIGALRM (-14)."""
 
-    @pytest.mark.parametrize(("code", "message"), [
-        (0, None),
-        (2, "the acquisition ended: no PPS edge on D0 for 10 s (collector exit code 2)"),
-        (3, NO_UNIX_TIME_ENDED),
-        (1, "the acquisition's output ended (collector exit code 1)"),
-        (4, "the acquisition's output ended (collector exit code 4)"),
-        (-9, "the acquisition's output ended (collector exit code -9)"),
+    @pytest.mark.parametrize(("code", "reader", "message"), [
+        (0, 0, None),
+        (0, -14, None),
+        (0, 1, "the acquisition's reader failed (exit code 1)"),
+        (0, -9, "the acquisition's reader failed (exit code -9)"),
+        (0, -15, "the acquisition's reader failed (exit code -15)"),
+        # A failed collector is the cause: the parent ended the reader (-15).
+        (2, -15, "the acquisition ended: no PPS edge on D0 for 10 s (collector exit code 2)"),
+        (3, -15, NO_UNIX_TIME_ENDED),
+        (1, 1, "the acquisition's output ended (collector exit code 1)"),
+        (4, 0, "the acquisition's output ended (collector exit code 4)"),
+        (-9, -15, "the acquisition's output ended (collector exit code -9)"),
     ])
-    def test_the_message_names_the_cause(self, code, message):
-        workers = SimpleNamespace(collector=SimpleNamespace(exitcode=code))
+    def test_the_message_names_the_cause(self, code, reader, message):
+        workers = SimpleNamespace(collector=SimpleNamespace(exitcode=code),
+                                  reader=SimpleNamespace(exitcode=reader))
         assert monitor._output_end(workers) == message
 
     def test_each_message_names_its_own_limit(self, monkeypatch):
@@ -1441,7 +1452,9 @@ class TestOutputEndMessage:
         # set apart, each message names its own.
         monkeypatch.setattr(monitor, "NO_PPS_TIMEOUT_S", 20)
         monkeypatch.setattr(monitor, "NO_UNIX_TIME_TIMEOUT_S", 3)
-        ends = [monitor._output_end(SimpleNamespace(collector=SimpleNamespace(exitcode=code)))
+        reader = SimpleNamespace(exitcode=-signal.SIGTERM)
+        ends = [monitor._output_end(SimpleNamespace(collector=SimpleNamespace(exitcode=code),
+                                                    reader=reader))
                 for code in (2, 3)]
         assert ends == [
             "the acquisition ended: no PPS edge on D0 for 20 s (collector exit code 2)",
@@ -1471,6 +1484,55 @@ class TestTeardownFailure:
         assert "OSError: [Errno 5] write failed" in (tmp_path / "stderr.txt").read_text()
         assert not (tmp_path / "process.pid").exists()
         assert _running(tmp_path) == []
+
+
+# The reader's fifth read fails as FAIL says, once the first four have reached
+# the collector: each decodes to one second of samples.
+READER_CRASHES = STANDALONE_SETUP + '''\
+import os, signal
+from serial import SerialException
+
+
+def read(self):
+    self.reads = getattr(self, "reads", 0) + 1
+    if self.reads == 5:
+        time.sleep(0.5)
+        FAIL
+    return b"x"
+
+
+Device.read = read
+Device.decode = lambda self, chunk: ([1000.0] * 100_000, [0] * 100_000, [0] * 100_000)
+monitor.main(sys.argv[3:])
+'''
+
+
+class TestReaderCrash:
+    """A reader that ends without a driver error, but not normally, fails its run.
+
+    An unplugged PPK2 raises a raw error in the reader process: the run used to
+    end as a success, leaving its process.pid without -t.
+    """
+
+    @pytest.mark.parametrize("fail, code, duration", [
+        ('raise OSError(5, "Input/output error")', 1, ["-t", "30"]),
+        ('raise SerialException("device disconnected")', 1, []),
+        ("os.kill(os.getpid(), signal.SIGKILL)", -9, ["-t", "30"]),
+        ("os.kill(os.getpid(), signal.SIGKILL)", -9, []),
+    ], ids=["oserror-timed", "serial-until-stopped", "killed-timed", "killed-until-stopped"])
+    def test_the_run_ends_with_status_1(self, standalone_run, tmp_path, fail, code, duration):
+        proc = standalone_run("--no-pps-ptp", "-s", "100", "-f", str(tmp_path / "a.csv"), *duration,
+                              script=READER_CRASHES.replace("FAIL", fail))
+
+        assert proc.wait(timeout=10) == 1
+        stderr = (tmp_path / "stderr.txt").read_text()
+        assert stderr.count(f"the acquisition's reader failed (exit code {code})") == 1
+        assert not (tmp_path / "process.pid").exists()
+        assert _running(tmp_path) == []
+        assert (tmp_path / "calls.txt").read_text().split() == [
+            "power_on", "start", "power_off", "stop"]
+        # The 4 s read before, but the 0.5 s warm-up, at 100 rows/s.
+        assert len((tmp_path / "a.csv").read_text().splitlines()) == 350
 
 
 def monitor_cli(cwd: Path, *argv: str) -> subprocess.CompletedProcess:

@@ -587,8 +587,9 @@ through `docker-compose` 1.29.2 or Compose v5 (A14).
   keep polling a unit that sends nothing.
 - **Reader killed, pass (A5).** `kill -KILL` the reader (its PID is in
   `process.pid`) once the unit is open: the run ends within a fraction of a
-  second, status 0, `process.pid` removed, the rows up to the kill written;
-  the next `--check` and run open the unit. Never kill it during its 3.5 s
+  second, `process.pid` removed, the rows up to the kill written, status 1 (0
+  when this was run, before ADR 0014's A7); the next `--check` and run open
+  the unit. Never kill it during its 3.5 s
   open (see below).
 
 ## V3 -- Runtime selection

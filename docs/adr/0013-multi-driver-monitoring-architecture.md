@@ -1182,7 +1182,8 @@ Errors: `monitor.py` runs the reader as `read_until_stopped`, which sends a
 The parent tears the run down as usual, removes the PID file and prints the
 error, exit status 1. Any other reader error ends the reader as before, so a
 PPK2 run is unchanged; a reader killed with SIGKILL sends nothing, and the run
-ends with status 0. From the driver: a failed SDK call is `device_init_failed`
+ends with status 0 (both end it with status 1 since ADR 0014, A7). From the
+driver: a failed SDK call is `device_init_failed`
 with its status; an interval other than 10 us is `device_init_failed` naming
 both intervals, without a status since the SDK accepted the call; an unknown
 variant is `unsupported_model`.

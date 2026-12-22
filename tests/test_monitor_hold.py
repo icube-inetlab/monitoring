@@ -41,12 +41,15 @@ REPO = Path(monitor.__file__).parent
 # collector, whose D0 never sees an edge: its sender only waits, and each read
 # decodes to one second of samples. A "no-unix-time" one does too, but each
 # second opens with a PPS pulse on D0 and D1 stays idle: its labels never
-# anchor; each of its decodes is noted in DECODES.
+# anchor; each of its decodes is noted in DECODES. The first run's reader fails
+# at its fifth read: with a raw error ("crash"), with a driver error
+# ("driver-error"), or killed ("killed"), its last read delivered.
 HOLD = '''\
 import os, signal, sys, time
 from contextlib import contextmanager
 sys.path.insert(0, sys.argv[3])
 import monitor
+from drivers.errors import DeviceInitError
 
 CALLS, MODE = sys.argv[1], sys.argv[2]
 READING = os.path.join(os.path.dirname(CALLS), "reading")
@@ -104,6 +107,14 @@ class Device:
             os.kill(os.getppid(), signal.SIGTERM)
         if self.reads == 5 and MODE in ("abort", "stubborn", "stuck", "dying"):
             open(READING, "w").close()
+        if self.reads == 5 and self.starts == 1:
+            if MODE == "crash":
+                raise OSError(5, "Input/output error")
+            if MODE == "driver-error":
+                raise DeviceInitError("unit lost", driver="ppk2", model="PPK2")
+            if MODE == "killed":
+                time.sleep(0.5)
+                os.kill(os.getpid(), signal.SIGKILL)
         time.sleep(0.01)
         return b"x" * 65536 if MODE in ("bulk", "stuck", "dying") else b"chunk"
 
@@ -745,6 +756,28 @@ def test_a_run_whose_output_fails_ends_and_leaves_the_hold_its_pid_file(hold, tm
     assert h.event() == ENDED
     h.proc.stdin.close()
     assert h.proc.wait(timeout=10) == 0
+
+
+@pytest.mark.parametrize(("mode", "error"), [
+    ("crash", "the acquisition's reader failed (exit code 1)"),
+    ("killed", "the acquisition's reader failed (exit code -9)"),
+    ("driver-error", "error[device_init_failed]: ppk2/PPK2: unit lost"),
+])
+def test_a_run_whose_reader_fails_ends_with_its_error_and_the_hold_goes_on(hold, tmp_path, mode,
+                                                                           error):
+    # Not an abort, though a killed reader ends as an aborted one does.
+    h = hold(mode)
+    h.send({"cmd": "start", "argv": run_argv(tmp_path / "a.csv")})
+    assert h.event() == {"event": "started"}
+    assert h.event() == {"event": "ended", "aborted": False, "error": error}
+    assert h.pid_file() == h.own_pid_file
+
+    h.send({"cmd": "start", "argv": run_argv(tmp_path / "b.csv", "-t", "1")})
+    assert h.event() == {"event": "started"}
+    assert h.event() == ENDED
+    h.proc.stdin.close()
+    assert h.proc.wait(timeout=10) == 0
+    assert h.calls() == ["start", "stop", "start", "stop", "power_off", "close"]
 
 
 def test_a_run_without_a_pps_edge_ends_and_keeps_the_dut_powered(hold, tmp_path):

@@ -572,3 +572,19 @@ the hold's `process.pid` kept, the hold ending with status 0.
 sentinel and an exit code (`workers_ended`). Default tier: 1107 passed, 26
 skipped; `test_monitor.py` and `test_monitor_hold.py` passed ten times in a
 row. Not benched: the path is driver-neutral and no hardware was used.
+
+### A7 -- A reader that fails without a driver error (2026-12-22)
+
+- **Gap.** A reader that crashed (an unplugged PPK2's raw `SerialException`) or
+  was killed ended its run as a complete one: status 0, or `ended` without an
+  `error` inside a hold. Without `-t` it also left `process.pid`, which refused
+  the next run. And a `process.pid` that could not be written (a full disk)
+  left the workers running, the exit waiting for them.
+- **Decision (maintainer, 2026-12-22).** Once the collector ended well, any
+  reader exit code but 0 and -SIGALRM (a stop that reaches the reader before
+  its handler is set) is an error: "the acquisition's reader failed (exit code
+  N)", with status 1, or in `ended` inside a hold. A driver error the reader
+  sent and an abort keep their own report.
+- **How.** `_output_end` looks at the reader's exit code after the collector's.
+  `start_workers` writes the acquisition's `process.pid` itself, so a write
+  that fails ends the workers as any failed start does.

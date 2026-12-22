@@ -75,8 +75,9 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
 - Runs the reader as `read_until_stopped` (S12): a `MonitoringDriverError`
   raised there, where the PicoScope opens and streams its unit, comes back
   through a pipe. The parent tears the run down as usual, removes `process.pid`
-  and reports the error as above, exit status 1. Any other reader error ends
-  the reader as before.
+  and reports the error as above, exit status 1. A reader that fails without
+  one (a crash, a kill) ends the run with status 1 too, logged as "the
+  acquisition's reader failed (exit code N)" (ADR 0014 A7).
 - Waits for the reader for at most `-t`, and ends the run on its collector's
   end (`_wait_for_reader`, ADR 0014 A3). A collector that ends under a running
   reader (its output failed: an unwritable `-f`, a refused `--output-addr`)
