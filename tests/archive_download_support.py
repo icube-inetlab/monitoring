@@ -20,6 +20,7 @@ forwards the call to the host's real curl, for a loopback peer (:func:`serve`).
 
 import json
 import shutil
+import socket
 import sys
 import threading
 from collections.abc import Iterator
@@ -52,6 +53,8 @@ FAILURES = [
     ("exit-28-503", 28, "503", False, TRANSIENT, "503"),
     ("exit-28-no-status", 28, None, False, TRANSIENT, NO_RESPONSE),
     ("exit-56-2xx", 56, "200", True, FAILURE, "200"),
+    # A transient status, then another failure: not retried until exhaustion.
+    ("exit-56-503", 56, "503", False, FAILURE, "503"),
     ("exit-6-000", 6, "000", False, FAILURE, NO_RESPONSE),
     ("exit-7-no-status", 7, None, False, FAILURE, NO_RESPONSE),
     ("exit-35-000", 35, "000", False, FAILURE, NO_RESPONSE),
@@ -252,9 +255,9 @@ def serve(sequence: list[tuple[int, dict[str, str], bytes]]) -> Iterator[tuple[s
         assert not thread.is_alive()
 
 
-def closed_port() -> int:
-    """A loopback port nothing listens on (bound, then released)."""
-    import socket
+@contextmanager
+def closed_port() -> Iterator[int]:
+    """A loopback port nothing listens on: bound, so that no other process takes it."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+        yield sock.getsockname()[1]

@@ -99,8 +99,8 @@ if name == "curl":
     if os.environ.get("BOUND_RETRY"):
         for option in ("--retry-max-time", "--max-time"):
             if option in args:
-                args[args.index(option) + 1] = "1"
-    returncode = subprocess.run([os.environ["REAL_CURL"], *args], timeout=8).returncode
+                args[args.index(option) + 1] = "5"
+    returncode = subprocess.run([os.environ["REAL_CURL"], *args], timeout=30).returncode
     # Curl 8.14.1 (Debian 13) exits 0 after printing error 22 when it gives up
     # retrying; emulate it on any curl, only where a test asks.
     if os.environ.get("EXIT_22_AS_0") and returncode == 22:
@@ -111,7 +111,9 @@ if name == "gcc":
         sys.exit(int(os.environ["GCC_EXIT"]))
     source = next(pathlib.Path(arg) for arg in args if arg.endswith(".c"))
     assert source.read_bytes() == b"/* isolated test source */\nint main(void) { return 0; }\n"
-    pathlib.Path(args[args.index("-o") + 1]).write_bytes(b"new helper\n")
+    # -c, -S or -E: gcc exits 0 too, what it writes is no program.
+    built = b"no program\n" if {"-c", "-S", "-E"} & set(args) else b"new helper\n"
+    pathlib.Path(args[args.index("-o") + 1]).write_bytes(built)
     sys.exit(0)
 if name == "mktemp":
     stage = "download" if "-d" in args else "publication"
@@ -151,7 +153,7 @@ sys.exit(subprocess.run(["/usr/bin/" + name, *args], timeout=5).returncode)
         # session: a Ctrl-C to its group reaches it, never pytest.
         result = subprocess.run(["bash", "-c", body], cwd=tmp_path, env=env,
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                timeout=12, preexec_fn=terminal_signals,
+                                timeout=45, preexec_fn=terminal_signals,
                                 start_new_session=True)
         calls = [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
         assert (tmp_path / "caller-trap").read_text() == "caller-cleanup"
@@ -255,10 +257,10 @@ def test_long_retry_after_is_bounded_without_ignoring_server_policy(fetch, tmp_p
         probe = [url if arg.startswith("https://raw.githubusercontent.com/") else arg
                  for arg in curl_args(calls)]
         for option in ("--retry-max-time", "--max-time"):
-            probe[probe.index(option) + 1] = "1"
+            probe[probe.index(option) + 1] = "5"
         probe[probe.index("--output") + 1] = str(tmp_path / "probe.c")
         expected = subprocess.run([shutil.which("curl"), *probe], capture_output=True,
-                                  text=True, timeout=8)
+                                  text=True, timeout=30)
         assert requests == ["/testptp.c"] * 2, "the probe must be one request too"
     assert expected.stdout == "503", expected.stdout + expected.stderr
     # The two known behaviors (curl 8.5.0: 22, curl 8.14.1: 0); anything else

@@ -20,6 +20,7 @@ screen the queue did not expect kills it at once.
 """
 
 import functools
+import itertools
 import json
 import os
 import platform
@@ -164,6 +165,17 @@ def source(statements: str, env: dict | None = None, cwd: Path | None = None,
     return subprocess.run(["bash", "-c", script], env={"PATH": os.environ["PATH"], **(env or {})},
                           cwd=cwd, stdin=stdin, capture_output=True, text=True, check=False,
                           timeout=TIMEOUT, start_new_session=True)
+
+
+def test_the_display_and_the_answer_are_two_streams(tmp_path):
+    # As whiptail: the screen on stdout, the answer on stderr. The stub of the
+    # wizard's runs draws nothing.
+    whiptail = tmp_path / "whiptail"
+    whiptail.write_text("#!/bin/sh\necho drawn\nprintf docker >&2\n")
+    whiptail.chmod(0o755)
+    result = source('answer="$(ui_menu "Where?" docker docker "In a container")"; echo "<${answer}>"',
+                    {"WHIPTAIL": str(whiptail)})
+    assert (result.returncode, result.stdout, result.stderr) == (0, "<docker>\n", "drawn\n")
 
 
 def test_sourcing_it_does_not_run_the_wizard(tmp_path):
@@ -2799,17 +2811,22 @@ class TestHardwareScreen:
         host.extra["STUB_NET_DOWN"] = "pypi.org"
         assert "pypi.org" in self._texts(host)
 
-    @pytest.mark.parametrize("listening", [False, True], ids=["free", "in-use"])
+    @pytest.mark.parametrize("listening", [False, True], ids=["free", "both-in-use"])
     def test_an_endpoint_port_in_use_is_warned(self, host, listening):
         if listening:
-            host.extra["STUB_LISTEN"] = "LISTEN 0 4096 127.0.0.1:9100 0.0.0.0:*"
+            host.extra["STUB_LISTEN"] = "\n".join(
+                f"LISTEN 0 4096 {address} 0.0.0.0:*" for address in ("127.0.0.1:9100", "0.0.0.0:9101"))
         run = run_setup(host, [yes(), yes(), menu("bare-metal"), checklist("ppk2"), menu("host"),
                                yes(), text("127.0.0.1:9100"), text("127.0.0.1:9101"),
                                *([yes()] if listening else []), yes()])
         assert run.returncode == 0, run.stderr
         between = run.screens[run.kinds.index("inputbox") + 2:-1]
         if listening:
-            assert between and all("9100" in screen["text"] for screen in between)
+            # One question for both, No its default.
+            (warning,) = between
+            assert (warning["kind"], warning["yes"], warning["no"], warning["defaultno"]) == (
+                "yesno", "Continue", "Back", True)
+            assert "9100" in warning["text"] and "9101" in warning["text"]
         else:
             assert between == []
         assert_nothing_changed(host)
@@ -6471,9 +6488,8 @@ class TestMv2Screens:
         path.chmod(0)
         return str(path)
 
-    @pytest.mark.parametrize("msgbox", ["ok", "esc"])
     @pytest.mark.parametrize("kind", BAD_TOML)
-    @pytest.mark.parametrize("target", ["docker", "bare-metal"])
+    @pytest.mark.parametrize(("target", "msgbox"), [("docker", "ok"), ("bare-metal", "esc")])
     def test_a_toml_that_is_not_a_readable_file_is_asked_again(self, host, target, kind, msgbox):
         # OK or Esc on the refusal: the inputbox again, holding the value typed.
         host.model(PI4B)
@@ -9253,9 +9269,8 @@ class TestMcp39fScreens:
                 pytest.param("unreadable", marks=pytest.mark.skipif(
                     os.geteuid() == 0, reason="root reads a file of mode 000"))]
 
-    @pytest.mark.parametrize("msgbox", ["ok", "esc"])
     @pytest.mark.parametrize("kind", BAD_TOML)
-    @pytest.mark.parametrize("target", ["docker", "bare-metal"])
+    @pytest.mark.parametrize(("target", "msgbox"), [("docker", "esc"), ("bare-metal", "ok")])
     def test_a_toml_that_is_not_a_readable_file_is_asked_again(self, host, target, kind, msgbox):
         host.model(PI4B)
         if msgbox == "esc":
@@ -12200,8 +12215,10 @@ class TestRefusedEnvFile:
         "bare-export-blanks-after": ([*env_lines(RECORDED), "export \t", "A=1"], 6, INVALID_NAME),
     }
 
-    @pytest.mark.parametrize("msgbox", ["0", "255"], ids=["ok", "esc"])
-    @pytest.mark.parametrize("case", list(REFUSED))
+    # OK and Esc on Keep's box in turn: each reason meets both.
+    @pytest.mark.parametrize(("case", "msgbox"), [
+        pytest.param(case, status, id=f"{case}-{'esc' if status == '255' else 'ok'}")
+        for case, status in zip(REFUSED, itertools.cycle(("0", "255")))])
     def test_a_refused_file_records_nothing_and_keep_waits(self, host, case, msgbox):
         host.model(PI4B)
         host.extra["STUB_MSGBOX_STATUS"] = msgbox
@@ -13018,10 +13035,15 @@ class TestTomlReachedThroughTheTree:
         else:
             assert (result.returncode, result.stdout, result.stderr) == (0, "accepted\n", "")
 
-    @pytest.mark.parametrize("kind", REFUSED + TAKEN)
+    # One whole wizard run per decision: the walk's other forms are
+    # test_replaced_by_archive_is_install_sh_s_walk's and test_install_sh.py's.
+    @pytest.mark.parametrize("kind", ["tree-link-out", "relative-chain-in-and-out",
+                                      "linked-working-directory", "tree-old"])
     @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
     def test_with_an_archive_the_walk_decides(self, host, driver, kind):
         host.model(PI4B)
+        if kind == "tree-link-out":     # the box left with Esc, the others with OK
+            host.extra["STUB_MSGBOX_STATUS"] = "255"
         value, refused, cwd = self._case(host, driver, kind)
         good = TOML_DRIVERS[driver][0](host, "keep/good.toml")
         before = lstat_snapshot(host.root, self.FIXTURE)
@@ -13034,21 +13056,6 @@ class TestTomlReachedThroughTheTree:
         assert not host.record.exists()
         # install.sh, given the path the wizard would pass, decides alike.
         self._assert_install_sh(host, driver, self._absolute(value, cwd), refused)
-
-    @pytest.mark.parametrize("kind", ["tree-link-out", "relative-chain-in-and-out",
-                                      "dots-through-the-tree", "linked-working-directory"])
-    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
-    def test_esc_on_the_box_goes_back_to_the_same_screen(self, host, driver, kind):
-        host.model(PI4B)
-        host.extra["STUB_MSGBOX_STATUS"] = "255"
-        value, refused, cwd = self._case(host, driver, kind)
-        assert refused
-        good = TOML_DRIVERS[driver][0](host, "keep/good.toml")
-        before = lstat_snapshot(host.root, self.FIXTURE)
-        run = self._run(host, driver, value, good, True, *ARCHIVE_ARGS, cwd=cwd)
-        env, _ = printed_command(run.stdout)
-        assert f"{TOML_DRIVERS[driver][3]}={good}" in env
-        assert lstat_snapshot(host.root, self.FIXTURE) == before
 
     @pytest.mark.parametrize("kind", LINKED)
     @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
@@ -13083,16 +13090,15 @@ class TestTomlReachedThroughTheTree:
         assert not os.path.lexists(host.install_dir)
         assert os.path.lexists(host.install_dir.parent) == (missing == "install-dir")
 
-    @pytest.mark.parametrize("kind", REFUSED)
     @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
-    def test_without_an_archive_they_are_taken_as_given(self, host, driver, kind):
+    def test_without_an_archive_it_is_taken_as_given(self, host, driver):
         host.model(PI4B)
-        value, _, cwd = self._case(host, driver, kind)
-        run = self._run(host, driver, value, Path(value), False, cwd=cwd)
+        value, _, _ = self._case(host, driver, "tree-link-out")
+        run = self._run(host, driver, value, Path(value), False)
         env, _ = printed_command(run.stdout)
-        assert f"{TOML_DRIVERS[driver][3]}={self._absolute(value, cwd)}" in env
-        # install.sh without an archive takes them too.
-        result = self._install_sh(host, driver, self._absolute(value, cwd), archive=False)
+        assert f"{TOML_DRIVERS[driver][3]}={value}" in env
+        # install.sh without an archive takes it too.
+        result = self._install_sh(host, driver, value, archive=False)
         assert (result.returncode, result.stdout, result.stderr) == (0, "accepted\n", "")
 
     @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
@@ -13288,9 +13294,9 @@ class TestTomlCheckOrder:
         assert [name for name, words in INSTALL_SH_RULES.items() if words in errors[0]] == [rule], (
             errors)
 
-    @pytest.mark.parametrize("msgbox", ["0", "255"], ids=["ok", "esc"])
     @pytest.mark.parametrize("case", list(CASES))
-    @pytest.mark.parametrize("driver", list(TOML_DRIVERS))
+    @pytest.mark.parametrize(("driver", "msgbox"), [("adecwatts", "0"), ("mcp39f", "255")],
+                             ids=["adecwatts-ok", "mcp39f-esc"])
     def test_bare_metal_names_the_first_rule_install_sh_names(self, host, driver, case, msgbox):
         host.model(PI4B)
         host.extra["STUB_MSGBOX_STATUS"] = msgbox
@@ -13963,13 +13969,25 @@ class TestDockerPathsInsideTheReplacedTree:
         assert f"MONITORING_DOCKER_DIR={good}" in env
         assert_nothing_changed(host, installed=before)
 
-    @pytest.mark.parametrize("link", [False, True], ids=["direct", "through-a-link"])
-    def test_keep_is_refused_for_a_directory_in_place(self, host, link):
-        # The reason on the settings screen, then in Keep's box; the same
-        # screen again; Change to a directory outside goes on.
+    @pytest.mark.parametrize(("link", "recorded"), [
+        (False, "recorded"), (True, "recorded"), (False, "no-env"), (False, "refused-env"),
+    ], ids=["direct", "through-a-link", "no-env", "refused-env"])
+    def test_keep_is_refused_for_a_directory_in_place(self, host, link, recorded):
+        # The reason on the settings screen, then in Keep's box, after the one
+        # of a .env install-docker.sh refuses; the same screen again; Change to a
+        # directory outside goes on.
         install_in_place(host, "tree")
         host.docker_dir = Path(self._path(host, "deploy", link))
-        deployment = recorded_deployment(host, stack="host")
+        env_file = f"{host.docker_dir}/.env"
+        values, notes, source_ = DEFAULT_SETTINGS, [], f" from {env_file}"
+        if recorded == "recorded":
+            values, deployment = RECORDED, recorded_deployment(host, stack="host")
+        elif recorded == "refused-env":
+            deployment = recorded_env(host, b"A B=1\n")
+            notes = [refused_file_line(env_file, 1, INVALID_NAME)]
+        else:
+            host.docker_dir.mkdir()
+            deployment, source_ = {}, ""
         before = tree_of(host.install_dir)
         good = str(host.root / "srv" / "deploy")
         run = run_setup(host, [yes(), yes(), menu("docker"), checklist("ppk2"), menu("host"), no(),
@@ -13977,13 +13995,14 @@ class TestDockerPathsInsideTheReplacedTree:
         assert run.returncode == 0, run.stderr
         assert names(run) == [*START_NAMES, "ptp", "names", "msgbox", "names", *["input"] * 6,
                               "summary"]
-        note = INSIDE_DIR_NOTE.format(host.docker_dir, host.install_dir)
+        notes.append(INSIDE_DIR_NOTE.format(host.docker_dir, host.install_dir))
         assert [screen["text"] for screen in screens_named(run, "names")] == ["\n".join([
-            "Current Docker settings:", *shown_settings(host.docker_dir, RECORDED), "", note, "",
-            NAMES_QUESTION])] * 2
+            "Current Docker settings:", *shown_settings(host.docker_dir, values), "",
+            *[line for note in notes for line in (note, "")], NAMES_QUESTION])] * 2
         (box,) = screens_named(run, "msgbox")
-        assert box["text"] == (f"These settings from {host.docker_dir}/.env are not accepted by the "
-                               f"wizard:\n- {note}\n\nChoose Change to enter valid values.")
+        assert box["text"] == "\n".join([f"These settings{source_} are not accepted by the wizard:",
+                                         *[f"- {note}" for note in notes], "",
+                                         "Choose Change to enter valid values."])
         _, (env, _) = printed_commands(run.stdout)
         assert f"MONITORING_DOCKER_DIR={good}" in env
         assert_nothing_changed(host, deployment, before)
@@ -14127,6 +14146,11 @@ class TestTcpServiceInstalledAlready:
     INSTALLED = ("The unit is installed already. No keeps its endpoints: restart it afterwards to "
                  "run the new code. Yes replaces them (/etc/default/monitoring-service) with those "
                  "of the next screens and restarts it.")
+
+    def test_the_unit_and_its_file_are_those_install_sh_writes(self):
+        result = source('echo "$TCP_SERVICE_UNIT $TCP_SERVICE_ENV"')
+        assert result.stdout == ("/etc/systemd/system/monitoring-service.service "
+                                 "/etc/default/monitoring-service\n"), result.stderr
 
     @pytest.mark.parametrize("installed", [False, True], ids=["absent", "installed"])
     def test_the_question(self, host, installed):

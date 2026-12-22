@@ -54,12 +54,6 @@ def test_unset_or_empty_ci_is_not_ci(monkeypatch, ci):
 
 
 class TestCiRule:
-    def test_in_ci_a_missing_requirement_fails(self, monkeypatch):
-        monkeypatch.setenv("CI", "true")
-        failed = _failure("git not available")
-        assert str(failed) == ("git not available: required in CI (CI is set), the pytest "
-                               "job of .github/workflows/ci.yml provides it")
-
     @pytest.mark.parametrize("reason", REASONS)
     @pytest.mark.parametrize("ci", CI_VALUES)
     def test_in_ci_the_failure_names_the_requirement(self, monkeypatch, ci, reason):
@@ -69,13 +63,6 @@ class TestCiRule:
                                "job of .github/workflows/ci.yml provides it")
         # No traceback of the helper: the message is the report.
         assert failed.pytrace is False
-
-    @pytest.mark.parametrize("ci", NOT_CI)
-    def test_elsewhere_a_missing_requirement_skips(self, monkeypatch, ci):
-        _set_ci(monkeypatch, ci)
-        with pytest.raises(pytest.skip.Exception) as skipped:
-            skip_unless_ci("git not available")
-        assert str(skipped.value) == "git not available"
 
     @pytest.mark.parametrize("reason", REASONS)
     @pytest.mark.parametrize("ci", NOT_CI)

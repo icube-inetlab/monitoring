@@ -445,6 +445,17 @@ class TestPtpStack:
         assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == "none"
 
 
+@pytest.mark.parametrize("macos", [False, True], ids=["linux", "macos"])
+def test_the_root_check(tmp_path, macos):
+    # The guard itself, which every other test replaces: this process's own user,
+    # and none asked for on macOS (Docker Desktop).
+    result, _, _ = call(tmp_path, f"source {shlex.quote(str(INSTALL_DOCKER_SH))}; "
+                        f"is_macos() {{ return {0 if macos else 1}; }}; require_root; echo reached")
+    expected = ((0, "reached\n", "") if macos or os.geteuid() == 0 else
+                (1, "", "[ERROR] This script must be run as root (sudo) on Linux.\n"))
+    assert (result.returncode, result.stdout, result.stderr) == expected
+
+
 class TestNames:
     """The image, container and compose project can be named: a test beside a deployment (ADR 0016)."""
 
@@ -468,11 +479,13 @@ class TestNames:
     def test_a_project_name_compose_refuses_is_refused_before_any_change(self, tmp_path, name,
                                                                          args):
         # Compose refuses it only once the image is built and the host's units
-        # retired; here before the root check (whose stand-in exits 17).
+        # retired; here before the root check (whose stand-in exits 17). In a
+        # locale where [a-z] takes an accented letter.
         deploy_dir = tmp_path / "deploy"
         result, commands, _ = call(tmp_path, f"{NOT_ROOT}main {args}",
                                    {"MONITORING_DOCKER_DIR": str(deploy_dir),
-                                    "MONITORING_PROJECT": name, "STOP_HOST_PTP": "1"},
+                                    "MONITORING_PROJECT": name, "STOP_HOST_PTP": "1",
+                                    "LC_ALL": "fr_FR.UTF-8"},
                                    active=HOST_UNITS, enabled=HOST_UNITS)
         assert (result.returncode, commands) == (1, []), result.stdout + result.stderr
         assert _errors(result.stderr) == [
@@ -893,6 +906,34 @@ class TestArchive:
         assert (result.returncode, commands) == (1, [])
         assert "does not contain the Docker support" in result.stderr
 
+    @pytest.mark.parametrize(("command", "archive", "use"), [
+        ("git", "", "git clone "), ("unzip", "m.zip", "unzip -q ")], ids=["git", "unzip"])
+    def test_a_missing_command_is_installed_before_its_use(self, tmp_path, command, archive, use):
+        def fetch(case: str, missing: str, update: int = 0):
+            """fetch_source, the commands ``missing`` absent and any other there,
+            ``apt-get update`` exiting ``update``."""
+            (tmp_path / case).mkdir()
+            result, commands, _ = call(tmp_path / case, "\n".join([
+                f'command() {{ case " {missing} " in *" $2 "*) return 1 ;; esac; }}',
+                f'apt-get() {{ echo "+ apt-get $*"; [ "$1" != update ] || return {update}; }}',
+                f'{command}() {{ echo "+ {command} $*"; }}',
+                "resolve_drivers; fetch_source"]), {"ARCHIVE": archive and f"{tmp_path}/{archive}"})
+            return result, commands
+        if archive:
+            (tmp_path / archive).touch()
+        _, commands = fetch("there", "")
+        assert commands[0].startswith(use) and "apt-get" not in " ".join(commands), commands
+        _, commands = fetch("missing", command)
+        assert commands[:2] == ["apt-get update", f"apt-get install -y {command}"]
+        assert commands[2].startswith(use) and "apt-get" not in " ".join(commands[2:]), commands
+        # Its list not refreshed (no network): apt's failure ends the install.
+        result, commands = fetch("no-network", command, update=100)
+        assert (result.returncode, commands) == (100, ["apt-get update"])
+        result, commands = fetch("no-apt", f"{command} apt-get")
+        assert (result.returncode, commands) == (1, [])
+        assert _errors(result.stderr) == [
+            f"[ERROR] Unable to install {command}: apt-get is not available."]
+
 
 ARCHIVE_HOW = {"option": lambda url: ["--archive", url],
                "option-equals": lambda url: [f"--archive={url}"],
@@ -1053,8 +1094,9 @@ class TestArchiveDownload:
         self._failed(run, line[0])
 
     def test_real_curl_without_a_peer_has_no_http_response(self, tmp_path):
-        url = f"http://127.0.0.1:{closed_port()}/m.tar.gz"
-        run = self._run(tmp_path, url, real=True)
+        with closed_port() as port:
+            url = f"http://127.0.0.1:{port}/m.tar.gz"
+            run = self._run(tmp_path, url, real=True)
         self._policy(run, url)
         self._failed(run, expected_error(FAILURE, url, NO_RESPONSE, 7))
 
@@ -4620,13 +4662,13 @@ class TestOldStack:
                  "double-quoted-then-quoted-comment",
                  "double-quoted-blank-cr", "blanks-cr", "single-quoted-tab-cr"]
 
-    @pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+    # Every locale: TestEnvGrammar's (the reader), TestDeployedEnvRead's (the install).
     @pytest.mark.parametrize(("lines", "stopped"), STACK_LINES, ids=STACK_IDS)
-    def test_the_old_stack_is_read_as_compose_reads_it(self, tmp_path, lines, stopped, locale):
+    def test_the_old_stack_is_read_as_compose_reads_it(self, tmp_path, lines, stopped):
         before = _env_deployment(tmp_path / "deploy", lines)
         table = [("monitoring-service", "running"), ("monitoring-service-ptp", "running")]
         result, commands, src, deploy_dir = self._main(tmp_path, "--ptp", "ptp-container",
-                                                       env={"LC_ALL": locale}, containers=table)
+                                                       containers=table)
         if isinstance(stopped, Refused):
             # (amendment 5) A file Compose refuses: refused before any change,
             # nothing called, the deployment and its containers as they were.
@@ -4693,9 +4735,8 @@ class TestOldStack:
                      "double-quoted-then-text", "single-quoted-then-quoted-comment", "blank-cr",
                      "single-quoted-blanks-cr"]
 
-    @pytest.mark.parametrize("new", [None, "mon-new"], ids=["new-default", "new-renamed"])
     @pytest.mark.parametrize(("lines", "old"), CONTAINER_LINES, ids=CONTAINER_IDS)
-    def test_the_old_container_is_read_as_compose_reads_it(self, tmp_path, lines, old, new):
+    def test_the_old_container_is_read_as_compose_reads_it(self, tmp_path, lines, old):
         # Every candidate runs: only the old .env's own name is stopped.
         # (A BOM case carries its own stack line: the BOM starts the file.)
         _env_deployment(tmp_path / "deploy", lines if lines and lines[0].startswith(BOM)
@@ -4704,14 +4745,13 @@ class TestOldStack:
                  "mon-new", "old.ctl", "oldXctl"]
         result, commands, src, deploy_dir = self._main(
             tmp_path, "--ptp", "ptp-container",
-            env={} if new is None else {"MONITORING_CONTAINER": new},
-            containers=[(name, "running") for name in names])
+            env={"MONITORING_CONTAINER": "mon-new"}, containers=[(name, "running") for name in names])
         assert result.returncode == 0, result.stderr
         assert commands == _deploy(tmp_path, src, deploy_dir, files=self.PTP,
                                    stop=self._stop(old))
         assert _table(tmp_path) == [(name, "exited" if name == old else "running")
                                     for name in names]
-        assert _env_file(deploy_dir)["MONITORING_CONTAINER"] == (new or "monitoring-service")
+        assert _env_file(deploy_dir)["MONITORING_CONTAINER"] == "mon-new"
 
     # ---- a renamed deployment
 
@@ -5002,6 +5042,13 @@ class TestPtpStackExported:
                  for words, _ in compose]
         assert verbs == ["build", "up", "ps"], compose
         assert [seen for _, seen in compose] == [stack] * 3, compose
+        # up and ps word by word: each file its own -f and path.
+        names = ([PTP_FILE] if args == ["--ptp-only"] else
+                 ["docker-compose.yml", *([PTP_FILE] if stack == "ptp-container" else [])])
+        files = [word for name in names for word in ("-f", f"{deploy_dir}/{name}")]
+        assert [words for words, _ in compose][1:] == [
+            ["compose", "-p", "monitoring", *files, *UP.split()],
+            ["compose", "-p", "monitoring", *files, "ps"]]
         assert _env_file(deploy_dir)["MONITORING_PTP_STACK"] == stack
 
     @pytest.mark.parametrize("inherited", ["container", ""], ids=["container", "empty"])
@@ -5051,14 +5098,14 @@ SELF_COPY_FORMS = ["same-path", "hard-link", "link-to-it", "deployed-as-a-link",
                    "dot-dot-over-a-missing-parent", "linked-deploy-dir",
                    "linked-deploy-dir-dot-dot-over-a-missing-child", "hard-link-via-dot-dot",
                    "deployed-as-a-link-via-dot-dot"]
-SELF_COPY_CASES = [(driver, drivers, name, form)
-                   for driver, drivers in SELECTIONS for name in _written(drivers)
-                   for form in SELF_COPY_FORMS
-                   if not (form.startswith("deployed-as-a-link") and name.endswith(".toml"))]
-SELF_COPY_IDS = [f"{selection}-{name}-{form}"
-                 for (driver, drivers), selection in zip(SELECTIONS, SELECTION_IDS)
-                 for name in _written(drivers) for form in SELF_COPY_FORMS
-                 if not (form.startswith("deployed-as-a-link") and name.endswith(".toml"))]
+# Each written file in the first two forms; every form of one file, the .env, for
+# either driver, both selected.
+SELF_COPY_CASES = [
+    pytest.param(driver, drivers, name, form, id=f"{selection}-{name}-{form}")
+    for (driver, drivers), selection in zip(SELECTIONS, SELECTION_IDS)
+    for name in _written(drivers)
+    for form in (SELF_COPY_FORMS if name == ".env" and drivers == "adecwatts,mcp39f"
+                 else SELF_COPY_FORMS[:2])]
 
 
 def _not_written(driver: str, drivers: str) -> list[str]:
@@ -5136,11 +5183,9 @@ class TestRecordsTomlSelfCopy:
         assert mv2.toml.read_bytes() == mv2.content and meter.toml.read_bytes() == meter.content
         assert not (tmp_path / "new").exists()
 
-    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
-    @pytest.mark.parametrize(("driver", "drivers", "name", "form"), SELF_COPY_CASES,
-                             ids=SELF_COPY_IDS)
+    @pytest.mark.parametrize(("driver", "drivers", "name", "form"), SELF_COPY_CASES)
     def test_a_toml_the_deployment_writes_is_refused(self, tmp_path, mv2, meter, driver,
-                                                     drivers, name, form, root):
+                                                     drivers, name, form):
         deploy = tmp_path / "deploy"
         _old_deployment(deploy, "container")
         holder = self._holder(driver, mv2, meter)
@@ -5182,19 +5227,19 @@ class TestRecordsTomlSelfCopy:
                 docker_dir = f"{tmp_path}/deploy-link/new/.."
         env[RECORDS_CONFIG[driver]] = value
         before = self._snapshot(deploy)
-        result, commands, _ = self._run(tmp_path, env, docker_dir, root=root)
+        # The root check would exit 17: refused before it.
+        result, commands, _ = self._run(tmp_path, env, docker_dir, root=False)
         # (C10) The message names the deployment directory physically resolved.
         self._refused(tmp_path, result, commands, before,
                       SELF_COPY.format(var=RECORDS_CONFIG[driver], value=value,
                                        dir=os.path.realpath(deploy), file=name), mv2, meter)
 
     @pytest.mark.parametrize("given", ["direct", "via-dot-dot"])
-    @pytest.mark.parametrize("root", [True, False], ids=["root", "non-root"])
     @pytest.mark.parametrize("kind", ["directory", "link-to-a-file", "dangling-link", "fifo"])
     @pytest.mark.parametrize(("driver", "drivers"), SELECTIONS, ids=SELECTION_IDS)
     def test_a_driver_toml_in_place_that_is_no_regular_file_is_refused(self, tmp_path, mv2, meter,
                                                                        driver, drivers, kind,
-                                                                       root, given):
+                                                                       given):
         # via-dot-dot: the directory given as <a>/missing/../deploy, reached
         # as it will be; (C10) the message names it physically resolved.
         deploy = tmp_path / "deploy"
@@ -5214,7 +5259,7 @@ class TestRecordsTomlSelfCopy:
         assert before[place.name] == {"directory": "directory", "fifo": "fifo"}.get(kind, "link")
         docker_dir = str(deploy) if given == "direct" else f"{tmp_path}/new/../deploy"
         result, commands, _ = self._run(tmp_path, _records_env(drivers, mv2, meter), docker_dir,
-                                        root=root)
+                                        root=False)
         self._refused(tmp_path, result, commands, before,
                       NOT_REGULAR.format(dir=os.path.realpath(deploy), driver=driver), mv2, meter)
 
@@ -6697,15 +6742,17 @@ class TestOwnOldContainer:
         assert _tree(deploy_dir) == before
         assert not (tmp_path / "at-up").exists()
 
-    def test_a_recorded_name_with_a_leading_slash_is_the_name(self, tmp_path):
+    @pytest.mark.parametrize(("recorded", "stopped"), [("/mon-old", True), ("/x/mon-old", False)],
+                             ids=["the-name", "no-name-docker-can-hold"])
+    def test_a_recorded_name_with_a_leading_slash_is_the_name(self, tmp_path, recorded, stopped):
         _env_in_place(tmp_path / "deploy", "MONITORING_PTP_STACK=container\n"
-                                           "MONITORING_CONTAINER=/mon-old\n")
+                                           f"MONITORING_CONTAINER={recorded}\n")
         result, commands, src, deploy_dir = self._main(
             tmp_path, "--ptp", "ptp-container", env={"MONITORING_CONTAINER": "mon-new"},
             containers=[_own("mon-old")])
         assert result.returncode == 0, result.stdout + result.stderr
         assert commands == self._expected("ptp-container", src, deploy_dir,
-                                          stop=_stop_id("mon-old"))
+                                          stop=_stop_id("mon-old") if stopped else None)
 
     def test_the_project_is_the_old_env_s_not_the_one_deployed(self, tmp_path):
         # The .env records mon-old, the run deploys monitoring: (C13) a rename

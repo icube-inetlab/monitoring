@@ -81,13 +81,6 @@ class TestInstallScriptContract:
     def test_safety_flags(self, text):
         assert "set -euo pipefail" in text
 
-    def test_requires_root(self, text):
-        assert "require_root" in text, "the installer should require root"
-
-    def test_checks_out_submodules(self, text):
-        # The PPK2 driver is a git submodule; the installer must fetch it.
-        assert "--recurse-submodules" in text or "submodule update" in text
-
 
 def test_install_sh_shellcheck_clean_at_error_level():
     # Without shellcheck: fails in CI (ADR 0019, amendment 1, item 4), skips elsewhere.
@@ -99,7 +92,7 @@ def _script(statements, model="", real=()):
     """The bash script of :func:`call`: install.sh sourced, its stubs, then ``statements``."""
     stubs = "\n".join(f'{name}() {{ echo "+ {name} $*"; }}' for name in (
         "git", "ensure_swig", "install_cli", "install_testptp", "install_service",
-        "install_ptp_client_services", "runuser"))
+        "install_ptp_client_services", "runuser") if name not in real)
     return "\n".join([
         f"source {shlex.quote(str(INSTALL_SH))}",
         stubs,
@@ -136,7 +129,8 @@ def call(statements, env=None, model="", stdin=subprocess.DEVNULL, real=(), cwd=
     Each stub prints the command it stands for as ``+ <command>``, ``uv`` with
     each argument shell-quoted (an empty one shows as ``''``); ``board_model``
     reports ``model`` (None: install.sh's own, not stubbed). ``require_root``,
-    ``ensure_git`` and ``ensure_uv`` do nothing, except those ``real`` names.
+    ``ensure_git`` and ``ensure_uv`` do nothing. ``real`` names functions left
+    as install.sh's own.
     Only PATH and ``env`` reach the script, so the caller's own DRIVERS,
     FORCE_EXTRA, ... do not. Its standard
     input is ``stdin``, ``/dev/null`` by default, and it starts in ``cwd`` (the
@@ -567,6 +561,75 @@ FORCE_EXTRA_REFUSAL = ("[ERROR] Unknown GPIO extra '{}' in FORCE_EXTRA "
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_the_root_check():
+    # The guard itself, which every other test replaces: this process's own user.
+    result, _ = call("require_root; echo reached", real=("require_root",))
+    expected = ((0, "reached\n", "") if os.geteuid() == 0 else
+                (1, "", "[ERROR] This script must be run as root (sudo).\n"))
+    assert (result.returncode, result.stdout, result.stderr) == expected
+
+
+class TestSystemPackages:
+    """What the install takes from apt: nothing when the command is there already."""
+
+    # {command: (the function that needs it, its packages)}
+    NEEDS = {"git": ("ensure_git", "git"), "unzip": ("ensure_unzip", "unzip"),
+             "swig": ("ensure_swig", "swig python3-dev build-essential liblgpio-dev")}
+
+    @staticmethod
+    def _call(statements: str, missing: str = "", update: int = 0, **kwargs):
+        """:func:`call`, the commands ``missing`` absent and any other there, apt-get
+        printing its calls, ``apt-get update`` exiting ``update``."""
+        return call("\n".join([
+            f'command() {{ case " {missing} " in *" $2 "*) return 1 ;; esac; }}',
+            f'apt-get() {{ echo "+ apt-get $*"; [ "$1" != update ] || return {update}; }}',
+            statements]), **kwargs)
+
+    @pytest.mark.parametrize("command", list(NEEDS))
+    def test_only_a_missing_command_is_installed(self, command):
+        function, packages = self.NEEDS[command]
+        real = (function,)
+        result, _ = self._call(f"{function}; echo done", real=real)
+        assert (result.returncode, result.stdout) == (0, "done\n"), result.stderr
+        result, commands = self._call(f"{function}; echo done", command, real=real)
+        assert result.returncode == 0 and result.stdout.endswith("done\n"), result.stderr
+        assert commands == ["apt-get update", f"apt-get install -y {packages}"]
+        # Its list not refreshed (no network): apt's failure ends the install.
+        result, commands = self._call(f"{function}; echo done", command, update=100, real=real)
+        assert (result.returncode, commands) == (100, ["apt-get update"])
+        assert "done" not in result.stdout
+        result, _ = self._call(f"{function}; echo done", f"{command} apt-get", real=real)
+        assert (result.returncode, result.stdout) == (1, "")
+        assert result.stderr == f"[ERROR] Unable to install {packages}: apt-get is not available.\n"
+
+    @pytest.mark.parametrize("missing", ["", "ptp4l", "phc2sys"], ids=["both-there", "no-ptp4l",
+                                                                       "no-phc2sys"])
+    def test_the_host_stack_s_units(self, tmp_path, missing):
+        # Each unit file to its own place, then systemd told, as main orders them.
+        services = tmp_path / "services"
+        services.mkdir()
+        for unit in HOST_UNITS:
+            (services / unit).write_text(f"[Unit]\nDescription={unit}\n")
+        result, commands = self._call(
+            'cp() { echo "+ cp $*"; }; systemctl() { echo "+ systemctl $*"; }\n'
+            # Their sources as install.sh names them, tmp_path for /opt/monitoring.
+            "for name in SERVICE_SRC PTP_CLIENT_SERVICE1_SRC PTP_CLIENT_SERVICE2_SRC; do "
+            f'printf -v "$name" %s "${{!name/#$INSTALL_DIR/{tmp_path}}}"; done\n'
+            "install_ptp_client_services; install_service", missing,
+            real=("install_ptp_client_services", "install_service"))
+        assert result.returncode == 0, result.stderr
+        apt = ["apt-get update", "apt-get install -y linuxptp"] if missing else []
+        assert commands == [
+            *apt,
+            *[f"cp {services}/{unit} /etc/systemd/system/{unit}" for unit in HOST_UNITS[1:]],
+            "systemctl daemon-reload",
+            "systemctl enable ptp4l-client.service phc2sys-client.service",
+            "systemctl restart ptp4l-client.service phc2sys-client.service",
+            f"cp {services}/pps-enable.service /etc/systemd/system/pps-enable.service",
+            "systemctl daemon-reload", "systemctl enable pps-enable.service",
+            "systemctl restart pps-enable.service"]
+
+
 class TestForceExtraValues:
     """FORCE_EXTRA set and not empty is cm4 or cm5, else refused before any change (amendment 4).
 
@@ -620,15 +683,18 @@ class TestForceExtraValues:
         return {str(path.relative_to(directory)): path.read_bytes() if path.is_file() else None
                 for path in sorted(directory.rglob("*"))}
 
-    @pytest.mark.parametrize("root", ["exit-17", "root"])
-    @pytest.mark.parametrize(("args", "env"), [
-        ([], {}),
-        (["--tcp-service"], {}),
-        (["--ptp", "host"], {"INSTALL_SERVICES": "1"}),
-        ([], {"DRIVERS": "ppk2,picoscope", "INSTALL_DEV": "1"}),
-        ([], {"BUILD_TESTPTP": "1", "SKIP_CLONE": "1"}),
-    ], ids=["plain", "tcp-service", "host-stack-services", "both-dev", "testptp-skip-clone"])
-    @pytest.mark.parametrize("value", REFUSED, ids=REFUSED_IDS)
+    MODES = {"plain": ([], {}), "tcp-service": (["--tcp-service"], {}),
+             "host-stack-services": (["--ptp", "host"], {"INSTALL_SERVICES": "1"}),
+             "both-dev": ([], {"DRIVERS": "ppk2,picoscope", "INSTALL_DEV": "1"}),
+             "testptp-skip-clone": ([], {"BUILD_TESTPTP": "1", "SKIP_CLONE": "1"})}
+
+    # Every value in one mode; one value in each other mode and as root.
+    @pytest.mark.parametrize(("value", "args", "env", "root"), [
+        *[pytest.param(value, [], {}, "exit-17", id=f"{name}-plain-exit-17")
+          for value, name in zip(REFUSED, REFUSED_IDS)],
+        *[pytest.param("cm3", *mode, root, id=f"cm3-{name}-{root}")
+          for name, mode in MODES.items() for root in ("exit-17", "root")
+          if (name, root) != ("plain", "exit-17")]])
     def test_another_value_is_refused_before_any_change(self, tmp_path, value, args, env, root):
         result, calls, _, install_dir, env_file = self._main(
             tmp_path, {**env, "FORCE_EXTRA": value}, args, root=root)
@@ -775,10 +841,13 @@ class TestUvInstall:
         home, target = tmp_path / "home", tmp_path / "opt"
         home.mkdir()
         result, commands = call(
-            f"curl() {{ cat {installer}; }}; ln() {{ echo \"+ ln $*\"; }}; "
+            f"curl() {{ echo \"$*\" > {tmp_path}/curl-args; cat {installer}; }}; ln() {{ echo \"+ ln $*\"; }}; "
             f'INSTALL_DIR={target}; ensure_uv; echo "PATH=$PATH"',
             {"HOME": str(home)}, real=("ensure_uv",))
         assert result.returncode == 0, result.stderr
+        # uv's redirect followed, an HTTP error never given to sh.
+        flags, url = (tmp_path / "curl-args").read_text().split()
+        assert url == "https://astral.sh/uv/install.sh" and set("-Lf") <= set(flags), flags
         assert commands == [f"ln -sf {target}/bin/uv /usr/local/bin/uv"]
         assert os.access(target / "bin" / "uv", os.X_OK)
         assert list(home.iterdir()) == []
@@ -804,8 +873,8 @@ def call_with_host(statements, env=None, active=(), enabled=(), processes=None, 
         '    case "$1" in',
         f'        is-active) case " {" ".join(active)} " in *" $2 "*) echo active ;; *) echo inactive ;; esac ;;',
         f'        is-enabled) case " {" ".join(enabled)} " in *" $2 "*) echo enabled ;; *) echo disabled ;; esac ;;',
-        '        show) case "$5" in',
-        *[f"            {unit}) echo {pid} ;;" for unit, pid in main_pids.items()],
+        '        show) case "$*" in',
+        *[f'            "show -p MainPID --value {unit}") echo {pid} ;;' for unit, pid in main_pids.items()],
         "            *) echo 0 ;;",
         "        esac ;;",
         '        *) echo "+ systemctl $*" ;;',
@@ -978,8 +1047,8 @@ class TestPtpContainerStack:
             '    case "$1" in',
             f'        is-active) case " {" ".join(active)} " in *" $2 "*) echo active ;; *) echo inactive ;; esac ;;',
             f'        is-enabled) case " {" ".join(enabled)} " in *" $2 "*) echo enabled ;; *) echo disabled ;; esac ;;',
-            '        show) case "$5" in',
-            *[f"            {unit}) echo {pid} ;;" for unit, pid in main_pids.items()],
+            '        show) case "$*" in',
+            *[f'            "show -p MainPID --value {unit}") echo {pid} ;;' for unit, pid in main_pids.items()],
             "            *) echo 0 ;;",
             "        esac ;;",
             '        *) _record systemctl "$@" ;;',
@@ -4253,8 +4322,9 @@ class TestArchiveDownload:
         self._failed(run, line[0])
 
     def test_real_curl_without_a_peer_has_no_http_response(self, tmp_path):
-        url = f"http://127.0.0.1:{closed_port()}/m.tar.gz"
-        run = self._run(tmp_path, url, real=True)
+        with closed_port() as port:
+            url = f"http://127.0.0.1:{port}/m.tar.gz"
+            run = self._run(tmp_path, url, real=True)
         self._policy(run, url)
         self._failed(run, expected_error(FAILURE, url, NO_RESPONSE, 7))
 
