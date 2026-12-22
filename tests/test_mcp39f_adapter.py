@@ -34,6 +34,7 @@ import subprocess
 import sys
 import termios
 import time
+import types
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -46,6 +47,7 @@ from drivers.errors import (
     DriverConfigurationError,
     UnsupportedModelError,
 )
+from drivers.mcp39f_adapter import PORT_LOST
 from drivers.registry import load_driver
 from mcp39f.device.polling import Kind, Reading
 from mcp39f.errors import PortLostError, PortNotFoundError
@@ -593,31 +595,31 @@ class TestRecords:
             }
             assert meter.record.read_bytes()[len(before):] == bytes.fromhex("a5084100024e205e")
 
-    @pytest.mark.parametrize("mode,reason", [
-        ("nak", "nak"), ("csfail", "checksum_failed"), ("short", "bad_reply"),
-        ("silent", "timeout"),
+    # Seconds from B's request to each part of its reply; None: nothing until the timeout.
+    @pytest.mark.parametrize("mode,reason,b_steps,b_seconds", [
+        ("nak", "nak", [0.08], 0.08), ("csfail", "checksum_failed", [0.08], 0.08),
+        ("short", "bad_reply", [0.08, 0, None], 0.1), ("silent", "timeout", [None], 0.1),
     ])
     def test_frame_b_faults_count_once_and_the_two_request_read_stays_bounded(
-            self, tmp_path, monkeypatch, mode, reason):
-        monkeypatch.syspath_prepend(str(REPO / "mcp39f" / "tests"))
-        support = importlib.import_module("mcp39f_support")
+            self, tmp_path, monkeypatch, support, mode, reason, b_steps, b_seconds):
         # A complete reply near its own deadline, then a faulty B: both request
-        # windows belong to one adapter read. The fake never opens real hardware.
-        delay = 0.08 if mode in {"short", "silent"} else 0
-        plan = support.Plan(b={0: mode}, delay_s=delay,
-                            results=lambda index: support.Regs().nth(index))
+        # windows (100 ms each) belong to one adapter read, timed on a scripted clock.
+        clock = support.ReplyClock(0, 0, 0.08, 0, *b_steps)  # A: its first byte, the rest
+        plan = support.Plan(b={0: mode}, results=lambda index: support.Regs().nth(index))
         with support.PtyMeter(plan=plan) as meter:
             config = write_config(tmp_path, device_toml(meter.path))
             with opened(config, meter.path) as device:
+                monkeypatch.setattr("mcp39f.transport.time", types.SimpleNamespace(
+                    monotonic=clock.monotonic, monotonic_ns=clock.monotonic_ns))
+                monkeypatch.setattr("mcp39f.transport.select",
+                                    types.SimpleNamespace(select=clock.select))
                 with device.reader_session():
                     baseline = device.read()
                     assert baseline.kind == Kind.BASELINE
-                    started = time.monotonic()
+                    started = clock.now
                     fault = device.read()
-                    elapsed = time.monotonic() - started
-                    assert elapsed < 0.4
-                    if delay:
-                        assert elapsed >= 0.14
+                    assert clock.now - started == pytest.approx(0.08 + b_seconds, abs=1e-9)
+                    assert len(clock.timeouts) == 4 + len(b_steps)  # no other wait
                     assert fault.kind == Kind.FAULT and fault.fault_frame == "B"
                     assert fault.fault == reason
                 output = [json.loads(line) for line in device.lines(baseline)]
@@ -629,6 +631,7 @@ class TestRecords:
                 }
                 assert output[-1]["rows"] == 0
                 assert not [record for record in output if record["record"] == "measurement"]
+                support.wait_for(lambda: meter.n_b >= 1, 15, "the request of frame B")
                 assert len([request for request in meter.requests if request.address == 0x0022]) == 1
 
     @pytest.mark.parametrize("chip_n", [4, 0])
@@ -671,9 +674,11 @@ class TestRecords:
                 "method": "host-monotonic-first-read", "clock": "host", "pps_ptp": False,
             }
 
+    @pytest.mark.parametrize("end", ["signal", "port_lost"])
     @pytest.mark.parametrize("rate", [1, 3])
     def test_the_requested_rate_reaches_the_drivers_epoch_grid(
-            self, tmp_path, meter, monkeypatch, rate):
+            self, tmp_path, meter, monkeypatch, rate, end):
+        """Up to the last bucket, still open when the run ends (a stop, the port lost)."""
         class Clock:
             def anchor(self):
                 return 1_800_000_000_000_000_000, 10_000_000_000
@@ -690,7 +695,12 @@ class TestRecords:
             ):
                 lines += device.lines(Reading(kind, stamp + offset, FRAME_A,
                                               FRAME_B if kind is Kind.RESULT else None))
-            lines += device.final_lines()
+            lines += device.lines(PORT_LOST) if end == "port_lost" else device.final_lines()
+            assert device.final_lines() == []
+            assert lines[0].startswith('{"t":1799999991.000000,"v":1,"record":"run",')
+            summary = json.loads(lines[-1])
+            assert (summary["record"], summary["end_reason"], summary["rows"]) == (
+                "summary", end, 7 * rate)
             values = [json.loads(line) for line in lines if json.loads(line)["record"] == "measurement"]
             assert values
             assert all(abs(record["t"] * rate - round(record["t"] * rate)) < 3e-6
@@ -706,30 +716,33 @@ class TestRecords:
             ]
             assert {record["n"] for record in values} == ({3} if rate == 1 else {1})
 
-    def test_idle_and_results_cross_pickle_and_keep_the_read_timestamp(self, tmp_path, meter):
+    def test_idle_and_results_cross_pickle_and_keep_the_read_timestamp(
+            self, tmp_path, meter, monkeypatch):
         config = write_config(tmp_path, device_toml(meter.path))
         with opened(config, meter.path) as device:
             device.power_on()
             device.start()
             with device.reader_session():
+                before = time.monotonic_ns()
                 baseline = device.read()
                 assert baseline.kind == Kind.BASELINE
                 assert pickle.loads(pickle.dumps(baseline)) == baseline
-                before = time.monotonic()
                 idle = device.read()
-                elapsed = time.monotonic() - before
                 assert idle.kind == Kind.IDLE
-                assert 0.005 <= elapsed < 0.4
+                # One tick of the 10 ms grid of N=0 after the first poll, however late that was.
+                assert 10_000_000 <= idle.t_mono_ns - before < 400_000_000
                 deadline = time.monotonic() + 3
                 reading = idle
                 while reading.kind != Kind.UNCHANGED and time.monotonic() < deadline:
                     reading = device.read()
                 assert reading.kind == Kind.UNCHANGED
                 assert pickle.loads(pickle.dumps(reading)) == reading
-            now_mono = time.monotonic_ns()
-            now_epoch = time.time()
-            expected_time = now_epoch - (now_mono - reading.t_mono_ns) / 1e9
-            time.sleep(0.15)  # collector backlog must not become measurement latency
+
+            class Clock:  # collector backlog (250 ms) must not become measurement latency
+                def anchor(self):
+                    return 1_800_000_000_000_000_000, reading.t_mono_ns + 250_000_000
+
+            monkeypatch.setattr("mcp39f.pipeline.SystemClock", Clock)
             output = [json.loads(line) for line in device.lines(baseline)]
             output += [json.loads(line) for line in device.lines(reading)]
             output += [json.loads(line) for line in device.final_lines()]
@@ -746,7 +759,7 @@ class TestRecords:
             assert {record["seq"] for record in values} == {0}
             assert {record["segment"] for record in values} == {0}
             assert all(record["flags"] == ["UNCHANGED"] for record in values)
-            assert max(abs(record["t"] - expected_time) for record in values) < 0.005
+            assert {record["t"] for record in values} == {1_799_999_999.75}
             assert values[0]["value"] == 227.8
             assert values[1]["value"] == 49.92
             assert values[2]["value"] == 0.1853

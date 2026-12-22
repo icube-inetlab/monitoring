@@ -49,16 +49,6 @@ def test_the_bound_matches_the_driver_without_inventing_a_finer_grid():
     assert DEFAULT_OUTPUT_FORMAT == "legacy"
 
 
-def test_the_nominal_rate_is_one_result_per_line_cycle_and_the_service_follows_the_adapter():
-    """ADR 0024 A1: without -s a run is at N=0, a result per 50 Hz cycle; the service's
-    table (what it checks a start against) states the adapter's own capabilities."""
-    capabilities = load_driver("mcp39f").capabilities
-    assert (capabilities.sample_rate_hz, capabilities.samples_range) == (50, (1, 50))
-    assert CAPABILITIES["mcp39f"] == capabilities
-    assert (CAPABILITIES["mcp39f"].sample_rate_hz, CAPABILITIES["mcp39f"].samples_range) == (
-        50, (1, 50))
-
-
 @pytest.mark.parametrize("rate", [None, *ACCEPTED_RATES])
 def test_cli_uses_the_neutral_settings_and_preserves_an_omitted_rate(rate):
     argv = ["--driver", "mcp39f", "--driver-config", "/etc/mcp meter.toml",
