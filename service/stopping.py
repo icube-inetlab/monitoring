@@ -106,7 +106,6 @@ async def stop_session(
             killpg_quiet(pgid, signal.SIGKILL)
             outcome = "killed"
             await proc.wait()
-    unlink_quiet(pid_file)
     logger.info("%s stop: %s", kind or "session", outcome)
     return outcome
 
@@ -264,7 +263,8 @@ def signal_reader(pid_file: Path) -> bool:
     """Send SIGALRM to the PID recorded in ``pid_file`` (graceful stop).
 
     The PID is the file's first line; monitor.py writes its process's kind
-    on the next one (ADR 0020).
+    on the next one (ADR 0020). True too when that process has just ended (a
+    timed run's reader): the rest of the run still drains. False without a PID.
     """
     try:
         pid = int(pid_file.read_text().partition("\n")[0])
@@ -272,6 +272,6 @@ def signal_reader(pid_file: Path) -> bool:
         return False
     try:
         os.kill(pid, signal.SIGALRM)
-        return True
     except ProcessLookupError:
-        return False
+        pass
+    return True

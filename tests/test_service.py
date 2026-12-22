@@ -36,6 +36,7 @@ from service_support import (
     FAKE_MONITOR_WITH_KIND,
     GATED_DRAINING_MONITOR,
     GATED_HOLD,
+    GUARDED_MONITOR,
     HANDOFF_MONITOR,
     LAGGING_MONITOR,
     LATE_HOLD,
@@ -96,6 +97,51 @@ def test_start_fanout_guard_and_stop(tmp_path):
             assert (await cmd(cr, cw, {"action": "status"}))["state"] == "idle"
 
             for w in (w1, w2, cw):
+                w.close()
+        finally:
+            await service.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_a_session_started_as_a_stop_returns_keeps_its_process_pid(tmp_path, monkeypatch):
+    """The stop removes no process.pid: it may be the next session's by then.
+
+    A run is over, and the next one can start, up to a poll before the reply of
+    the stop that ended it. That poll is made long enough here for the next run
+    to be up, and to be stopped gracefully in its turn, through its process.pid.
+    Its monitor.py refuses to start on a stale one, as a killed run leaves.
+    """
+    monkeypatch.setattr("service.stopping.STOP_POLL_INTERVAL_S", 3.0)
+    pid_file = tmp_path / "process.pid"
+    pid_file.write_text("4242\nacquisition\n")
+
+    async def scenario():
+        service = make_service(tmp_path, GUARDED_MONITOR)
+        await service.start_servers()
+        try:
+            reader, writer = await asyncio.open_connection(*service.data_addr)
+            await wait_consumers(service, 1)
+            (c1r, c1w), (c2r, c2w) = [
+                await asyncio.open_connection(*service.control_addr) for _ in range(2)]
+            assert (await cmd(c1r, c1w, {"action": "start", "params": {}}))["status"] == "ok"
+            await read_rows(reader, 5, quiet=0.05)
+            first = asyncio.create_task(cmd(c1r, c1w, {"action": "stop"}))
+            await wait_status(c2r, c2w, lambda s: s["state"] == "idle")
+
+            assert (await cmd(c2r, c2w, {"action": "start", "params": {}}))["status"] == "ok"
+            await read_rows(reader, 5, quiet=0.05)
+            recorded = f"{service._proc.pid}\nacquisition\n"
+            assert pid_file.read_text() == recorded
+            assert await first == {"status": "ok", "stop": "graceful", "rows": 5}
+            assert pid_file.exists(), "the first run's stop removed the second's process.pid"
+            assert pid_file.read_text() == recorded
+
+            monkeypatch.setattr("service.stopping.STOP_POLL_INTERVAL_S", 0.05)
+            assert await cmd(c2r, c2w, {"action": "stop"}) == {"status": "ok", "stop": "graceful",
+                                                                "rows": 5}
+            await wait_until(lambda: not pid_file.exists(), "process.pid to be removed")
+            for w in (writer, c1w, c2w):
                 w.close()
         finally:
             await service.aclose()

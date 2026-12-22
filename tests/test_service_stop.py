@@ -20,6 +20,7 @@ from service_support import (
     DRAINING_MONITOR,
     FAKE_HOLD,
     LEAKY_MONITOR,
+    READER_GONE_TEMPLATE,
     SECOND_ABORT_HOLD,
     STALLED_HOLD,
     STALLED_MONITOR,
@@ -31,6 +32,7 @@ from service_support import (
     make_service,
     proc_alive,
     read_pid,
+    stop_then,
     wait_consumers,
 )
 
@@ -53,8 +55,11 @@ def _the_stopped_run(result) -> dict:
     return {"session_id": result["session_id"], "rows": result["reply"]["rows"]}
 
 
-def _run_stop_scenario(tmp_path, source, monkeypatch, **overrides):
-    """Start a stand-in acquisition, stop it, and return what the stop did."""
+def _run_stop_scenario(tmp_path, source, monkeypatch, release=lambda: None, **overrides):
+    """Start a stand-in acquisition, stop it, and return what the stop did.
+
+    ``release`` is called once the stop is under way.
+    """
     for name, value in overrides.items():
         monkeypatch.setattr(f"service.stopping.{name}", value)
 
@@ -84,7 +89,7 @@ def _run_stop_scenario(tmp_path, source, monkeypatch, **overrides):
 
             consumer = asyncio.create_task(drain_consumer())
             began = asyncio.get_event_loop().time()
-            result["reply"] = await cmd(cr, cw, {"action": "stop"})
+            result["reply"] = await stop_then(service, cr, cw, release)
             result["elapsed"] = asyncio.get_event_loop().time() - began
             result["received"] = received["n"]
             result["last_run"] = (await cmd(cr, cw, {"action": "status"}))["last_run"]
@@ -135,6 +140,36 @@ def test_stop_escalates_when_nothing_is_being_flushed(tmp_path, monkeypatch):
     assert result["elapsed"] < 5.0
     # Cut short, still counted: the one row it delivered, all the consumer gets.
     assert result["reply"]["rows"] == result["received_total"] == 1
+    assert result["last_run"] == _the_stopped_run(result)
+
+
+def test_a_stop_once_the_reader_has_ended_lets_the_run_drain(tmp_path, monkeypatch):
+    """A timed run past its -t: process.pid names a reader already gone, rows still flow.
+
+    There is nothing left to signal, and the run ends by itself: it is not terminated.
+    """
+    result = _run_stop_scenario(
+        tmp_path, READER_GONE_TEMPLATE.replace("@MODE@", "drain"), monkeypatch,
+        release=(tmp_path / "release-stop").touch,
+    )
+    assert not (tmp_path / "sigterm.txt").exists()
+    sent = int((tmp_path / "sent.txt").read_text())
+    assert result["reply"] == {"status": "ok", "stop": "graceful", "rows": sent}
+    assert result["received_total"] == sent
+    assert result["last_run"] == _the_stopped_run(result)
+
+
+def test_a_run_whose_reader_has_ended_is_still_escalated_without_progress(tmp_path, monkeypatch):
+    """The same run, delivering nothing more: terminated, once its no-progress budget is spent."""
+    result = _run_stop_scenario(
+        tmp_path, READER_GONE_TEMPLATE.replace("@MODE@", "stall"), monkeypatch,
+        GRACEFUL_STOP_TIMEOUT_S=1.0,
+        STOP_ESCALATION_TIMEOUT_S=1.0,
+    )
+    assert result["reply"] == {"status": "ok", "stop": "terminated", "rows": 1}
+    assert 1.0 <= result["elapsed"] < 5.0  # not at once, as without a process.pid
+    assert (tmp_path / "sigterm.txt").read_text() == "SIGTERM\n"
+    assert result["received_total"] == 1
     assert result["last_run"] == _the_stopped_run(result)
 
 
@@ -359,14 +394,16 @@ def test_signal_reader_signals_nothing_without_a_pid(tmp_path, monkeypatch, cont
     assert sent == []
 
 
-def test_signal_reader_reports_a_process_gone(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["acquisition", "power_only", "hold"])
+def test_signal_reader_takes_a_process_gone_as_signalled(tmp_path, monkeypatch, kind):
+    """It has ended already: nothing to signal, and no reason to terminate its group."""
     def gone(pid, sig):
         raise ProcessLookupError
 
     monkeypatch.setattr(stopping.os, "kill", gone)
     pid_file = tmp_path / "process.pid"
-    pid_file.write_text("4242\nhold\n")
-    assert stopping.signal_reader(pid_file) is False
+    pid_file.write_text(f"4242\n{kind}\n")
+    assert stopping.signal_reader(pid_file) is True
 
 
 def test_stopping_an_idle_service_is_a_no_op(tmp_path):

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from service.server import MonitoringService
@@ -49,6 +50,11 @@ s.close()
 FAKE_MONITOR_WITH_KIND = FAKE_MONITOR.replace(
     'f.write(str(os.getpid()))', 'f.write("%d\\nacquisition\\n" % os.getpid())')
 assert FAKE_MONITOR_WITH_KIND != FAKE_MONITOR
+
+# The same, but it refuses to start while a process.pid is there, as monitor.py does.
+GUARDED_MONITOR = FAKE_MONITOR_WITH_KIND.replace(
+    'addr = None\n', 'if os.path.exists("process.pid"):\n    sys.exit(1)\n\naddr = None\n')
+assert GUARDED_MONITOR != FAKE_MONITOR_WITH_KIND
 
 # Reproduces the full-rate stop leak: a worker child in the same process group
 # outlives the graceful window (both ignore the SIGALRM graceful stop), so only a
@@ -315,6 +321,54 @@ if pid == 0:
 with open("child.pid", "w") as f:
     f.write(str(pid))
 os._exit(0)
+'''
+
+# A timed run past its -t: its reader, the process process.pid names, has ended
+# and been reaped, and the collector drains what is queued. MODE "drain" streams
+# rows until the test creates release-stop (at most 30 s), records how many in
+# sent.txt and exits; "stall" sends one row, then nothing more, and never exits.
+# A SIGTERM is recorded in sigterm.txt, and ends it.
+READER_GONE_TEMPLATE = '''\
+import os, signal, socket, sys, time
+
+MODE = "@MODE@"
+
+addr = None
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--output-addr":
+        addr = args[i + 1]
+host, port = addr.rsplit(":", 1)
+
+
+def on_term(*a):
+    with open("sigterm.txt", "a") as f:
+        f.write("SIGTERM\\n")
+    os._exit(1)
+
+
+signal.signal(signal.SIGTERM, on_term)
+
+reader = os.fork()
+if reader == 0:
+    os._exit(0)
+os.waitpid(reader, 0)
+with open("process.pid", "w") as f:
+    f.write("%d\\nacquisition\\n" % reader)
+
+s = socket.create_connection((host, int(port)))
+sent = 0
+deadline = time.time() + 30
+while sent == 0 or (MODE == "drain" and not os.path.exists("release-stop")
+                    and time.time() < deadline):
+    s.sendall(("%.6f ; 7.8000\\n" % time.time()).encode())
+    sent += 1
+    time.sleep(0.02)
+while MODE == "stall":
+    time.sleep(0.05)
+with open("sent.txt", "w") as f:
+    f.write(str(sent))
+s.close()
 '''
 
 # Goes silent on the stop signal and never exits: nothing is being flushed, so
@@ -669,6 +723,22 @@ async def cmd(reader, writer, message: dict) -> dict:
     await writer.drain()
     line = await asyncio.wait_for(reader.readline(), timeout=5)
     return json.loads(line)
+
+
+async def stop_then(service: MonitoringService, reader, writer,
+                    release: Callable[[], None], when: Callable[[], bool] = lambda: True) -> dict:
+    """Send ``stop``, call ``release`` once the run's stop is under way, and return the reply.
+
+    ``when`` is a further condition on the release, reached during the stop.
+    """
+    stop = asyncio.create_task(cmd(reader, writer, {"action": "stop"}))
+    deadline = asyncio.get_event_loop().time() + 5
+    while (service._run.stopping is None or not when()) and not stop.done():
+        if asyncio.get_event_loop().time() > deadline:
+            raise AssertionError("the stop never came to its release")
+        await asyncio.sleep(0.02)
+    release()
+    return await stop
 
 
 async def wait_consumers(service: MonitoringService, n: int, timeout: float = 5) -> None:
