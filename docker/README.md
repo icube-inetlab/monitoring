@@ -106,7 +106,8 @@ Compose are available (Docker installed first when it is missing).
   `MONITORING_PTP_STACK=container`) refuses the run, even with
   `STOP_HOST_PTP=1`: stop it first.
 
-Manage the deployed service afterwards:
+Manage the deployed service afterwards (`install-docker.sh` ends on these
+commands with the deployment's own names, directory and Compose):
 
 ```sh
 docker logs -f monitoring-service
@@ -157,7 +158,7 @@ sudo git -C /opt/monitoring submodule update --init --recursive ppk2   # + picos
 sudo docker build -f /opt/monitoring/docker/Dockerfile -t monitoring-service \
     --build-arg DRIVERS=ppk2 --build-arg GPIO_EXTRA=cm4 /opt/monitoring
 
-# 3) swap the running container for one on the new image
+# 3) swap the running container for one on the new image, from the deployment's directory
 (cd /opt/monitoring-docker && docker compose up -d --force-recreate monitoring)
 ```
 

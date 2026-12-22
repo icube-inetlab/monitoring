@@ -151,8 +151,8 @@ A records driver's rich lines end with `"\n"` everywhere.
   (N=4). The run's start writes N when the chip holds another; `--check`
   never writes. Polling is every 10 ms at N=0, 20 ms otherwise. Mains silence emits
   events and resumes in a new segment; after a mains return the chip's
-  first results are not valid and carry no flag (zeros, then up to about
-  400 V at N=0); `status_changed` events come with them. The run writes its N
+  first results are not valid and no flag says so (zeros, then up to about
+  400 V at N=0, after `AC_STATUS` has cleared). The run writes its N
   again if the restart changed it (an `accumulation_n_set` event). Port loss
   ends the run. No energy or calibration writes. With `-s N`, the first
   bucket's rows can precede the `run` record's `t` by less than 1/N s, as for
