@@ -25,4 +25,7 @@ bench-*
 **/*.egg-info
 **/build
 process.pid
+# Captures left in the checkouts' roots.
 *.csv
+adecwatts/*.bin
+mcp39f/*.jsonl

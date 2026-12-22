@@ -125,6 +125,10 @@ def _local_only(path: str) -> bool:
     parts = path.split("/")
     if parts[0] == "TODO.md" or parts[0].startswith("bench-"):
         return True
+    # A driver's captures, in its checkout's root only (its tests' fixtures stay).
+    if len(parts) == 2 and (parts[0], Path(path).suffix) in (("adecwatts", ".bin"),
+                                                             ("mcp39f", ".jsonl")):
+        return True
     return any(part in (".claude", "CLAUDE.md", "build") + TOOL_CACHES
                or fnmatch.fnmatchcase(part, "*handoff*.md")
                or fnmatch.fnmatchcase(part, "*.private.*")
@@ -172,6 +176,8 @@ LEFT_OUT = [
     # At the root: TODO.md and anything named bench-*.
     "TODO.md",
     "bench-notes.md", "bench-tool.sh", "bench-data", "bench-data/run/summary.txt",
+    # A driver's captures, in its checkout's root.
+    "adecwatts/capture.bin", "mcp39f/poll.jsonl",
 ]
 
 
@@ -197,6 +203,10 @@ GOES_IN = [
     ".npm_cache/x", "adecwatts/.build_cache/x", "mcp39f/.pyright_cache/x", "docs/.cache/x",
     # The dot itself, not any one character before the tool's name.
     "_pytest_cache/x", "docs/-mypy_cache", "a/_ruff_cache/x",
+    # The captures below a driver's root are its tests' fixtures; each kind is
+    # its own driver's.
+    "adecwatts/tests/data/t1.6_cap0_head.bin", "mcp39f/tests/data/poll-short5s.jsonl",
+    "adecwatts/run.jsonl", "mcp39f/run.bin", "capture.bin", "poll.jsonl", "adecwatts/bin",
 ]
 
 
