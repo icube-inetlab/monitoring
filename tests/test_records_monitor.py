@@ -1179,7 +1179,7 @@ class TestEndToEnd:
         proc = records_run("normal", plain, "--driver", "rec", "-t", "1", *target)
 
         assert proc.wait(timeout=20) == 0, (tmp_path / "stderr.txt").read_text()
-        content = {"file": lambda: (tmp_path / "out.txt").read_text(),
+        content = {"file": lambda: (tmp_path / "out.txt").read_bytes().decode(),
                    "stdout": lambda: (tmp_path / "stdout.txt").read_bytes().decode(),
                    "socket": lambda: listener.text()}[output]()
         assert_run_output(content, terminator)
@@ -1457,6 +1457,14 @@ class TestDriverNeutralOptions:
             config_path="/srv/node one/meter.toml" if config_file else None,
             channels="m0.ch1,m2.ch3" if channel_selection else None)
         assert drivers[driver].calls == []
+
+    def test_a_samples_driver_takes_the_options_its_flags_grant(self, drivers):
+        drivers["scope"].capabilities = dataclasses.replace(
+            MEASURE_ONLY, config_file=True, channel_selection=True)
+        config = monitor.process_arguments([
+            "--driver", "scope", "--driver-config", "/srv/one.toml", "--channels", "A"])
+        assert monitor.device_settings(config, drivers["scope"]) == DeviceSettings(
+            mode="ampere_meter", config_path="/srv/one.toml", channels="A")
 
     def test_a_configured_driver_with_another_name_opens_with_its_settings(self, drivers):
         drivers["rec"].capabilities = dataclasses.replace(

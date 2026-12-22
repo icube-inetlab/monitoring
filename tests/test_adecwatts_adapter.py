@@ -1082,7 +1082,7 @@ class TestPortLostMarker:
         assert [entry[0] for entry in taken[:-2]] == chunks
         assert taken[-2][0] is PORT_LOST
         assert [entry[0] is PORT_LOST for entry in taken[:-1]].count(True) == 1
-        content = out.read_text()
+        content = out.read_bytes().decode()  # read_text() would hide a "\r"
         assert content.endswith("}\n") and " \n" not in content and "\r" not in content
         recs = records(content.splitlines())
         kinds = [r["record"] for r in recs]
@@ -1164,11 +1164,12 @@ def run_lines(device, frames: list[bytes], port: FakePort) -> tuple[list[str], l
         seen = False
         while True:
             assert time.monotonic() < deadline, "the run never fell silent"
+            playing = port.playing()  # before the read: a frame may come after an empty one
             chunk = device.read()
             lines += device.lines(chunk)
             if chunk.data:
                 seen = True
-            elif seen and not port.playing():
+            elif seen and not playing:
                 break  # every frame played, then read
     return lines, device.final_lines()
 
@@ -1210,8 +1211,10 @@ class TestCollectorSide:
             chunks = [device.read()]
             port.play(T21_FRAMES, loop=False)
             deadline = time.monotonic() + 10
-            while port.playing() or chunks[-1].data:
+            playing = True
+            while playing or chunks[-1].data:
                 assert time.monotonic() < deadline, "the run never fell silent"
+                playing = port.playing()  # before the read, as in run_lines()
                 chunks.append(device.read())
         assert chunks[0].data == b""
         time.sleep(0.5)
@@ -1479,7 +1482,7 @@ def error_lines(stderr: str, code: str) -> list[str]:
 def assert_rich_file(path: Path, end_reason: str, before: float, after: float,
                      rows_per_s: int | None = None) -> list[dict]:
     """One JSON object per line, ended by "\\n" alone, run first, summary last, times in order."""
-    content = path.read_text()
+    content = path.read_bytes().decode()  # read_text() would hide a "\r"
     assert content.endswith("}\n") and " \n" not in content and "\r" not in content
     lines = content.splitlines()
     assert all(line.startswith('{"t":') for line in lines)

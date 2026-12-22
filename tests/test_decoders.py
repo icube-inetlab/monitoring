@@ -306,12 +306,13 @@ class TestSecondLabeller:
         assert labeller.label is None
 
     def test_on_time_is_the_read_second_exactly(self, caplog):
-        # A frame read a millisecond after its second ended is not on time.
+        # A frame read as its second ends, or a millisecond later, is not on time.
         labeller = SecondLabeller()
         labeller.close_period(30_000)
         with caplog.at_level(logging.WARNING, logger="Data collector"):
-            labeller.frame(self.T, self.T + 1.001)
-        assert labeller.label is None
+            for late in (1.0, 1.001):
+                labeller.frame(self.T, self.T + late)
+                assert labeller.label is None
         labeller.frame(self.T, self.T + 0.999)
         assert labeller.label == self.T
 
@@ -1396,6 +1397,17 @@ class TestLabelsCountFromTheLastWrittenPeriod:
         assert self.faults(caplog) == self.mismatches([self.T + 1, self.T + 2, self.T + 3], 5) + [
             f"labels resynced by +5 s from second {self.T + 9}: "
             f"3 consecutive on-time frames agree"]
+
+    def test_each_resync_takes_three_frames_of_one_signed_offset(self):
+        # (frame, next label) after each period, from T: +1, +1, then -1
+        # restarts the count; +1 three times moves the labels, and so does the
+        # next +1 three times, no sooner.
+        labeller = self.anchored()
+        assert self.close(labeller, 100_000) == self.T
+        for value, after in [(2, 2), (3, 3), (2, 4), (5, 5), (6, 6), (7, 8),
+                             (9, 9), (10, 10), (11, 12)]:
+            self.close(labeller, 100_000, self.T + value)
+            assert labeller.label == self.T + after, value
 
     # The period completing the resync (third agreeing frame): dropped as a
     # count +3 or +2 missed edge, or split; the labels after it move by +5 all

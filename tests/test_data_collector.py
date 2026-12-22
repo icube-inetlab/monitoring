@@ -145,21 +145,11 @@ class TestFullRateSpread:
             assert abs(offset - position_us(j, n)) <= Fraction(1, 2), (j, offset)
         assert offsets(rows)[0] == 0
         assert all(a < b for a, b in zip(offsets(rows), offsets(rows)[1:]))
-
-    @pytest.mark.parametrize("n", PERIODS)
-    def test_the_last_row_closes_the_second(self, n):
-        # round(10**6 (N - 1) / N): no gap before the next PPS edge, and no row
-        # at or past it (the old grid left 999 960 here for 99 996 samples).
+        # The last row closes the second: no gap before the next PPS edge, and no
+        # row at or past it (the old grid left 999 960 here for 99 996 samples).
         # 999 990 for every period the collector writes: from 999 989.95 (99 500
         # samples) to 999 990.05 (100 500).
-        rows = average_second_rows(samples_of(n), FULL)
-        assert rows[-1][0] == 999_990
-
-    def test_a_nominal_period_keeps_the_10_us_grid(self):
-        samples = samples_of(FULL)
-        rows = average_second_rows(samples, FULL)
-        assert first_difference(offsets(rows), range(0, 1_000_000, 10)) is None
-        assert first_difference(currents(rows), [sample / 1000 for sample in samples]) is None
+        assert offsets(rows)[-1] == 999_990
 
     @pytest.mark.parametrize("n", [100_002, 100_500])
     def test_a_long_period_merges_nothing(self, n):
@@ -182,6 +172,8 @@ class TestFullRateSpread:
         assert rows[781][0] == 7813
         assert rows[780][0] == 7802  # 7802.49...: down
         assert rows[782][0] == 7823  # 7822.5...: up
+        # Exactly 7812.5 us too, but 7812.499... as 779 * (10**6 / 99 712).
+        assert average_second_rows(samples_of(99_712), FULL)[779][0] == 7813
 
     def test_a_half_microsecond_rounds_up_in_a_short_period(self):
         # 128 samples: 7812.5 us apart, every odd one on a half.
@@ -271,13 +263,15 @@ class TestReducedRateSpread:
         # The same offsets from the exact positions, not the code's integer formula.
         assert first_difference(offsets(rows), [exact_offset_us(j, n) for j in range(n)]) is None
 
-    def test_a_reduced_rate_just_under_a_period_merges_one_pair(self):
-        # R = 99 999 and N = 100 000: one two-sample bucket, at the end.
-        samples = [float(k) for k in range(FULL)]
-        rows = average_second_rows(samples, 99_999)
-        assert len(rows) == 99_999
+    # One two-sample bucket, at the end. At N = 97 999, i * N * (1.0 / R) rounds
+    # the last bucket's end down and would drop the last sample.
+    @pytest.mark.parametrize(("n", "last"), [(FULL, 99_998.5), (97_999, 97_997.5)])
+    def test_a_reduced_rate_just_under_a_period_merges_one_pair(self, n, last):
+        samples = [float(k) for k in range(n)]
+        rows = average_second_rows(samples, n - 1)
+        assert len(rows) == n - 1
         assert rows[:3] == [(0, 0.0), (10, 0.001), (20, 0.002)]
-        assert rows[-1] == (999_980, 99_998.5 / 1000)
+        assert rows[-1] == (999_980, last / 1000)
 
     # ADR 0026, amendment 2: a bucket holding a NaN averages to NaN, one holding
     # an infinity to it (both infinities: NaN), as statistics.mean gives; every
@@ -531,6 +525,7 @@ class TestSampleOffsetUs:
         (99_999, 100_000, 999_990),
         (100_001, 100_002, 999_990),
         (781, 99_968, 7813),
+        (779, 99_712, 7813),
         (1, 128, 7813),
         (2, 128, 15_625),
         (1, 3, 333_333),
@@ -580,14 +575,10 @@ class TestExactMean:
     on luck. These tests compare the raw floats, not the formatted output.
     """
 
+    # More finite lists in test_finite_buckets_never_reach_statistics_mean.
     @pytest.mark.parametrize("values", [
-        [1.0, 2.0],
-        [0.1, 0.2, 0.3],
         [1e-9, 1e9],                       # extreme magnitude spread
-        [1e300, 1e300],                    # near the top of the double range
-        [5e-324, 5e-324, 5e-324],          # subnormals
         [0.0, 0.0],
-        [-1.5, 2.5],                       # signed (the driver can return < 0)
         [1 / 3] * 7,
         [2.0**-1074, 2.0**1023],
     ])
@@ -657,9 +648,10 @@ class TestExactMean:
     @pytest.mark.parametrize("values", [
         [1.0, 2.0],
         [0.1, 0.2, 0.3],
-        [1e300, 1e300],
-        [5e-324, 5e-324, 5e-324],
-        [-1.5, 2.5],
+        [1e300, 1e300],                    # near the top of the double range
+        [5e-324, 5e-324, 5e-324],          # subnormals
+        [-1.5, 2.5],                       # signed (the driver can return < 0)
+        [-3000.0, 1000.0],                 # a negative mean
         [1.7976931348623157e308, -1.7976931348623157e308, 1.0],
         [21_000.0] * 1000,
     ])

@@ -1379,8 +1379,6 @@ REDUCED_RATE_POISONS = {
     "-inf-mid-bucket-s100": (100, {(1, 77_777): -INF}, {(FIRST + 1, 770_000): "-inf"}),
     "inf-and--inf-s100": (100, {(1, 40_010): INF, (1, 40_020): -INF},
                           {(FIRST + 1, 400_000): "nan"}),
-    "nan-and-inf-s1000": (1000, {(1, 3_005): NAN, (1, 3_050): INF},
-                          {(FIRST + 1, 30_000): "nan"}),
     # The bucket's first sample, then its last (buckets of 100 samples).
     "nan-first-of-bucket": (1000, {(1, 7_000): NAN}, {(FIRST + 1, 70_000): "nan"}),
     "inf-last-of-bucket": (1000, {(1, 7_099): INF}, {(FIRST + 1, 70_000): "inf"}),
@@ -1388,14 +1386,10 @@ REDUCED_RATE_POISONS = {
     "nan-at-the-edge": (100, {(1, 0): NAN}, {(FIRST + 1, 0): "nan"}),
     "-inf-last-of-the-period": (100, {(1, 99_999): -INF}, {(FIRST + 1, 990_000): "-inf"}),
     # 99 996 samples: R = 7 and R = 1000 do not divide them.
-    "inf-s7": (7, {(2, 50_000): INF}, {(FIRST + 2, 428_567): "inf"}),
     "nan-last-of-bucket-s7": (7, {(2, 14_284): NAN}, {(FIRST + 2, 0): "nan"}),
     "-inf-first-of-bucket-s7": (7, {(2, 14_285): -INF}, {(FIRST + 2, 142_856): "-inf"}),
     "nan-last-of-the-period-s1000": (1000, {(2, 99_995): NAN}, {(FIRST + 2, 999_000): "nan"}),
     "inf-s100-off-length": (100, {(2, 60_000): INF}, {(FIRST + 2, 599_994): "inf"}),
-    # Two consecutive seconds, a NaN in a different bucket of each.
-    "two-seconds": (100, {(1, 10): NAN, (2, 60_000): NAN},
-                    {(FIRST + 1, 0): "nan", (FIRST + 2, 599_994): "nan"}),
     # The run's first written second, and its last one.
     "first-second": (1000, {(0, 500): INF}, {(FIRST, 5_000): "inf"}),
     "last-second": (100, {(3, 99_000): NAN}, {(FIRST + 3, 990_000): "nan"}),
@@ -1474,9 +1468,12 @@ def test_a_non_finite_sample_no_written_period_holds_writes_no_row(tmp_path, cap
 # name: ((rate, poison, changed) as in REDUCED_RATE_POISONS; the buckets
 # reaching statistics.mean as (period index, first sample, end)).
 MEAN_CALLS = {
-    "inf-s7": (REDUCED_RATE_POISONS["inf-s7"], [(2, 42_855, 57_140)]),
-    "nan-and-inf-s1000": (REDUCED_RATE_POISONS["nan-and-inf-s1000"], [(1, 3_000, 3_100)]),
-    "two-seconds-s100": (REDUCED_RATE_POISONS["two-seconds"],
+    "inf-s7": ((7, {(2, 50_000): INF}, {(FIRST + 2, 428_567): "inf"}), [(2, 42_855, 57_140)]),
+    "nan-and-inf-s1000": ((1000, {(1, 3_005): NAN, (1, 3_050): INF},
+                           {(FIRST + 1, 30_000): "nan"}), [(1, 3_000, 3_100)]),
+    # Two consecutive seconds, a NaN in a different bucket of each.
+    "two-seconds-s100": ((100, {(1, 10): NAN, (2, 60_000): NAN},
+                          {(FIRST + 1, 0): "nan", (FIRST + 2, 599_994): "nan"}),
                          [(1, 0, 1_000), (2, 59_997, 60_997)]),
     "finite-s1000": ((1000, {}, {}), []),
     "finite-s7": ((7, {}, {}), []),

@@ -189,8 +189,8 @@ def test_noptp_reduced_rate_averages_buckets(tmp_path, monkeypatch):
     assert ts == pytest.approx([100.0, 100.0 + 2 * INTERVAL], abs=1e-9)
 
 
-@pytest.mark.parametrize("rate", [1000, 14286])  # D = 100, and D = 7 (a non-divisor)
-def test_noptp_reduced_rate_writes_statistics_mean_rows(tmp_path, monkeypatch, rate):
+@pytest.mark.parametrize(("rate", "decimation"), [(1000, 100), (14286, 7)])
+def test_noptp_reduced_rate_writes_statistics_mean_rows(tmp_path, monkeypatch, rate, decimation):
     # The rows average with exact_mean, statistics.mean's value without its
     # Fraction cost (ADR 0003: the written line may not move). The file must be
     # the one statistics.mean gives, byte for byte, the final partial bucket
@@ -203,7 +203,6 @@ def test_noptp_reduced_rate_writes_statistics_mean_rows(tmp_path, monkeypatch, r
     out = tmp_path / "out.csv"
     data_collector_noptp(str(out), rate, _FakeDevice(), _FakeQueue(items))
 
-    decimation = round(PPK2_SAMPLE_RATE_HZ / rate)
     expected = "".join(
         f"{(first + start * INTERVAL):.6f} ; "
         f"{statistics.mean(raw[start:start + decimation]) / 1000:.4f} \n"
@@ -433,8 +432,9 @@ def test_noptp_the_first_sample_after_the_warm_up_may_be_non_finite(tmp_path, mo
     assert written == f"{_stamp(2)} ; nan \n{_stamp(4)} ; 0.0800 \n"
 
 
-@pytest.mark.parametrize("rate", [1000, 14286])  # D = 100, and D = 7 (a non-divisor)
-def test_noptp_non_finite_rows_are_statistics_means(tmp_path, monkeypatch, rate):
+# At 40 000 rows/s, 2.5 samples a row: round() gives D = 2 (ADR 0008), not 3.
+@pytest.mark.parametrize(("rate", "decimation"), [(1000, 100), (14286, 7), (40_000, 2)])
+def test_noptp_non_finite_rows_are_statistics_means(tmp_path, monkeypatch, rate, decimation):
     # As test_noptp_reduced_rate_writes_statistics_mean_rows, with NaN and
     # infinities in some buckets, the final partial one included (its last
     # sample -inf).
@@ -447,7 +447,6 @@ def test_noptp_non_finite_rows_are_statistics_means(tmp_path, monkeypatch, rate)
     chunks = [raw[i:i + 256] for i in range(0, len(raw), 256)]
     written = _run(tmp_path, rate, chunks)
 
-    decimation = round(PPK2_SAMPLE_RATE_HZ / rate)
     expected = "".join(
         f"{_stamp(start)} ; {statistics.mean(raw[start:start + decimation]) / 1000:.4f} \n"
         for start in range(0, len(raw), decimation)

@@ -159,7 +159,9 @@ class TestOutput:
         path = tmp_path / "out.txt"
         device = RecordDevice(plain_lines=plain)
         data_collector_records(str(path), None, device, Queue(queued(1, 2, 3)))
-        assert path.read_text() == text([*legacy(1), *legacy(2), *legacy(3), *FINAL], terminator)
+        # Bytes: read_text() would turn a "\r\n" into "\n".
+        assert path.read_bytes().decode() == text([*legacy(1), *legacy(2), *legacy(3), *FINAL],
+                                                  terminator)
 
     @pytest.mark.parametrize(("plain", "terminator"), [(False, "\r\n"), (True, "\n")],
                              ids=["legacy", "plain"])
