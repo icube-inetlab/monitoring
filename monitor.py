@@ -541,9 +541,16 @@ def _signal_and_release(pid: int) -> None:
 
 
 def _write_pid_file(pid: int, kind: str) -> None:
-    """Record the PID --stop or --power-off signals, and its process's kind."""
+    """Record the PID --stop or --power-off signals, and its process's kind.
+
+    A partly written file, which would refuse the next run, is removed.
+    """
     with open(PID_FILE, "w") as f:
-        f.write(f"{pid}\n{kind}\n")
+        try:
+            print(pid, kind, sep="\n", file=f, flush=True)
+        except BaseException:
+            _remove_pid_file()
+            raise
 
 
 def _read_pid_file() -> tuple[int, str | None]:
@@ -580,13 +587,11 @@ def power_dut_until_stopped(device: Device, driver: str) -> None:
     for sig in STOP_SIGNALS:
         signal.signal(sig, stop_handler)
 
-    # Own PID (single process, no children): lets --power-off end this mode and
-    # the startup check reject a concurrent acquisition.
-    _write_pid_file(os.getpid(), PID_KIND_POWER_ONLY)
-
-    logger.info("Power-only mode: DUT powered. Press Ctrl-C (or run --power-off) when done.")
-
     try:
+        # Own PID (single process, no children): lets --power-off end this mode
+        # and the startup check reject a concurrent acquisition.
+        _write_pid_file(os.getpid(), PID_KIND_POWER_ONLY)
+        logger.info("Power-only mode: DUT powered. Press Ctrl-C (or run --power-off) when done.")
         while not stop_requested:
             time.sleep(POWER_ONLY_POLL_S)
     finally:
@@ -596,21 +601,17 @@ def power_dut_until_stopped(device: Device, driver: str) -> None:
     logger.info("Power-only mode ended; DUT power is off.")
 
 
-def start_workers(config: Config, device: Device | RecordDevice, q: Queue) -> Workers:
-    """Start the acquisition processes, in the order the acquisition needs.
+def start_workers(config: Config, device: Device | RecordDevice, q: Queue,
+                  write_pid: bool = False) -> Workers:
+    """Start the acquisition processes, which inherit ``device`` through ``fork``.
 
-    The collector (and, in PPS/PTP mode, the timestamp sender) is running before
-    the device starts measuring, which is before the reader takes its first
-    read: the queue must have a consumer before it has a producer. A records
-    driver's run (ADR 0021) has no timestamp sender, and its collector writes
-    the device's own lines. A records device starts before either worker
-    forks: its start may set the unit up for the run (the MCP39F511N's
-    accumulation interval, ADR 0024), which both workers must inherit; the
-    reader, its only producer, still starts last.
+    The queue's consumer, the collector, starts before its producer, the reader.
+    A samples device's start() is called between the two, after any timestamp
+    sender; a records device's before either fork, so that both inherit the unit
+    as its start sets it up for the run (ADR 0024).
 
-    Both workers inherit ``device`` through ``fork``: the reader reads from it
-    and the collector decodes what it read, or, for a records device, takes its
-    lines.
+    ``write_pid`` records the reader in the PID file: --stop signals it, and the
+    startup check refuses a second run because of it.
 
     If a step fails, the processes already started are terminated and joined,
     and the device's measuring is stopped if it had started, before the error
@@ -660,9 +661,12 @@ def start_workers(config: Config, device: Device | RecordDevice, q: Queue) -> Wo
             target=read_until_stopped, args=(config.time, device, q, config.ppsptp, failure_end)
         )
         reader_process.start()
+        started.append(reader_process)
         # The reader holds the only other end, so the pipe ends when the reader does.
         failure_end.close()
         logger.info(f"Reader process started with PID {reader_process.pid}")
+        if write_pid:
+            _write_pid_file(reader_process.pid, PID_KIND_ACQUISITION)
     except BaseException:
         # A started worker left running would block this process's exit:
         # multiprocessing joins its children then. The SIGTERM is repeated
@@ -764,11 +768,7 @@ def run_acquisition(config: Config, device: Device | RecordDevice) -> None:
 
     # Queue for inter-process communication
     q = MP_CONTEXT.Queue()
-    workers = start_workers(config, device, q)
-
-    # Store the reader's process ID in a file: --stop signals it, and the
-    # startup check below refuses a second concurrent run because of it.
-    _write_pid_file(workers.reader.pid, PID_KIND_ACQUISITION)
+    workers = start_workers(config, device, q, write_pid=True)
 
     _wait_for_reader(config, workers)
     try:

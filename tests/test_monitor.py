@@ -10,6 +10,7 @@ with the adapter's Driver and Device.
 """
 
 import dataclasses
+import io
 import logging
 import multiprocessing
 import os
@@ -601,8 +602,16 @@ class TestDriverRouting:
         monitor.main(["--hold", "-v", "3300"])
         assert calls == ["power_on", ("hold", device, "E6F6FC62", True)]
 
-    def test_the_device_starts_between_the_collector_and_the_reader(self, monkeypatch):
+    @pytest.mark.parametrize("options, pid_file", [
+        ({}, []),
+        ({"write_pid": True}, [("pid file", 4242, "acquisition")]),
+    ], ids=["no-pid-file", "pid-file"])
+    def test_the_device_starts_between_the_collector_and_the_reader(self, monkeypatch, options,
+                                                                    pid_file):
+        # The PID file, if asked for, names the reader once it runs.
         calls = []
+        monkeypatch.setattr(monitor, "_write_pid_file",
+                            lambda pid, kind: calls.append(("pid file", pid, kind)))
         device = RecordingDevice(calls)
 
         class Context:
@@ -612,9 +621,9 @@ class TestDriverRouting:
             Pipe = staticmethod(multiprocessing.Pipe)
 
         monkeypatch.setattr(monitor, "MP_CONTEXT", Context())
-        workers = monitor.start_workers(self.CONFIG, device, q=None)
+        workers = monitor.start_workers(self.CONFIG, device, q=None, **options)
         assert calls == [("start", "data_collector_noptp"), "start",
-                         ("start", "read_until_stopped")]
+                         ("start", "read_until_stopped"), *pid_file]
         # Both workers take the Device itself (ADR 0013 S4).
         assert workers.collector.args[2] is device
         assert workers.reader.args[1] is device
@@ -681,8 +690,11 @@ class TestDriverRouting:
     def _start_failing(monkeypatch, config, failing, error, workers, **options):
         """Run start_workers on StartedWorker processes, ``failing`` at its step with ``error``.
 
-        ``failing`` is "device" (its start) or a worker whose fork fails:
-        "timestamps", "collector" or "reader". ``options`` maps a target's
+        ``failing`` is "device" (its start), a worker whose fork fails
+        ("timestamps", "collector" or "reader"), "reader-started" (right after
+        the reader's start, at the parent's next step) or "pid-file" (process.pid
+        cannot be created, or, for an error other than a PermissionError, fails
+        its writing once created). ``options`` maps a target's
         name to the StartedWorker options of its process; each process made is
         put in ``workers`` under that name. Returns the calls made on the
         device and the workers, in order, and the error start_workers raised.
@@ -710,19 +722,67 @@ class TestDriverRouting:
         def unix_time():
             pass
 
+        if failing == "reader-started":
+            def pipe(duplex):
+                receiving, sending = multiprocessing.Pipe(duplex)
+
+                def close():
+                    del sending.close  # the next one closes it
+                    raise error
+
+                sending.close = close
+                return receiving, sending
+
+            Context.Pipe = staticmethod(pipe)
+
+        class FullFile(io.StringIO):
+            def write(self, text):
+                raise error
+
+        def failing_open(path, *args, **kwargs):
+            if isinstance(error, PermissionError):
+                raise error
+            Path(path).touch()
+            return FullFile()
+
+        if failing == "pid-file":
+            monkeypatch.setattr(monitor, "open", failing_open, raising=False)
         monkeypatch.setattr(monitor, "MP_CONTEXT", Context())
         # Absent where gpiozero is (this machine may lack it).
         monkeypatch.setattr(monitor, "unix_time", unix_time, raising=False)
         with pytest.raises(BaseException) as caught:
-            monitor.start_workers(config, Device(calls), q=None)
+            monitor.start_workers(config, Device(calls), None, write_pid=True)
         return calls, caught.value
+
+    @pytest.mark.parametrize("failing,error", [
+        ("collector", OSError(11, "fork failed")),
+        ("device", OSError(5, "write failed")),
+        ("reader-started", KeyboardInterrupt()),
+        ("pid-file", PermissionError(13, "Permission denied")),
+    ], ids=["collector", "device", "reader-started-interrupt", "pid-file-denied"])
+    def test_a_failed_start_leaves_the_process_pid_of_another_run(self, monkeypatch, pid_file,
+                                                                  failing, error):
+        # Started since this one's startup check: without its process.pid,
+        # --stop could not end it, nor the check refuse a third run.
+        pid_file.write_text("4242\nacquisition\n")
+        config = dataclasses.replace(self.CONFIG, ppsptp=True)
+        _, raised = self._start_failing(monkeypatch, config, failing, error, {})
+        assert raised is error
+        assert pid_file.exists(), "the other run's process.pid was removed"
+        assert pid_file.read_text() == "4242\nacquisition\n"
 
     @pytest.mark.parametrize("failing,error", [
         ("device", OSError(5, "write failed")),
         ("device", KeyboardInterrupt()),
         ("reader", OSError(11, "fork failed")),
-    ], ids=["device", "interrupt", "reader"])
-    def test_a_failed_start_ends_workers_that_lost_their_sigterm(self, monkeypatch, failing, error):
+        ("reader-started", KeyboardInterrupt()),
+        ("pid-file", PermissionError(13, "Permission denied")),
+        ("pid-file", OSError(28, "No space left on device")),
+        ("pid-file", KeyboardInterrupt()),
+    ], ids=["device", "interrupt", "reader", "reader-started-interrupt", "pid-file-denied",
+            "pid-file-disk-full", "pid-file-interrupt"])
+    def test_a_failed_start_ends_workers_that_lost_their_sigterm(self, monkeypatch, pid_file,
+                                                                 failing, error):
         # Under --hold, a SIGTERM that reaches a worker still being forked is
         # lost (ADR 0014 A4), and a step can fail that soon after a fork (a
         # device that fails to start). One SIGTERM and an unbounded join left
@@ -732,6 +792,8 @@ class TestDriverRouting:
         config = dataclasses.replace(self.CONFIG, ppsptp=True)
         # Ten lost: a release that gives up after a few tries leaves it running.
         lost = {"unix_time": 1, "data_collector": 10}
+        if failing in ("reader-started", "pid-file"):
+            lost["read_until_stopped"] = 2  # the reader runs too
         calls, raised = self._start_failing(
             monkeypatch, config, failing, error, workers,
             **{name: {"lost": count} for name, count in lost.items()})
@@ -743,8 +805,9 @@ class TestDriverRouting:
             # spins on the exit code, or waits without bound, is no fix.
             assert workers[name].terminates == count + 1, name
             assert workers[name].waits == [monitor.HOLD_POLL_S] * (count + 1), name
+        assert not pid_file.exists()
         device_calls = [call for call in calls if isinstance(call, str)]
-        if failing == "reader":
+        if failing != "device":
             # Measuring had started: it is stopped, once its workers have ended.
             assert device_calls == ["start", "stop"]
             assert calls[-1] == "stop"
@@ -1224,14 +1287,14 @@ class TestOutputEnd:
             "power_on", "start", "power_off", "stop"]
 
 
-# The collector has failed and ended before the run writes process.pid: the
-# run must still remove it.
+# The collector has failed and ended before the run first waits on its workers:
+# the run must still remove its process.pid.
 OUTPUT_ENDED_FIRST = STANDALONE_SETUP + '''\
 start_workers = monitor.start_workers
 
 
-def collector_ended_first(config, device, q):
-    workers = start_workers(config, device, q)
+def collector_ended_first(config, device, q, write_pid=False):
+    workers = start_workers(config, device, q, write_pid=write_pid)
     workers.collector.join()
     return workers
 
@@ -1254,15 +1317,15 @@ class TestOutputEndedFirst:
         assert not (tmp_path / "process.pid").exists()
 
 
-# The stop SIGALRM sent to the reader the moment its fork returns, before
-# process.pid is even written: sooner than --stop or the service can send it.
+# The stop SIGALRM sent to the reader the moment start_workers returns: sooner
+# than --stop or the service can send it.
 STOP_AT_FORK = STANDALONE_SETUP + '''\
 import os, signal
 start_workers = monitor.start_workers
 
 
-def stop_at_fork(config, device, q):
-    workers = start_workers(config, device, q)
+def stop_at_fork(config, device, q, write_pid=False):
+    workers = start_workers(config, device, q, write_pid=write_pid)
     os.kill(workers.reader.pid, signal.SIGALRM)
     return workers
 
@@ -1300,8 +1363,8 @@ start_workers = monitor.start_workers
 collector = []
 
 
-def stopped_collector(config, device, q):
-    workers = start_workers(config, device, q)
+def stopped_collector(config, device, q, write_pid=False):
+    workers = start_workers(config, device, q, write_pid=write_pid)
     os.kill(workers.collector.pid, signal.SIGSTOP)
     collector.append(workers.collector.pid)
     return workers
@@ -1533,6 +1596,95 @@ class TestReaderCrash:
             "power_on", "start", "power_off", "stop"]
         # The 4 s read before, but the 0.5 s warm-up, at 100 rows/s.
         assert len((tmp_path / "a.csv").read_text().splitlines()) == 350
+
+
+# The start fails, as FAIL sets it up, once the reader runs. /dev/full takes the
+# open and refuses the writing (ENOSPC); its link is made once the device
+# starts, after main() has looked for a process.pid.
+START_FAILS = STANDALONE_SETUP + '''\
+import os
+
+
+def denied(path, *args):
+    raise PermissionError(13, "Permission denied", path)
+
+
+def read_only(path, *args):
+    raise OSError(30, "Read-only file system", path)
+
+
+def interrupted(*args):
+    raise KeyboardInterrupt
+
+
+def disk_full(self):
+    self._note("start")
+    os.symlink("/dev/full", monitor.PID_FILE)
+
+
+def disk_full_at_power_on(self):
+    self._note("power_on")
+    os.symlink("/dev/full", monitor.PID_FILE)
+
+
+def interrupted_pipe(duplex, pipe=monitor.MP_CONTEXT.Pipe):
+    ends = pipe(duplex)
+
+    def close():
+        del ends[1].close  # the next one closes it
+        raise KeyboardInterrupt
+
+    ends[1].close = close
+    return ends
+
+
+FAIL
+monitor.main(sys.argv[3:])
+'''
+
+
+class TestStartFailsOnceTheReaderRuns:
+    """process.pid cannot be written, or Ctrl-C comes then: the start ends its workers.
+
+    The reader too: left running, it blocked the run's exit and read forever.
+    """
+
+    @pytest.mark.parametrize("fail, status, error", [
+        ("monitor.open = denied", 1,
+         "PermissionError: [Errno 13] Permission denied: 'process.pid'"),
+        # There, removing a file that does not exist fails too (EROFS, not ENOENT).
+        ("monitor.open = os.remove = read_only", 1,
+         "OSError: [Errno 30] Read-only file system: 'process.pid'"),
+        ("Device.start = disk_full", 1, "OSError: [Errno 28] No space left on device"),
+        ("monitor.open = interrupted", -signal.SIGINT, "KeyboardInterrupt"),
+        ("monitor.MP_CONTEXT.Pipe = interrupted_pipe", -signal.SIGINT, "KeyboardInterrupt"),
+    ], ids=["denied", "read-only", "disk-full", "interrupt", "interrupt-after-the-readers-start"])
+    def test_the_run_ends_with_the_error(self, standalone_run, tmp_path, fail, status, error):
+        proc = standalone_run("--no-pps-ptp", "-f", str(tmp_path / "a.csv"),
+                              script=START_FAILS.replace("FAIL", fail))
+
+        assert proc.wait(timeout=10) == status
+        assert (tmp_path / "stderr.txt").read_text().splitlines()[-1] == error
+        assert not os.path.lexists(tmp_path / "process.pid")
+        assert _running(tmp_path) == []
+        calls = (tmp_path / "calls.txt").read_text().split()
+        assert [call for call in calls if call in ("start", "stop")] == ["start", "stop"]
+
+    @pytest.mark.parametrize("mode", ["--power-only", "--hold"])
+    @pytest.mark.parametrize("fail, error", [
+        ("Device.power_on = disk_full_at_power_on", "OSError: [Errno 28] No space left on device"),
+        ("monitor.open = denied", "PermissionError: [Errno 13] Permission denied: 'process.pid'"),
+    ], ids=["disk-full", "denied"])
+    def test_a_process_holding_the_power_ends_with_the_error_too(self, standalone_run, tmp_path,
+                                                                 mode, fail, error):
+        # And powers the DUT off: nothing would be left to do it.
+        proc = standalone_run(mode, script=START_FAILS.replace("FAIL", fail))
+
+        assert proc.wait(timeout=10) == 1
+        assert (tmp_path / "stderr.txt").read_text().splitlines()[-1] == error
+        assert not os.path.lexists(tmp_path / "process.pid")
+        calls = (tmp_path / "calls.txt").read_text().split()
+        assert [call for call in calls if call != "close"] == ["power_on", "power_off"]
 
 
 def monitor_cli(cwd: Path, *argv: str) -> subprocess.CompletedProcess:
