@@ -566,6 +566,7 @@ while not state["end"]:
                 emit("ended", aborted=False, error=None)
                 threading.Thread(target=close_late, args=(run["sock"],)).start()
             else:
+                run["sock"].sendall(b"1718450000.0")
                 run["sock"].close()
                 emit("ended", aborted=False, error=None)
             run = None

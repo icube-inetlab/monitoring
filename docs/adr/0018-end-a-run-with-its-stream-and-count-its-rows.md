@@ -1,7 +1,7 @@
 # ADR 0018 -- A run ends with its stream; its row count tells a consumer it has every row
 
 Status: Accepted (maintainer, 2026-10-20); implemented 2026-10-20, with the
-amendment below
+amendments below
 
 ## Context
 
@@ -108,6 +108,11 @@ Alternatives:
    following decision 3 sees its run end. This is `fedbc17`'s behavior,
    pinned by `tests/test_service.py::test_a_start_the_hold_refuses_or_fails_returns_it_to_powering`;
    decision 2 did not say it for the refused case.
+2. **Only whole lines are forwarded (2026-12-22).** The broker used to forward
+   the fragment a run cut short leaves, and the next run's first line ran into
+   it for a consumer still connected. It now holds a line back until its
+   newline arrives (up to 64 KiB, longer than any row), and a new run starts
+   without the fragment.
 
 ## Bench validation (2026-10-20)
 

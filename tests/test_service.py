@@ -410,7 +410,12 @@ def test_the_stop_reply_and_status_count_the_runs_rows(tmp_path, source):
 
 
 def test_a_run_inside_a_hold_counts_its_rows(tmp_path):
-    """Each run inside a hold has its own count; the hold's power_off has none (ADR 0018)."""
+    """Each run inside a hold has its own count; the hold's power_off has none (ADR 0018).
+
+    Each ends on a line cut short: no row, and no part of the next run's first one.
+    """
+    row = re.compile(rb"\d{10}\.\d{6} ; 7\.8000\n")
+
     async def scenario():
         service = make_service(tmp_path, FAKE_HOLD, "fake_hold.py")
         await service.start_servers()
@@ -423,13 +428,15 @@ def test_a_run_inside_a_hold_counts_its_rows(tmp_path):
             last_run = None
             for _ in range(2):
                 started = await cmd(cr, cw, {"action": "start", "params": {}})
-                await asyncio.wait_for(reader.readline(), timeout=5)
+                rows = [await asyncio.wait_for(reader.readline(), timeout=5)]
                 # While this run runs, the last run is still the one before it.
                 running = await cmd(cr, cw, {"action": "status"})
                 assert (running["state"], running["last_run"]) == ("running", last_run)
                 stopped = await cmd(cr, cw, {"action": "stop"})
                 assert stopped["stop"] == "graceful"
-                assert len(await read_rows(reader, stopped["rows"] - 1)) == stopped["rows"] - 1
+                rows += await read_rows(reader, stopped["rows"] - 1)
+                assert len(rows) == stopped["rows"]
+                assert [line for line in rows if not row.fullmatch(line)] == []
                 status = await cmd(cr, cw, {"action": "status"})
                 assert status["state"] == "powering"
                 assert status["last_run"] == {"session_id": started["session_id"],
@@ -583,6 +590,15 @@ def test_rows_are_complete_lines_however_the_stream_is_cut(tmp_path, ending):
             # No 41st complete line ever comes: the one cut short never ends.
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(reader.readline(), timeout=0.3)
+
+            # Nor does it run into the next run's first row, on the same connection.
+            following = tmp_path / "following_monitor.py"
+            following.write_text(FAKE_MONITOR)
+            service.monitor_cmd = [sys.executable, str(following)]
+            assert (await cmd(cr, cw, {"action": "start", "params": {}}))["status"] == "ok"
+            assert await read_rows(reader, 5) == expected[:5]
+            assert await cmd(cr, cw, {"action": "stop"}) == {"status": "ok", "stop": "graceful",
+                                                              "rows": 5}
             for w in (writer, cw):
                 w.close()
         finally:

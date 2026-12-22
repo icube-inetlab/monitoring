@@ -79,7 +79,10 @@ class TestDeliveryLagParsing:
 
     def test_chunk_without_a_newline_keeps_the_fragment(self):
         broker = DataBroker()
+        consumer = _Writer()
+        broker.add_consumer(consumer)
         broker.handle_chunk(b"17184")
+        assert consumer.written == []  # no line has ended yet
         assert broker.last_payload_time is None
         assert broker._ingest_tail == b"17184"
 
@@ -188,12 +191,19 @@ class TestRowCount:
         assert broker.rows == 0
 
     def test_a_new_run_counts_only_its_own_lines(self):
+        """The line the first run was cut short in reaches no consumer: it would
+        run into the next run's first row on one that stays connected."""
         broker = DataBroker()
-        # The first run ends on a line cut short.
+        consumer = _Writer()
+        broker.add_consumer(consumer)
         broker.handle_chunk(b"1.0 ; 1.0\n2.0 ; 2.0\n3.0 ; 3.")
+        assert broker.rows == 2
+        assert b"".join(consumer.written) == b"1.0 ; 1.0\n2.0 ; 2.0\n"
         broker.reset()
+        consumer.written.clear()
         broker.handle_chunk(b"4.0 ; 4.0\n5.0 ; 5.0\n6.0 ; 6.0\n")
         assert broker.rows == 3
+        assert b"".join(consumer.written) == b"4.0 ; 4.0\n5.0 ; 5.0\n6.0 ; 6.0\n"
 
     def test_an_empty_read_adds_no_row(self):
         broker = DataBroker()
@@ -213,29 +223,35 @@ class TestRowCount:
         assert broker.rows == 5
 
     def test_every_split_of_the_stream_counts_each_line_once(self):
-        """However the ingest reads cut the stream, a row counts once, when its newline arrives."""
+        """However the ingest reads cut the stream, a row counts, and reaches the
+        consumers, once, when its newline arrives; no part of it does before."""
         stream = b"".join(b"1718450000.%06d ; 7.8000\n" % i for i in range(4))
         line = 27  # bytes per line, its newline included
         assert len(stream) == 4 * line
         for cut in range(len(stream) + 1):
             broker = DataBroker()
+            consumer = _Writer()
+            broker.add_consumer(consumer)
             broker.handle_chunk(stream[:cut])
             assert broker.rows == cut // line, f"cut at byte {cut}"
+            assert b"".join(consumer.written) == stream[:cut // line * line], f"cut at byte {cut}"
             broker.handle_chunk(stream[cut:])
             assert broker.rows == 4, f"cut at byte {cut}"
+            assert b"".join(consumer.written) == stream, f"cut at byte {cut}"
 
     def test_a_stream_read_one_byte_at_a_time_counts_what_the_consumer_received(self):
-        stream = b"".join(b"1718450000.%06d ; 7.8000\n" % i for i in range(3)) + b"1718450000.0"
+        lines = [b"1718450000.%06d ; 7.8000\n" % i for i in range(3)]
+        stream = b"".join(lines) + b"1718450000.0"
         broker = DataBroker()
         consumer = _Writer()
         broker.add_consumer(consumer)
         for i in range(len(stream)):
             broker.handle_chunk(stream[i:i + 1])
         assert broker.rows == 3
-        assert b"".join(consumer.written) == stream
+        assert consumer.written == lines  # each whole, and not its unfinished fourth
 
     def test_a_line_longer_than_the_fragment_cap_counts_once_complete(self):
-        # The cap bounds the lag tracking's fragment; it must not lose the row.
+        # The cap bounds the fragment kept; it must not lose the row.
         broker = DataBroker()
         broker.handle_chunk(b"x" * (INGEST_TAIL_MAX_BYTES + 1))
         assert broker.rows == 0
@@ -450,14 +466,20 @@ class TestRichLineAcrossReads:
         stream = head + _event(second)
         for cut in range(len(stream) + 1):
             broker = DataBroker()
+            consumer = _Writer()
+            broker.add_consumer(consumer)
             broker.handle_chunk(stream[:cut])
+            received = b"".join(consumer.written)
             if cut < len(head):
                 assert broker.last_payload_time is None, f"cut at byte {cut}"
+                assert received == b"", f"cut at byte {cut}"
             elif cut < len(stream):
                 assert broker.last_payload_time == float(first), f"cut at byte {cut}"
+                assert received == head, f"cut at byte {cut}"
             else:
                 assert broker.last_payload_time == float(second), f"cut at byte {cut}"
             broker.handle_chunk(stream[cut:])
+            assert b"".join(consumer.written) == stream, f"cut at byte {cut}"
             assert broker.last_payload_time == float(second), f"cut at byte {cut}"
             assert broker.rows == 2, f"cut at byte {cut}"
 
@@ -476,6 +498,7 @@ class TestRichLineAcrossReads:
             broker.handle_chunk(chunk)
             assert broker.last_payload_time == float(first), f"read {i}"
             assert broker.rows == 1, f"read {i}"
+            assert b"".join(consumer.written) == head, f"read {i}"
         broker.handle_chunk(reads[-1])
         assert broker.last_payload_time == float(second)
         assert broker.rows == 2
@@ -518,28 +541,37 @@ class TestIngestTailCap:
     @pytest.mark.parametrize("count", [1, 3], ids=["one-read", "three-reads"])
     def test_a_fragment_of_65536_bytes_is_kept_and_joined_with_its_end(self, count):
         broker, earlier, _ = _after_a_legacy_line()
+        consumer = _Writer()
+        broker.add_consumer(consumer)
         t = _t(-2)
         fragment = _fragment(t, TAIL_CAP)
         assert len(fragment) == 65_536
         for chunk in _reads(fragment, count):
             broker.handle_chunk(chunk)
         assert broker.last_payload_time == float(earlier)
+        assert consumer.written == []
         broker.handle_chunk(b'"}\n')
         assert broker.last_payload_time == float(t)
         assert broker.rows == 2
+        assert b"".join(consumer.written) == fragment + b'"}\n'
 
     @pytest.mark.parametrize("count", [1, 3], ids=["one-read", "three-reads"])
-    def test_a_fragment_of_65537_bytes_is_dropped(self, count):
+    def test_a_fragment_of_65537_bytes_is_passed_on_as_it_is(self, count):
+        """Not a row of ours: not kept for its end, nor lost."""
         broker, earlier, recorded_at = _after_a_legacy_line()
+        consumer = _Writer()
+        broker.add_consumer(consumer)
         fragment = _fragment(_t(-2), TAIL_CAP + 1)
         assert len(fragment) == 65_537
         for chunk in _reads(fragment, count):
             broker.handle_chunk(chunk)
+        assert b"".join(consumer.written) == fragment
         broker.handle_chunk(b'"}\n')
+        assert b"".join(consumer.written) == fragment + b'"}\n'
         # Only the end was left to parse, which carries no time.
         assert broker.last_payload_time == float(earlier)
         assert broker.last_payload_at == recorded_at
-        # The cap bounds the lag tracking only: the line is still a row.
+        # The cap bounds what is kept only: the line is still a row.
         assert broker.rows == 2
 
 

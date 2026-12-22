@@ -347,8 +347,9 @@ are legacy lines of the same shape or rich records (below).
 
 ## Data endpoint format
 
-One line per measurement, `\n`-terminated. A PPK2 or PicoScope run, and an MV2
-run in `legacy` format, write:
+One line per measurement, `\n`-terminated; a line that a run cut short leaves
+unfinished is not sent. A PPK2 or PicoScope run, and an MV2 run in `legacy`
+format, write:
 
 ```
 <unix timestamp> ; <current in mA>

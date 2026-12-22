@@ -3,8 +3,8 @@
 The acquisition subprocess connects to the service's ingest endpoint and streams
 text lines: legacy measurement lines (``"<t> ; <mA>"``), or a records driver's
 rich NDJSON records (ADR 0021), each a JSON object whose first key is ``"t"``.
-The broker forwards every byte to each connected data consumer and, on the way
-past, tracks how far behind the newest line is. Its row count is a count of
+The broker forwards every complete line to each connected data consumer and, on
+the way past, tracks how far behind the newest is. Its row count is a count of
 lines, whatever they carry: a rich run's ``run``, ``event`` and ``summary``
 records included (ADR 0018, as amended by ADR 0021).
 
@@ -47,15 +47,7 @@ class DataBroker:
         self._ingest: set[asyncio.StreamWriter] = set()
         self.ingest_ended = asyncio.Event()
         self.ingest_ended.set()
-        # Payload timestamp of the newest complete line forwarded, when it was
-        # forwarded, and the trailing fragment that is not yet a whole line.
-        self.last_payload_time: float | None = None
-        self.last_payload_at: float | None = None
-        self._ingest_tail = b""
-        # Complete lines forwarded since the run started: the count a consumer
-        # reads up to, to know it has every row (ADR 0018); a rich run's
-        # records of every kind count (ADR 0021).
-        self.rows = 0
+        self.reset()
 
     @property
     def consumer_count(self) -> int:
@@ -67,9 +59,14 @@ class DataBroker:
         Called when a session starts, so the lag of the run that just ended is
         never reported against the new one.
         """
-        self.last_payload_time = None
-        self.last_payload_at = None
+        # Payload timestamp of the newest complete line forwarded, when it was
+        # forwarded, and the trailing fragment that is not yet a whole line.
+        self.last_payload_time: float | None = None
+        self.last_payload_at: float | None = None
         self._ingest_tail = b""
+        # Complete lines forwarded since the run started: the count a consumer
+        # reads up to, to know it has every row (ADR 0018); a rich run's
+        # records of every kind count (ADR 0021).
         self.rows = 0
 
     def add_consumer(self, writer: asyncio.StreamWriter) -> None:
@@ -105,10 +102,23 @@ class DataBroker:
         self.ingest_ended.set()
 
     def handle_chunk(self, chunk: bytes) -> None:
-        """Forward one ingest read and record what it delivered."""
-        self._broadcast(chunk)
-        self.rows += chunk.count(b"\n")
-        self._note_delivery(chunk)
+        """Forward the lines one ingest read completes and record what they delivered.
+
+        The fragment after them waits for its end: forwarded at once, the one a
+        run cut short leaves would run into the next run's first line.
+        """
+        data = self._ingest_tail + chunk
+        end = data.rfind(b"\n") + 1
+        lines, self._ingest_tail = data[:end], data[end:]
+        if lines:
+            self._broadcast(lines)
+            self.rows += lines.count(b"\n")
+            self._note_delivery(lines)
+        if len(self._ingest_tail) > INGEST_TAIL_MAX_BYTES:
+            # Not a row: a peer sending a stream without newlines must not grow
+            # this without limit.
+            self._broadcast(self._ingest_tail)
+            self._ingest_tail = b""
 
     def _broadcast(self, data: bytes) -> None:
         for consumer in list(self._consumers):
@@ -121,7 +131,7 @@ class DataBroker:
                 logger.info("dropping a consumer that could not be written to: %s", e)
                 self._consumers.discard(consumer)
 
-    def _note_delivery(self, chunk: bytes) -> None:
+    def _note_delivery(self, lines: bytes) -> None:
         """Record the payload timestamp of the newest complete line forwarded.
 
         Lets ``status`` report how far behind the acquisition is running. The
@@ -130,23 +140,11 @@ class DataBroker:
         and the collector; measuring it here needs nothing from the acquisition
         subprocess, which the service has no channel to.
 
-        Only the last complete line of the chunk is parsed, so the cost does not
-        grow with the payload. The trailing fragment is carried over so a line
-        split across two reads is never parsed truncated.
+        Only the last of ``lines`` is parsed, so the cost does not grow with
+        the payload.
         """
-        data = self._ingest_tail + chunk if self._ingest_tail else chunk
-        end = data.rfind(b"\n")
-        if end == -1:
-            # No complete line yet. Bound the fragment: a peer sending a stream
-            # without newlines must not grow this without limit.
-            self._ingest_tail = data if len(data) <= INGEST_TAIL_MAX_BYTES else b""
-            return
-        # `data` starts on a line boundary, so both slices below are whole lines.
-        start = data.rfind(b"\n", 0, end)
-        line = data[start + 1:end]
-        self._ingest_tail = data[end + 1:]
-
-        payload_time = _payload_time(line)
+        start = lines.rfind(b"\n", 0, -1) + 1
+        payload_time = _payload_time(lines[start:-1])
         if payload_time is None:
             return
         now = time.time()
