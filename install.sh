@@ -554,10 +554,9 @@ check_archive_tree() {
 
 # Install the code from ARCHIVE in place of a clone (ADR 0016). An earlier
 # install's code is replaced; its environment (.venv, its CPython in .python)
-# and helpers (bin/: uv, testptp) stay. A subshell, whose exit removes the
-# unpacked copy.
-install_from_archive() (
-    local tmp
+# and helpers (bin/: uv, testptp) stay. Not in a subshell: one would outlive an
+# installer killed alone. The unpacked copy goes with the installer's exit.
+install_from_archive() {
     case "${INSTALL_DIR}" in
         ""|/)
             echo "[ERROR] Refusing to install into '${INSTALL_DIR}'." >&2
@@ -567,15 +566,15 @@ install_from_archive() (
         echo "[ERROR] ${INSTALL_DIR} is a git checkout: update it with git, or remove it to install from an archive." >&2
         exit 1
     fi
-    tmp="$(mktemp -d)"
-    trap 'rm -rf -- "${tmp}"' EXIT
-    unpack_archive "${tmp}"
+    ARCHIVE_TMP="$(mktemp -d)"
+    trap 'rm -rf -- "${ARCHIVE_TMP}"' EXIT
+    unpack_archive "${ARCHIVE_TMP}"
     check_archive_tree "${ARCHIVE_ROOT}"
     echo "[INFO] Installing ${ARCHIVE} into ${INSTALL_DIR}..."
     mkdir -p "${INSTALL_DIR}"
     find "${INSTALL_DIR}" -mindepth 1 -maxdepth 1 ! -name .venv ! -name .python ! -name bin -exec rm -rf {} +
     cp -a "${ARCHIVE_ROOT}/." "${INSTALL_DIR}/"
-)
+}
 
 board_model() {
     # stderr silenced first: a failed input redirection reports before it.

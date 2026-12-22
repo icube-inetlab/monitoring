@@ -2566,6 +2566,52 @@ class TestArchive:
         assert _commands(out) == []
         assert list(tmpdir.iterdir()) == []
 
+    def test_an_installer_killed_alone_changes_nothing_more(self, tmp_path):
+        # Its process, not its group, while tar unpacks: tar goes on, then the
+        # archive is whole. Nothing of the run may go on to the install tree.
+        _tree(tmp_path / "source" / "monitoring")
+        archive = _pack(tmp_path / "source", tmp_path / "m.tar.gz")
+        opt, stubs, tmpdir = (tmp_path / name for name in ("opt", "stubs", "tmpdir"))
+        for directory in (opt, stubs, tmpdir):
+            directory.mkdir()
+        (opt / "monitor.py").write_text("# an earlier version's\n")
+        (opt / "stale.py").write_text("an earlier version's\n")
+        before = _files_of(opt)
+        unpacking, release = tmp_path / "unpacking", tmp_path / "release"
+        (stubs / "tar").write_text(
+            f"#!/bin/sh\ntouch {shlex.quote(str(unpacking))}\n"
+            f"while [ ! -e {shlex.quote(str(release))} ]; do sleep 0.05; done\n"
+            f'exec {shlex.quote(shutil.which("tar"))} "$@"\n')
+        (stubs / "tar").chmod(0o755)
+        proc = subprocess.Popen(
+            ["bash", "-c", _script(f"INSTALL_DIR={opt}; main --archive {archive}")],
+            env={"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "INSTALL_SERVICES": "0",
+                 "TMPDIR": str(tmpdir)},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            start_new_session=True, preexec_fn=terminal_signals)
+        try:
+            deadline = time.monotonic() + 30
+            while not unpacking.exists():
+                assert proc.poll() is None and time.monotonic() < deadline, "never unpacked"
+                time.sleep(0.05)
+            os.kill(proc.pid, signal.SIGTERM)
+            # Dead at once, or once its tar ends.
+            deadline = time.monotonic() + 1
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            release.touch()
+            # The end of its output: no process of the run holds it any more.
+            out, _ = proc.communicate(timeout=30)
+        finally:
+            release.touch()
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        assert _files_of(opt) == before
+        assert list(tmpdir.iterdir()) == []
+        assert proc.returncode != 0
+        assert _commands(out) == []
+
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["normal", "caller-disables-errexit"])
 def test_failed_testptp_build_stops_before_dependent_units(tmp_path, guarded):
