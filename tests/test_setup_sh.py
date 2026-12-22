@@ -8552,7 +8552,7 @@ sys.exit(subprocess.run(["/usr/bin/" + name, *args], timeout=5).returncode)
                        "SUDO_GID": str(os.getegid())}
         command = "\n".join([f"source {shlex.quote(str(host.setup_sh))}",
                               "is_root() { return 0; }",
-                              f"save_mv2_template {shlex.quote(str(destination))}"])
+                              f"save_template adecwatts {shlex.quote(str(destination))}"])
         result = subprocess.run(["bash", "-c", command], cwd=host.root, env=environment,
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
         calls = [json.loads(line) for line in events.read_text().splitlines()]
@@ -11918,25 +11918,76 @@ class TestEnvReadAsCompose:
 
 def env_reading(tmp_path: Path, body: bytes, keys: tuple[str, ...], locale: str | None = None
                 ) -> tuple[str, dict[str, bytes]]:
-    """setup.sh's reading of a .env holding ``body`` (env_file_text): the refusal
-    (env_file_refusal, "" for none) and each of ``keys``' raw value (env_file_value),
-    byte for byte; under ``locale`` (LC_ALL) when given."""
+    """setup.sh's reading of a .env holding ``body`` (deployment_env): the refusal ("" for
+    none) and each of ``keys``' raw value, byte for byte; under ``locale`` (LC_ALL)
+    when given."""
     path = tmp_path / "read.env"
     path.write_bytes(body)
-    script = "\n".join([f"source {shlex.quote(str(SETUP_SH))}",
-                        'text="$(env_file_text "$1")" || exit 9', "shift",
-                        'env_file_refusal "$text"', "printf '\\0'",
-                        'for key in "$@"; do env_file_value "$key" "$text"; printf "\\0"; done'])
+    script = f'source {shlex.quote(str(SETUP_SH))}\ndeployment_env "$@"'
     environment = {"PATH": os.environ["PATH"], **({"LC_ALL": locale} if locale else {})}
     result = subprocess.run(["bash", "-c", script, "read", str(path), *keys], env=environment,
                             capture_output=True, check=False, timeout=TIMEOUT)
     assert (result.returncode, result.stderr) == (0, b""), result.stderr
     refusal, *values, rest = result.stdout.split(b"\0")
     assert rest == b"" and len(values) == len(keys), result.stdout
-    # Each printed with one newline after it.
-    assert refusal in (b"",) or refusal.endswith(b"\n"), refusal
-    assert all(value.endswith(b"\n") for value in values), values
-    return refusal.decode().removesuffix("\n"), {key: value[:-1] for key, value in zip(keys, values)}
+    return refusal.decode(), dict(zip(keys, values))
+
+
+# The shell's state a snapshot compares: its options, traps and variables, but
+# those bash changes by itself.
+SHELL_STATE = """snapshot() {
+    { set +o; shopt; trap -p; declare -p; } > "$1"
+}"""
+BASH_S_OWN = re.compile(r"declare -\S+ (_|BASH_\w+|BASHPID|EPOCH\w+|FUNCNAME|LINENO|PIPESTATUS|"
+                        r"RANDOM|SECONDS|SRANDOM)\b")
+
+
+class TestDeploymentEnv:
+    """deployment_env sources install-docker.sh, which sets shell options, an EXIT trap and
+    globals named as the wizard's own: none of it reaches the wizard."""
+
+    @staticmethod
+    def _states(tmp_path: Path, statement: str) -> tuple[list[str], list[str], bytes, str]:
+        """The wizard's state before and after ``statement``, what it printed, and what
+        the wizard printed at its end."""
+        (tmp_path / "read.env").write_text("COMPOSE_PROJECT_NAME=recorded\n")
+        before, after, out = (tmp_path / name for name in ("before", "after", "out"))
+        result = source("\n".join([
+            SHELL_STATE, "set +e; shopt -s nocasematch; trap 'echo the wizard ends' EXIT",
+            "DRIVERS=picoscope; PROJECT_NAME=typed; PTP_STACK=none; ARCHIVE=/srv/m.tar.gz",
+            f"DOCKER_DIR={shlex.quote(str(tmp_path))}",
+            f"snapshot {shlex.quote(str(before))}",
+            f"{statement} > {shlex.quote(str(out))}",
+            f"snapshot {shlex.quote(str(after))}"]))
+        assert (result.returncode, result.stderr) == (0, "")
+        states = [[line for line in path.read_text().splitlines() if not BASH_S_OWN.match(line)]
+                  for path in (before, after)]
+        return *states, out.read_bytes(), result.stdout
+
+    def test_a_read_leaves_the_wizard_as_it_was(self, tmp_path):
+        before, after, out, end = self._states(
+            tmp_path, 'deployment_env "${DOCKER_DIR}/read.env" COMPOSE_PROJECT_NAME ABSENT')
+        assert after == before
+        assert out == b"\0recorded\0\0"
+        assert end == "the wizard ends\n"
+
+    def test_the_snapshot_sees_what_install_docker_sh_sets(self, tmp_path):
+        # The control: sourced in the wizard's own shell, it changes all three.
+        before, after, _, end = self._states(tmp_path, '. "${SCRIPT_DIR}/install-docker.sh"')
+        changed = set(after) - set(before)
+        assert "set -o errexit" in changed
+        assert [line.split() for line in changed if line.startswith("nocasematch")] == [
+            ["nocasematch", "off"]]
+        assert [line for line in changed if line.startswith("declare -- DEPLOY_DIR=")]
+        assert [line for line in changed if line.startswith("trap -- ")] and end == ""
+
+    @pytest.mark.parametrize("kind", ["missing", "directory"])
+    def test_a_file_it_cannot_read_gives_nothing(self, tmp_path, kind):
+        path = tmp_path / "read.env"
+        if kind == "directory":
+            path.mkdir()
+        result = source(f"deployment_env {shlex.quote(str(path))} COMPOSE_PROJECT_NAME")
+        assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
 
 
 NBSP, IDEO_SPACE, NEL, BOM = chr(0xA0), chr(0x3000), chr(0x85), chr(0xFEFF)
@@ -11944,15 +11995,16 @@ INSTALLER_KEYS = ("MONITORING_PTP_STACK", "MONITORING_CONTAINER", "COMPOSE_PROJE
 
 
 class TestEnvStatementsAsCompose:
-    """ADR 0019 amendment 5, C8 (rules 1, 2, 4, 5): setup.sh's .env reader, sourced
-    (env_file_text, env_file_value, env_file_refusal), splits the file into
-    statements as Compose v5.8.1 does (each case checked with ``docker compose
-    config`` on the dev PC): a quoted value owns its lines to its closing quote,
-    the raw value kept from quote to quote; an unquoted value is the rest of its
-    line, the white space ending it dropped but a CR; names compared after Compose's
-    trimming; the first statement Compose refuses, else the first '$' it would
-    replace in a key install-docker.sh reads, named with its line. Byte-wise in
-    the C, C.UTF-8 and fr_FR.UTF-8 locales."""
+    """ADR 0019 amendment 5, C8 (rules 1, 2, 4, 5): setup.sh's reading of a .env
+    (deployment_env, sourced) splits the file into statements as Compose v5.8.1
+    does (each case checked with ``docker compose config`` on the dev PC): a quoted
+    value owns its lines to its closing quote, the raw value kept from quote to
+    quote; an unquoted value is the rest of its line, the white space ending it
+    dropped but a CR; names compared after Compose's trimming; the first statement
+    Compose refuses, else the first '$' it would replace in a key install-docker.sh
+    reads, named with its line. Byte-wise in the C, C.UTF-8 and fr_FR.UTF-8
+    locales. The refusals not here are test_install_docker_sh.py's TestEnvGrammar's:
+    the reader is install-docker.sh's own."""
 
     # (the .env's text, {key: its raw value}, the refusal "<line>: <reason>" or "")
     CASES = {
@@ -12032,21 +12084,9 @@ class TestEnvStatementsAsCompose:
         "unterminated-at-eof": ('A=1\nB="x\n', {}, f"2: {UNTERMINATED}"),
         "unterminated-mid-file": ("A=1\nB='x\nC=2\n", {}, f"2: {UNTERMINATED}"),
         "unterminated-mixed-quotes": ("A=1\nB=\"x'\n", {}, f"2: {UNTERMINATED}"),
-        "unterminated-escaped-close": ('A="x\\"\n', {}, f"1: {UNTERMINATED}"),
-        "dollar-in-a-name": ("A=1\n$A=1\n", {}, f"2: {INVALID_NAME}"),
         "backslash-in-a-name": ("A\\=1\n", {}, f"1: {INVALID_NAME}"),
         "slash-in-a-name": ("A=1\n\nA/B=1\n", {}, f"3: {INVALID_NAME}"),
-        "hash-in-a-name": ("A#B=1\n", {}, f"1: {INVALID_NAME}"),
-        "quote-in-a-name": ("A\"B=1\n", {}, f"1: {INVALID_NAME}"),
-        "space-in-a-name": ("A B=1\n", {}, f"1: {INVALID_NAME}"),
-        "em-space-in-a-name": (f"A{EM_SPACE}B=1\n", {}, f"1: {INVALID_NAME}"),
-        "em-space-before-the-separator": (f"A{EM_SPACE}=1\n", {}, f"1: {INVALID_NAME}"),
-        "ideographic-space-in-a-name": (f"A{IDEO_SPACE}B=1\n", {}, f"1: {INVALID_NAME}"),
-        "bom-on-a-later-line": (f"A=1\n{BOM}B=2\n", {}, f"2: {INVALID_NAME}"),
         "nul-in-a-name": ("A\x00=1\n", {}, f"1: {INVALID_NAME}"),
-        "empty-name": ("A=1\n=1\n", {}, f"2: {INVALID_NAME}"),
-        "export-empty-name": ("export =1\n", {}, f"1: {INVALID_NAME}"),
-        "bare-export": ("export\nA=1\n", {}, f"1: {INVALID_NAME}"),
         "bare-export-blanks-after": ("A=1\nexport \t\nB=2\n", {}, f"2: {INVALID_NAME}"),
         "bare-export-space-then-vt": ("export \v\nA=1\n", {}, f"1: {INVALID_NAME}"),
         # export then a VT, U+0085 or U+00A0 alone: the bare name export
@@ -12056,7 +12096,6 @@ class TestEnvStatementsAsCompose:
         "export-nbsp-alone-a-bare-name": (f"export{NBSP}{NBSP}\v\nA=1\n",
                                           {"A": "1", "export": ""}, ""),
         "bare-name-with-a-space": ("A=1\nhello world\n", {}, f"2: {INVALID_NAME}"),
-        "words-after-quote": ('A="x" junk words\n', {}, f"1: {INVALID_NAME}"),
         # The line counts the quoted value's lines (Compose names line 3, 2, 3).
         "invalid-name-after-quoted-lines": ("NOTE='a\nb'\nA B=1\n", {}, f"3: {INVALID_NAME}"),
         "words-after-a-closing-quote-line": ('A="x\ny" junk words\n', {}, f"2: {INVALID_NAME}"),

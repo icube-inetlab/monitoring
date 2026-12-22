@@ -286,196 +286,21 @@ probe_ptp_state() {
     done
 }
 
-# Compose's blanks (the isSpace of its dotenv parser), one character as an
-# extended regular expression over UTF-8 bytes: inside and around a name,
-# after its separator.
-ENV_BLANK=$'( |\t|\v|\f|\r|\xc2\x85|\xc2\xa0)'
-# The rest of Unicode's white space (Go's unicode.IsSpace), likewise: with the
-# blanks, it opens a statement and ends an unquoted value.
-ENV_SPACE=$'(\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80)'
-# The blanks but the CR, which a raw unquoted value keeps at its end.
-ENV_TRAIL=$'( |\t|\v|\f|\xc2\x85|\xc2\xa0)'
-# The rest of a quoted value up to its closing quote, a backslash keeping
-# the character after it.
-ENV_DQ_END=$'^([^\\\\"]|\\\\.)*"'
-ENV_SQ_END=$'^([^\\\\\']|\\\\.)*\''
-# The values install-docker.sh reads from the .env of the deployment in place.
-ENV_READ_KEYS=(MONITORING_PTP_STACK MONITORING_CONTAINER COMPOSE_PROJECT_NAME)
-
-# Strip from ENV_STR the run of the expression $2 (one character) that starts
-# it ($1 = start) or ends it ($1 = end).
-env_strip() {
-    local re
-    if [ "$1" = "start" ]; then
-        re="^($2)+"
-        if [[ "${ENV_STR}" =~ ${re} ]]; then
-            ENV_STR="${ENV_STR:${#BASH_REMATCH[0]}}"
-        fi
-    else
-        re="($2)+\$"
-        if [[ "${ENV_STR}" =~ ${re} ]]; then
-            ENV_STR="${ENV_STR:0:$(( ${#ENV_STR} - ${#BASH_REMATCH[0]} ))}"
-        fi
-    fi
-}
-
-# Whether Compose v5.8.1 accepts a name part ($1: a statement's text up to its
-# separator, export and the blanks after it dropped): letters, digits, '_',
-# '.', '-', '[', ']' and blanks, neither empty nor holding a space once the
-# blanks ending it are dropped. A non-ASCII character other than white space
-# and the BOM is taken as a letter. Byte-wise (env_scan's locale).
-env_name_ok() {
-    local part="$1" re="${ENV_SPACE}|"$'\xef\xbb\xbf'
-    if [[ "${part}" =~ ${re} ]]; then
-        return 1
-    fi
-    ENV_STR="${part}"
-    env_strip end "${ENV_BLANK}"
-    if [ -z "${ENV_STR}" ] || [[ "${ENV_STR}" =~ " " ]]; then
-        return 1
-    fi
-    part="${part//[$' \t\v\f\r']/}"
-    part="${part//$'\xc2\x85'/}"
-    part="${part//$'\xc2\xa0'/}"
-    part="${part//[$'\x80'-$'\xff']/}"
-    re='[^]A-Za-z0-9_.[-]'
-    ! [[ "${part}" =~ ${re} ]]
-}
-
-# An environment file's text ($1, env_file_text's) as Compose v5.8.1 reads it,
-# into ENV_KEYS, ENV_VALUES and ENV_LINES (each assignment in order, the last
-# one of a name winning: its name, raw value and line) and ENV_REFUSAL
-# ("<line>: <reason>" for the first statement Compose refuses, else for the
-# first '$' Compose would replace in a value install-docker.sh reads; else
-# empty). Byte-wise, in every locale.
-# A statement opens after white space (blank lines included), at a line's
-# start or after a closing quote; # there opens a comment to the end of the
-# line. "export" and blanks may precede the name, which ends at the first
-# '=' or ':' (none: a bare name, which assigns nothing from the file). A value
-# opening with a quote, after the separator's blanks, runs to its closing
-# quote, across lines, a backslash keeping the character after it; any other
-# is the rest of its line without the white space ending it (a CR kept). The
-# values stay raw: a quoted one keeps its quotes, an unquoted one a CR or a
-# comment after it.
-env_scan() {
-    local LC_ALL=C
-    local text="$1" line name key rest raw re value
-    local -a lines
-    local i=0 n k at first=""
-    [ "${text:0:3}" != $'\xef\xbb\xbf' ] || text="${text:3}"
-    ENV_KEYS=()
-    ENV_VALUES=()
-    ENV_LINES=()
-    ENV_REFUSAL=""
-    mapfile -t lines < <(printf '%s\n' "${text}")
-    n="${#lines[@]}"
-    while [ "${i}" -lt "${n}" ] && [ -z "${ENV_REFUSAL}" ]; do
-        line="${lines[i]}"
-        i=$((i + 1))
-        while true; do
-            ENV_STR="${line}"
-            env_strip start "${ENV_BLANK}|${ENV_SPACE}"
-            line="${ENV_STR}"
-            case "${line}" in
-                ""|"#"*) break ;;
-                export|export[$' \t\f\r']*)
-                    ENV_STR="${line:6}"
-                    env_strip start "${ENV_BLANK}"
-                    line="${ENV_STR}" ;;
-            esac
-            [[ "${line}" =~ ^[^=:]* ]]
-            name="${BASH_REMATCH[0]}"
-            if ! env_name_ok "${name}"; then
-                ENV_REFUSAL="${i}: an invalid name, which Compose refuses"
-                break
-            fi
-            # A bare name takes its value from the environment, not the file.
-            [ "${name}" != "${line}" ] || break
-            ENV_STR="${name}"
-            env_strip end "${ENV_BLANK}"
-            key="${ENV_STR}"
-            ENV_STR="${line:$(( ${#name} + 1 ))}"
-            env_strip start "${ENV_BLANK}"
-            rest="${ENV_STR}"
-            at="${i}"
-            case "${rest}" in
-                \"*|\'*)
-                    raw="${rest:0:1}"
-                    re="${ENV_SQ_END}"
-                    [ "${raw}" = "'" ] || re="${ENV_DQ_END}"
-                    rest="${rest:1}"
-                    while ! [[ "${rest}" =~ ${re} ]]; do
-                        if [ "${i}" -ge "${n}" ]; then
-                            ENV_REFUSAL="${at}: an unterminated quoted value, which Compose refuses"
-                            break 3
-                        fi
-                        raw+="${rest}"$'\n'
-                        rest="${lines[i]}"
-                        i=$((i + 1))
-                    done
-                    raw+="${BASH_REMATCH[0]}"
-                    line="${rest:${#BASH_REMATCH[0]}}" ;;
-                *)
-                    ENV_STR="${rest}"
-                    env_strip end "${ENV_TRAIL}|${ENV_SPACE}"
-                    raw="${ENV_STR}"
-                    line="" ;;
-            esac
-            ENV_KEYS+=("${key}")
-            ENV_VALUES+=("${raw}")
-            ENV_LINES+=("${at}")
-        done
+# A Docker deployment's .env ($1) as install-docker.sh reads it (ADR 0019,
+# amendment 5), each NUL-terminated: its refusal, empty when it takes the file,
+# then the raw value of each name ($2...). Nothing when it cannot be read. A
+# subshell: install-docker.sh sets shell options, globals and an EXIT trap.
+deployment_env() (
+    . "${SCRIPT_DIR}/install-docker.sh"
+    local text name
+    text="$(env_file_text "$1" 2>/dev/null)" || return 0
+    shift
+    env_scan "${text}"
+    printf '%s\0' "${ENV_REFUSAL}"
+    for name in "$@"; do
+        printf '%s\0' "${ENV_VALUES[${name}]:-}"
     done
-    [ -z "${ENV_REFUSAL}" ] || return 0
-    # Compose replaces a '$' outside single quotes ('${X:-y}'): install-docker.sh
-    # could not tell the value it applies.
-    for key in "${ENV_READ_KEYS[@]}"; do
-        value=""
-        for k in "${!ENV_KEYS[@]}"; do
-            if [ "${ENV_KEYS[k]}" = "${key}" ]; then
-                value="${ENV_VALUES[k]}"
-                at="${ENV_LINES[k]}"
-            fi
-        done
-        if [[ "${value}" != \'* && "${value}" == *'$'* ]] \
-                && { [ -z "${first}" ] || [ "${at}" -lt "${first}" ]; }; then
-            first="${at}"
-            ENV_REFUSAL="${at}: ${key} holds a '\$', which Compose replaces"
-        fi
-    done
-}
-
-# The raw value of NAME ($1) in the last env_scan, into ENV_VALUE: its last
-# assignment, even empty; empty when there is none.
-env_value() {
-    local i
-    ENV_VALUE=""
-    for i in "${!ENV_KEYS[@]}"; do
-        [ "${ENV_KEYS[i]}" != "$1" ] || ENV_VALUE="${ENV_VALUES[i]}"
-    done
-}
-
-# The value of NAME ($1) in an environment file's text ($2), raw (env_scan,
-# env_value).
-env_file_value() {
-    env_scan "$2"
-    env_value "$1"
-    printf '%s\n' "${ENV_VALUE}"
-}
-
-# "<line>: <reason>" for the statement of an environment file's text ($1)
-# that makes install-docker.sh refuse the file (env_scan), else nothing.
-env_file_refusal() {
-    env_scan "$1"
-    [ -z "${ENV_REFUSAL}" ] || printf '%s\n' "${ENV_REFUSAL}"
-}
-
-# An environment file's text ($1, its path) for env_scan, a NUL byte (no
-# shell string holds one) read as \001: Compose refuses both in a name and
-# keeps them in a value. Fails when the file cannot be read.
-env_file_text() {
-    LC_ALL=C tr '\000' '\001' <"$1"
-}
+)
 
 # A recorded value as a screen shows it, on one line: its first 200
 # characters, "..." after a longer one; a newline as <LF> and a backslash as
@@ -492,7 +317,8 @@ shown() {
 # A missing or empty one is install-docker.sh's default, as Compose then runs
 # it. Read once, before the probes that look for its container.
 probe_recorded_docker() {
-    local env="${DOCKER_DIR}/.env" text
+    local env="${DOCKER_DIR}/.env"
+    local -a values
     RECORDED_DOCKER=0
     RECORDED_ENV=""
     RECORDED_STACK=""
@@ -501,35 +327,28 @@ probe_recorded_docker() {
     MV2_PORT_REFUSED=""
     MCP39F_PORT_REFUSED=""
     [ -f "${env}" ] && [ -r "${env}" ] || return 0
-    text="$(env_file_text "${env}" 2>/dev/null)" || return 0
+    mapfile -d '' -t values < <(deployment_env "${env}" COMPOSE_PROJECT_NAME \
+        MONITORING_IMAGE_NAME MONITORING_CONTAINER MONITORING_CONTROL_ADDR \
+        MONITORING_DATA_ADDR ADECWATTS_PORT MCP39F_PORT MONITORING_PTP_STACK)
+    [ "${#values[@]}" -gt 0 ] || return 0
     RECORDED_ENV="${env}"
-    # Read once, as Compose reads it. A file install-docker.sh refuses records
-    # nothing: its line is shown, and Keep waits for a Change (ADR 0019,
-    # amendment 5).
-    env_scan "${text}"
-    RECORDED_REFUSAL="${ENV_REFUSAL}"
+    # A file install-docker.sh refuses records nothing: its line is shown, and
+    # Keep waits for a Change (ADR 0019, amendment 5).
+    RECORDED_REFUSAL="${values[0]}"
     [ -z "${RECORDED_REFUSAL}" ] || return 0
     RECORDED_DOCKER=1
-    env_value COMPOSE_PROJECT_NAME
-    PROJECT_NAME="${ENV_VALUE:-${DEFAULT_PROJECT_NAME}}"
-    env_value MONITORING_IMAGE_NAME
-    IMAGE_NAME="${ENV_VALUE:-${DEFAULT_IMAGE_NAME}}"
-    env_value MONITORING_CONTAINER
-    CONTAINER_NAME="${ENV_VALUE:-${DEFAULT_CONTAINER_NAME}}"
-    env_value MONITORING_CONTROL_ADDR
-    CONTROL_ADDR="${ENV_VALUE:-${DEFAULT_CONTROL_ADDR}}"
-    env_value MONITORING_DATA_ADDR
-    DATA_ADDR="${ENV_VALUE:-${DEFAULT_DATA_ADDR}}"
+    PROJECT_NAME="${values[1]:-${DEFAULT_PROJECT_NAME}}"
+    IMAGE_NAME="${values[2]:-${DEFAULT_IMAGE_NAME}}"
+    CONTAINER_NAME="${values[3]:-${DEFAULT_CONTAINER_NAME}}"
+    CONTROL_ADDR="${values[4]:-${DEFAULT_CONTROL_ADDR}}"
+    DATA_ADDR="${values[5]:-${DEFAULT_DATA_ADDR}}"
     # The data IP follows the control IP only where they are the same.
     if [ "${DATA_ADDR%:*}" != "${CONTROL_ADDR%:*}" ]; then
         DATA_IP_INDEPENDENT=1
     fi
-    env_value ADECWATTS_PORT
-    MV2_PORT="${ENV_VALUE}"
-    env_value MCP39F_PORT
-    MCP39F_PORT="${ENV_VALUE}"
-    env_value MONITORING_PTP_STACK
-    RECORDED_STACK="${ENV_VALUE}"
+    MV2_PORT="${values[6]}"
+    MCP39F_PORT="${values[7]}"
+    RECORDED_STACK="${values[8]}"
     ! recorded_refused "${MV2_PORT}" || MV2_PORT_REFUSED="${MV2_PORT}"
     ! recorded_refused "${MCP39F_PORT}" || MCP39F_PORT_REFUSED="${MCP39F_PORT}"
     ! recorded_refused "${RECORDED_STACK}" || PTP_REFUSED="${RECORDED_STACK}"
@@ -787,17 +606,6 @@ mv2_selected() {
     [[ ",${DRIVERS}," == *,adecwatts,* ]]
 }
 
-# Whether DRIVERS selects the Adecwatts MV2 and nothing else.
-mv2_alone() {
-    local driver
-    local -a drivers
-    IFS=',' read -r -a drivers <<< "${DRIVERS}"
-    [ "${#drivers[@]}" -gt 0 ] || return 1
-    for driver in "${drivers[@]}"; do
-        [ "${driver}" = "adecwatts" ] || return 1
-    done
-}
-
 # Whether DRIVERS selects the MCP39F511N.
 mcp39f_selected() {
     [[ ",${DRIVERS}," == *,mcp39f,* ]]
@@ -818,28 +626,18 @@ records_only() {
     done
 }
 
-# The PPS/PTP stack the Docker deployment in place records in its .env, if
-# any: the launch directory's, as its other settings (ADR 0019, amendment 3).
-# A refused one preselects nothing: its menu asks for a replacement
-# (amendment 5).
-recorded_ptp_stack() {
-    [ "${RECORDED_DOCKER}" = "1" ] || return 0
-    ! recorded_refused "${RECORDED_STACK}" || return 0
-    printf '%s\n' "${RECORDED_STACK}"
-}
-
-# The stack preselected: the one the Docker deployment in place records, else
-# the one in place, else the target's own. Never the PTP container for a new
+# The stack preselected: the one the Docker deployment in place records (a
+# refused value matches no choice: its menu asks for a replacement), else the
+# one in place, else the target's own. Never the PTP container for a new
 # install (ADR 0022), nor the host's units it would install (ADR 0019,
 # amendment 2): none then with records drivers only on Docker.
 ptp_default() {
     local -a choices
     mapfile -t choices < <(ptp_choices)
-    local preferred="" recorded="" choice
+    local preferred="" choice
     if [ "${TARGET}" = "docker" ]; then
-        recorded="$(recorded_ptp_stack)"
         for choice in "${choices[@]}"; do
-            [ -z "${recorded}" ] || [ "${choice}" != "${recorded}" ] || preferred="${recorded}"
+            [ "${choice}" != "${RECORDED_STACK}" ] || preferred="${choice}"
         done
     fi
     if [ -n "${preferred}" ]; then
@@ -1258,7 +1056,7 @@ step_ptp() {
     if [ "${TARGET}" = "bare-metal" ] && [ "${#FOREIGN_PTP[@]}" -gt 0 ]; then
         text+=$'\n\n'"Not offered: host (a stack already runs outside the host's units: ${FOREIGN_PTP[*]})."
     fi
-    if [ "${TARGET}" = "docker" ] && mv2_alone; then
+    if [ "${TARGET}" = "docker" ] && records_only && ! mcp39f_selected; then
         text+=$'\n\n'"Not offered: container (with the Adecwatts MV2 alone the container runs unprivileged, without the stack: ptp-container runs it in a container of its own; MV2 runs use the host clock)."
     elif [ "${TARGET}" = "docker" ] && records_only && mv2_selected; then
         text+=$'\n\n'"Not offered: container (with the Adecwatts MV2 and the MCP39F511N alone the container runs unprivileged, without the stack: ptp-container runs it in a container of its own; their runs use the host clock)."
@@ -1324,19 +1122,6 @@ step_ptp() {
     done
 }
 
-# Ask for an endpoint: prompt, variable name, current value; 1 on Cancel.
-ask_addr() {
-    local value="$3"
-    while true; do
-        value="$(ui_input "$1 (HOST:PORT):" "${value}")" || return 1
-        if valid_addr "${value}"; then
-            printf -v "$2" '%s' "${value}"
-            return 0
-        fi
-        ui_msg "${value}: expected HOST:PORT (HOST: letters, digits, '.', '-', ':', '[', ']', not starting with '-'), the port within 1..65535." || true
-    done
-}
-
 # The data IP follows the control IP until an independent IP is accepted; its
 # port is the data endpoint's while that endpoint is valid, else the default,
 # whether the IP follows or not.
@@ -1344,12 +1129,13 @@ ask_endpoints() {
     local data_default data_port="${DATA_ADDR##*:}"
     valid_addr "${DATA_ADDR}" || data_port="${DEFAULT_DATA_ADDR##*:}"
     data_default="${DATA_ADDR%:*}:${data_port}"
-    ask_addr "Control endpoint" CONTROL_ADDR "${CONTROL_ADDR}" || return 1
+    local rule="expected HOST:PORT (HOST: letters, digits, '.', '-', ':', '[', ']', not starting with '-'), the port within 1..65535."
+    ask_name "Control endpoint (HOST:PORT)" CONTROL_ADDR "${CONTROL_ADDR}" valid_addr "${rule}" || return 1
     if [ "${DATA_IP_INDEPENDENT}" = "0" ]; then
         data_default="${CONTROL_ADDR%:*}:${data_port}"
     fi
     while true; do
-        ask_addr "Data endpoint" data_default "${data_default}" || return 1
+        ask_name "Data endpoint (HOST:PORT)" data_default "${data_default}" valid_addr "${rule}" || return 1
         [ "${data_default##*:}" -eq "${CONTROL_ADDR##*:}" ] || break
         ui_msg "${data_default}: the control endpoint uses this port. Give the data endpoint another one." || true
     done
@@ -1360,8 +1146,8 @@ ask_endpoints() {
     check_ports_free || return 1
 }
 
-# Ask for a Docker name: prompt, variable name, current value, its check and
-# the rule the refusal states; 1 on Cancel.
+# Ask for a Docker name or an endpoint: prompt, variable name, current value,
+# its check and the rule the refusal states; 1 on Cancel.
 ask_name() {
     local value="$3"
     while true; do
@@ -1379,7 +1165,7 @@ ask_name() {
 # one chosen ends the refusal of the launch directory's (ADR 0019,
 # amendment 5).
 ask_dir() {
-    local value="$3" text refusal
+    local value="$3" refusal
     while true; do
         value="$(ui_input "$1:" "${value}")" || return 1
         if ! valid_dir "${value}"; then
@@ -1391,10 +1177,7 @@ ask_dir() {
             continue
         fi
         refusal=""
-        if [ -f "${value}/.env" ] && text="$(env_file_text "${value}/.env" 2>/dev/null)"; then
-            env_scan "${text}"
-            refusal="${ENV_REFUSAL}"
-        fi
+        [ ! -f "${value}/.env" ] || IFS= read -r -d '' refusal < <(deployment_env "${value}/.env") || true
         if [ -n "${refusal}" ]; then
             ui_msg "${value}/.env, line ${refusal%%: *}: ${refusal#*: }: install-docker.sh refuses the file. Fix or remove it, or choose another directory." || true
             continue
@@ -1571,11 +1354,6 @@ save_template() (
     fi
     log "Saved the example TOML to ${path}."
 )
-
-# The Adecwatts MV2's example (ADR 0021 A1).
-save_mv2_template() {
-    save_template adecwatts "$1"
-}
 
 # Whether reaching the file or directory $1 goes through INSTALL_DIR when this
 # install runs install.sh with an archive, which replaces that tree: install.sh's

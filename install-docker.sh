@@ -837,6 +837,7 @@ ENV_DQ_END=$'^([^\\\\"]|\\\\.)*"'
 ENV_SQ_END=$'^([^\\\\\']|\\\\.)*\''
 # The values install-docker.sh reads from the .env of the deployment in place.
 ENV_READ_KEYS=(MONITORING_PTP_STACK MONITORING_CONTAINER COMPOSE_PROJECT_NAME)
+declare -A ENV_VALUES=() ENV_LINES=()
 
 # Strip from ENV_STR the run of the expression $2 (one character) that starts
 # it ($1 = start) or ends it ($1 = end).
@@ -879,11 +880,11 @@ env_name_ok() {
 }
 
 # An environment file's text ($1, env_file_text's) as Compose v5.8.1 reads it,
-# into ENV_KEYS, ENV_VALUES and ENV_LINES (each assignment in order, the last
-# one of a name winning: its name, raw value and line) and ENV_REFUSAL
-# ("<line>: <reason>" for the first statement Compose refuses, else for the
-# first '$' Compose would replace in a value install-docker.sh reads; else
-# empty). Byte-wise, in every locale.
+# into ENV_VALUES and ENV_LINES (the raw value and the line of each name's last
+# assignment) and ENV_REFUSAL ("<line>: <reason>" for the first statement
+# Compose refuses, else for the first '$' Compose would replace in a value
+# install-docker.sh reads; else empty). Byte-wise, in every locale. setup.sh
+# reads a deployment's .env through it.
 # A statement opens after white space (blank lines included), at a line's
 # start or after a closing quote; # there opens a comment to the end of the
 # line. "export" and blanks may precede the name, which ends at the first
@@ -897,9 +898,8 @@ env_scan() {
     local LC_ALL=C
     local text="$1" line name key rest raw re value
     local -a lines
-    local i=0 n k at first=""
+    local i=0 n at first=""
     [ "${text:0:3}" != $'\xef\xbb\xbf' ] || text="${text:3}"
-    ENV_KEYS=()
     ENV_VALUES=()
     ENV_LINES=()
     ENV_REFUSAL=""
@@ -957,53 +957,22 @@ env_scan() {
                     raw="${ENV_STR}"
                     line="" ;;
             esac
-            ENV_KEYS+=("${key}")
-            ENV_VALUES+=("${raw}")
-            ENV_LINES+=("${at}")
+            ENV_VALUES["${key}"]="${raw}"
+            ENV_LINES["${key}"]="${at}"
         done
     done
     [ -z "${ENV_REFUSAL}" ] || return 0
     # Compose replaces a '$' outside single quotes ('${X:-y}'): install-docker.sh
     # could not tell the value it applies.
     for key in "${ENV_READ_KEYS[@]}"; do
-        value=""
-        for k in "${!ENV_KEYS[@]}"; do
-            if [ "${ENV_KEYS[k]}" = "${key}" ]; then
-                value="${ENV_VALUES[k]}"
-                at="${ENV_LINES[k]}"
-            fi
-        done
+        value="${ENV_VALUES[${key}]:-}"
+        at="${ENV_LINES[${key}]:-}"
         if [[ "${value}" != \'* && "${value}" == *'$'* ]] \
                 && { [ -z "${first}" ] || [ "${at}" -lt "${first}" ]; }; then
             first="${at}"
             ENV_REFUSAL="${at}: ${key} holds a '\$', which Compose replaces"
         fi
     done
-}
-
-# The raw value of NAME ($1) in the last env_scan, into ENV_VALUE: its last
-# assignment, even empty; empty when there is none.
-env_value() {
-    local i
-    ENV_VALUE=""
-    for i in "${!ENV_KEYS[@]}"; do
-        [ "${ENV_KEYS[i]}" != "$1" ] || ENV_VALUE="${ENV_VALUES[i]}"
-    done
-}
-
-# The value of NAME ($1) in an environment file's text ($2), raw (env_scan,
-# env_value).
-env_file_value() {
-    env_scan "$2"
-    env_value "$1"
-    printf '%s\n' "${ENV_VALUE}"
-}
-
-# "<line>: <reason>" for the statement of an environment file's text ($1)
-# that makes install-docker.sh refuse the file (env_scan), else nothing.
-env_file_refusal() {
-    env_scan "$1"
-    [ -z "${ENV_REFUSAL}" ] || printf '%s\n' "${ENV_REFUSAL}"
 }
 
 # An environment file's text ($1, its path) for env_scan, a NUL byte (no
@@ -1059,14 +1028,11 @@ check_deployed_env() {
         exit 1
     fi
     OLD_ENV=1
-    env_value MONITORING_PTP_STACK
-    compose_value "${ENV_VALUE}"
+    compose_value "${ENV_VALUES[MONITORING_PTP_STACK]:-}"
     OLD_STACK="${COMPOSE_VALUE}"
-    env_value MONITORING_CONTAINER
-    compose_value "${ENV_VALUE}"
+    compose_value "${ENV_VALUES[MONITORING_CONTAINER]:-}"
     OLD_CONTAINER="${COMPOSE_VALUE}"
-    env_value COMPOSE_PROJECT_NAME
-    compose_value "${ENV_VALUE}"
+    compose_value "${ENV_VALUES[COMPOSE_PROJECT_NAME]:-}"
     OLD_PROJECT="${COMPOSE_VALUE}"
 }
 

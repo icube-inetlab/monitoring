@@ -5390,14 +5390,15 @@ def _require_locale(name: str) -> None:
 
 
 # The installer's own reading of a .env ($1), then of each key ($2...): its
-# refusal (env_file_refusal), each raw value (env_file_value) and the value
+# refusal (env_scan's ENV_REFUSAL), each raw value (ENV_VALUES) and the value
 # Compose applies (compose_value, through COMPOSE_VALUE), NUL-separated.
 READ_ENV = r'''
 text="$(env_file_text "$1")"
 shift
-printf '%s\0' "$(env_file_refusal "${text}")"
+env_scan "${text}"
+printf '%s\0' "${ENV_REFUSAL}"
 for key in "$@"; do
-    raw="$(env_file_value "${key}" "${text}")"
+    raw="${ENV_VALUES[${key}]:-}"
     compose_value "${raw}"
     printf '%s\0%s\0' "${raw}" "${COMPOSE_VALUE}"
 done
@@ -5624,7 +5625,7 @@ DOLLARS = [
     ("unterminated-first", 'MONITORING_CONTAINER=$x\nA="y\n', f"2: {UNTERMINATED}"),
 ]
 
-# (id, text, key, the raw value env_file_value returns).
+# (id, text, key, the raw value ENV_VALUES holds).
 RAW = [
     ("double-quoted-then-comment", 'A="x" #c\n', "A", '"x"'),
     ("escaped-double-quote", 'A="a\\"b"\n', "A", '"a\\"b"'),
@@ -5648,8 +5649,8 @@ def _ids(table) -> list[str]:
 
 
 class TestEnvGrammar:
-    """install-docker.sh's .env reader (env_file_value, compose_value,
-    env_file_refusal on env_file_text's text) against Compose v5.8.1's dotenv
+    """install-docker.sh's .env reader (env_scan on env_file_text's text, and
+    compose_value), which the wizard uses too, against Compose v5.8.1's dotenv
     grammar, byte-wise in every locale (ADR 0019 amendment 5, C8 rules 1-5)."""
 
     @pytest.mark.parametrize("locale", LOCALES)
@@ -5705,36 +5706,6 @@ class TestEnvGrammar:
         assert result.returncode == 0, result.stderr
         printed, returned = result.stdout.decode("utf-8", "surrogateescape").split("\0")
         assert (printed, returned) == ("", value)
-
-
-SHARED_READER_START = "# Compose's blanks"
-
-
-def _shared_reader(script: Path) -> str:
-    """The reader block both installers share: from its first comment line through
-    env_file_text's closing brace."""
-    lines = script.read_text().splitlines(keepends=True)
-    start = [i for i, line in enumerate(lines) if line.startswith(SHARED_READER_START)]
-    assert len(start) == 1, f"{script.name}: {len(start)} '{SHARED_READER_START}' lines"
-    text_fn = [i for i, line in enumerate(lines) if line.startswith("env_file_text() {")]
-    assert len(text_fn) == 1 and text_fn[0] > start[0], script.name
-    end = next(i for i in range(text_fn[0], len(lines)) if lines[i] == "}\n")
-    return "".join(lines[start[0]:end + 1])
-
-
-def test_the_shared_reader_block_is_the_same_in_both_installers():
-    # setup.sh's wizard must refuse exactly what install-docker.sh refuses: the
-    # same block, byte for byte.
-    setup = _shared_reader(INSTALL_DOCKER_SH.parent / "setup.sh")
-    installer = _shared_reader(INSTALL_DOCKER_SH)
-    assert setup == installer
-    # The control: the block holds the reader, not a stray match; env_scan and
-    # the keys it refuses a '$' in (their order breaks a tie on one line) too.
-    for function in ("env_scan() {", "env_file_value() {", "env_file_refusal() {",
-                     "env_file_text() {",
-                     "ENV_READ_KEYS=(MONITORING_PTP_STACK MONITORING_CONTAINER "
-                     "COMPOSE_PROJECT_NAME)"):
-        assert f"\n{function}\n" in installer, function
 
 
 def _env_in_place(deploy_dir: Path, text: str) -> dict[str, bytes]:
@@ -6128,8 +6099,7 @@ class TestDeployedEnvRead:
         reading = _read_env(tmp_path, text, ("B",))
         elapsed = time.monotonic() - start
         assert (reading.refusal, reading.applied) == ("", {"B": "2"})
-        # Three scans (refusal, value, the sourcing): a quadratic scan of these
-        # texts takes tens of seconds.
+        # One scan: a quadratic one of these texts takes tens of seconds.
         assert elapsed < 10, f"{case}: {elapsed:.1f} s"
 
     # (test-hardener) C8 rule 8's other shapes, the value itself read
