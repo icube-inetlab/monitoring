@@ -96,7 +96,7 @@ class Run:
     # The hold's record of it, for a run inside a power-only session.
     acquisition: HoldAcquisition | None = None
     over: asyncio.Event = field(default_factory=asyncio.Event)
-    # Its stream was closed before its end: the tail of the run is lost.
+    # It failed, or its stream was closed before its end: the tail of the run is lost.
     cut: bool = False
     # The rows it handed to the consumers, once over.
     rows: int = 0
@@ -322,7 +322,9 @@ class MonitoringService:
         A stream still open that delivers nothing more is closed without its
         end; no other run can start meanwhile, so it can only be this run's.
         """
-        await ended
+        code = await ended
+        held = run.acquisition
+        run.cut = bool(held.lost or held.error) if held is not None else code != 0
         if not await stopping.wait_for_stream_end(self._broker):
             logger.warning("closing the stream of acquisition %s before its end", run.session_id)
             self._broker.abandon_ingest()
@@ -504,8 +506,7 @@ class MonitoringService:
         elif run.acquisition is not None or not live:
             # The run has ended, only its stream is still arriving: nothing to
             # signal, and the stop is the run's, not the hold's around it.
-            outcome = "terminated" if run.acquisition is not None and run.acquisition.lost \
-                else "graceful"
+            outcome = "graceful"
         else:
             # A standalone acquisition, whose process is the session: no
             # other session can start while its run is unfinished.
@@ -514,9 +515,9 @@ class MonitoringService:
         # "graceful" means the acquisition flushed everything it had measured.
         # Anything else means it was cut short and the tail of the
         # measurements is missing -- which used to be reported as a plain
-        # success.
-        if run.cut and outcome == "graceful":
-            outcome = "terminated"
+        # success. "idle": the process ended just before the stop reached it.
+        if outcome in ("graceful", "idle"):
+            outcome = "terminated" if run.cut else "graceful"
         return outcome
 
     async def _power_off(self) -> dict:

@@ -22,7 +22,7 @@ import pytest
 
 from drivers import registry
 from drivers.base import DriverCapabilities
-from service import client_example, protocol, server
+from service import client_example, protocol, server, stopping
 from service.hold import HoldChannel
 from service.protocol import HoldSettings
 from service.server import MonitoringService
@@ -41,6 +41,7 @@ from service_support import (
     LAGGING_MONITOR,
     LATE_HOLD,
     NEVER_READY_HOLD,
+    READER_GONE_TEMPLATE,
     REAL_MONITOR_FAKE_UNIT,
     REFUSING_HOLD,
     SIGNAL_LOGGING_MONITOR,
@@ -492,16 +493,21 @@ async def wait_until(predicate, what: str, timeout: float = 5) -> None:
         await asyncio.sleep(0.02)
 
 
-@pytest.mark.parametrize("ending", ["by_itself", "stop"])
-def test_a_run_stays_running_until_its_stream_ends(tmp_path, ending):
+@pytest.mark.parametrize("ending, status, outcome", [
+    ("by_itself", 0, None), ("stop", 0, "graceful"), ("stop", 1, "terminated"),
+], ids=["by_itself", "stop", "stop-failed"])
+def test_a_run_stays_running_until_its_stream_ends(tmp_path, ending, status, outcome):
     """The run's process ends before its rows are read: the run waits for them (ADR 0018).
 
     Until its stream ends the run is still the node's: ``running`` with its id,
     a ``start`` refused so two runs' streams never mix on the broker, and a
-    ``stop`` that ends it rather than answering ``not_running``.
+    ``stop`` that ends it rather than answering ``not_running``. That ``stop``
+    is ``graceful`` only if the process, already gone, had exited with status 0.
     """
+    source = HANDOFF_MONITOR.replace("os._exit(0)", f"os._exit({status})")
+
     async def scenario():
-        service = make_service(tmp_path, HANDOFF_MONITOR, "handoff_monitor.py")
+        service = make_service(tmp_path, source, "handoff_monitor.py")
         await service.start_servers()
         try:
             reader, writer = await asyncio.open_connection(*service.data_addr)
@@ -519,7 +525,7 @@ def test_a_run_stays_running_until_its_stream_ends(tmp_path, ending):
             release = (tmp_path / "release-stream").touch
             if ending == "stop":
                 stopped = await stop_then(service, cr, cw, release)
-                assert stopped == {"status": "ok", "stop": "graceful", "rows": 50}
+                assert stopped == {"status": "ok", "stop": outcome, "rows": 50}
                 status = await cmd(cr, cw, {"action": "status"})
                 assert status["state"] == "idle"
             else:
@@ -539,11 +545,28 @@ def test_a_run_stays_running_until_its_stream_ends(tmp_path, ending):
     asyncio.run(scenario())
 
 
-def test_a_stop_inside_a_hold_waits_for_the_runs_stream(tmp_path):
-    """The hold reports the run's end before its stream ends; the reply waits (ADR 0018)."""
+# The same, each run's ``ended`` naming why it failed.
+LATE_FAILED_HOLD = LATE_HOLD.replace(
+    'emit("ended", aborted=False, error=None)',
+    'emit("ended", aborted=False, error="the acquisition\'s reader failed (exit code 1)")')
+assert LATE_FAILED_HOLD != LATE_HOLD
+
+late_holds = pytest.mark.parametrize(
+    "source, outcome", [(LATE_HOLD, "graceful"), (LATE_FAILED_HOLD, "terminated")],
+    ids=["complete", "failed"])
+
+
+@late_holds
+def test_a_stop_inside_a_hold_waits_for_the_runs_stream(tmp_path, source, outcome):
+    """The hold reports the run's end before its stream ends; the reply waits (ADR 0018).
+
+    The run it reports failed while the stop waited is ``terminated``, not ``graceful``.
+    """
     async def scenario():
-        service = make_service(tmp_path, LATE_HOLD, "late_hold.py")
+        service = make_service(tmp_path, source, "late_hold.py")
         await service.start_servers()
+        consumer = RecordingConsumer()
+        service._broker.add_consumer(consumer)
         try:
             cr, cw = await asyncio.open_connection(*service.control_addr)
             assert (await cmd(cr, cw, {"action": "power_only", "params": {}}))["status"] == "ok"
@@ -551,7 +574,7 @@ def test_a_stop_inside_a_hold_waits_for_the_runs_stream(tmp_path):
 
             stopped = await stop_then(service, cr, cw, (tmp_path / "release-stream").touch,
                                       when=lambda: service._hold.acquisition is None)
-            assert stopped["stop"] == "graceful"
+            assert stopped == {"status": "ok", "stop": outcome, "rows": consumer.data.count(b"\n")}
             assert (tmp_path / "closed.txt").exists()
             assert (await cmd(cr, cw, {"action": "status"}))["state"] == "powering"
             assert (await cmd(cr, cw, {"action": "power_off"}))["stop"] == "powered_off"
@@ -562,15 +585,57 @@ def test_a_stop_inside_a_hold_waits_for_the_runs_stream(tmp_path):
     asyncio.run(scenario())
 
 
-def test_a_stop_during_a_runs_stream_tail_ends_the_run_not_the_hold(tmp_path):
+@pytest.mark.parametrize("status, outcome", [(0, "graceful"), (3, "terminated")],
+                         ids=["complete", "failed"])
+def test_a_run_that_ends_as_its_stop_comes_replies_how_it_ended(tmp_path, monkeypatch, status,
+                                                                outcome):
+    """The process, running when the stop was accepted, exits by itself before the stop
+    signals it: the reply says how the run ended, never that there was nothing to stop."""
+    source = READER_GONE_TEMPLATE.replace("@MODE@", "drain") + f"sys.exit({status})\n"
+    stop_session = stopping.stop_session
+    found_running = []
+
+    async def exits_first(proc, *args):
+        found_running.append(proc.returncode is None)
+        (tmp_path / "release-stop").touch()
+        await proc.wait()
+        return await stop_session(proc, *args)
+
+    async def scenario():
+        service = make_service(tmp_path, source)
+        await service.start_servers()
+        try:
+            reader, writer = await asyncio.open_connection(*service.data_addr)
+            await wait_consumers(service, 1)
+            cr, cw = await asyncio.open_connection(*service.control_addr)
+            assert (await cmd(cr, cw, {"action": "start", "params": {}}))["status"] == "ok"
+            await asyncio.wait_for(reader.readline(), timeout=5)
+
+            monkeypatch.setattr(stopping, "stop_session", exits_first)
+            stopped = await cmd(cr, cw, {"action": "stop"})
+            assert found_running == [True]
+            assert stopped == {"status": "ok", "stop": outcome,
+                               "rows": int((tmp_path / "sent.txt").read_text())}
+            for w in (writer, cw):
+                w.close()
+        finally:
+            await service.aclose()
+
+    asyncio.run(scenario())
+
+
+@late_holds
+def test_a_stop_during_a_runs_stream_tail_ends_the_run_not_the_hold(tmp_path, source, outcome):
     """A timed run inside a hold has ended, its stream not yet: ``stop`` is the run's (ADR 0018).
 
     ``status`` still says ``running``, so a client's ``stop`` meant for the run
-    must not power the DUT off.
+    must not power the DUT off, even if the run failed: another can start.
     """
     async def scenario():
-        service = make_service(tmp_path, LATE_HOLD, "late_hold.py")
+        service = make_service(tmp_path, source, "late_hold.py")
         await service.start_servers()
+        consumer = RecordingConsumer()
+        service._broker.add_consumer(consumer)
         try:
             cr, cw = await asyncio.open_connection(*service.control_addr)
             held = await cmd(cr, cw, {"action": "power_only", "params": {}})
@@ -582,10 +647,15 @@ def test_a_stop_during_a_runs_stream_tail_ends_the_run_not_the_hold(tmp_path):
             assert (await cmd(cr, cw, {"action": "status"}))["state"] == "running"
 
             stopped = await stop_then(service, cr, cw, (tmp_path / "release-stream").touch)
-            assert stopped["stop"] == "graceful"
+            rows = consumer.data.count(b"\n")
+            assert stopped == {"status": "ok", "stop": outcome, "rows": rows}
             assert (tmp_path / "closed.txt").exists()
             status = await cmd(cr, cw, {"action": "status"})
             assert (status["state"], status["session_id"]) == ("powering", held["session_id"])
+
+            assert (await cmd(cr, cw, {"action": "start", "params": {}}))["status"] == "ok"
+            await wait_until(lambda: consumer.data.count(b"\n") > rows, "the next run's rows")
+            assert (await cmd(cr, cw, {"action": "stop"}))["status"] == "ok"
             assert (await cmd(cr, cw, {"action": "power_off"}))["stop"] == "powered_off"
             cw.close()
         finally:

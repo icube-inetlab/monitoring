@@ -438,7 +438,7 @@ it ended:
 | `graceful` | the acquisition flushed everything it had measured; the run is complete |
 | `powered_off` | `power_off`: the power-only session ended cleanly and the DUT is powered off (nothing to flush) |
 | `already_off` | `power_off` with no session: nothing to power off |
-| `terminated` | it stopped delivering, or was still starting, and was `SIGTERM`'d; **the tail of the run is missing** |
+| `terminated` | it failed on its own (the service's log says why), or it stopped delivering, or was still starting, and was `SIGTERM`'d; **the tail of the run is missing** |
 | `killed` | it ignored `SIGTERM` and was `SIGKILL`'d; **the tail of the run is missing** |
 
 `{"status": "ok"}` means the session was stopped and the device released, not

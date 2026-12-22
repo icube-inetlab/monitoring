@@ -143,18 +143,24 @@ def test_stop_escalates_when_nothing_is_being_flushed(tmp_path, monkeypatch):
     assert result["last_run"] == _the_stopped_run(result)
 
 
-def test_a_stop_once_the_reader_has_ended_lets_the_run_drain(tmp_path, monkeypatch):
+@pytest.mark.parametrize("end, outcome", [
+    ("sys.exit(0)", "graceful"), ("os.kill(os.getpid(), signal.SIGKILL)", "terminated"),
+], ids=["complete", "killed"])
+def test_a_stop_once_the_reader_has_ended_lets_the_run_drain(tmp_path, monkeypatch, end, outcome):
     """A timed run past its -t: process.pid names a reader already gone, rows still flow.
 
-    There is nothing left to signal, and the run ends by itself: it is not terminated.
+    There is nothing left to signal, and the run ends by itself: ``graceful`` if
+    it is complete. One that failed, here killed by a signal the service did not
+    send (a negative exit status), is not: ``terminated``, its rows delivered and
+    counted all the same.
     """
     result = _run_stop_scenario(
-        tmp_path, READER_GONE_TEMPLATE.replace("@MODE@", "drain"), monkeypatch,
-        release=(tmp_path / "release-stop").touch,
+        tmp_path, READER_GONE_TEMPLATE.replace("@MODE@", "drain") + end + "\n",
+        monkeypatch, release=(tmp_path / "release-stop").touch,
     )
     assert not (tmp_path / "sigterm.txt").exists()
     sent = int((tmp_path / "sent.txt").read_text())
-    assert result["reply"] == {"status": "ok", "stop": "graceful", "rows": sent}
+    assert result["reply"] == {"status": "ok", "stop": outcome, "rows": sent}
     assert result["received_total"] == sent
     assert result["last_run"] == _the_stopped_run(result)
 
