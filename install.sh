@@ -81,15 +81,10 @@ PTP_STACK="${PTP_STACK:-}"
 STOP_HOST_PTP="${STOP_HOST_PTP:-0}"
 TCP_SERVICE="${TCP_SERVICE:-0}"
 # The records drivers, whose TOML the TCP service reads from
-# MONITORING_<DRIVER>_CONFIG in its environment file (ADR 0021 A1, ADR 0023):
-# how a refusal names that TOML, and whether each variable was given, even
-# empty (resolve_records_configs, install_tcp_service).
+# MONITORING_<DRIVER>_CONFIG in its environment file (ADR 0021 A1, ADR 0023),
+# where set but empty is not unset: how a refusal names that TOML.
 RECORDS_DRIVERS=(adecwatts mcp39f)
 declare -A RECORDS_TOML=([adecwatts]="the Adecwatts MV2's TOML" [mcp39f]="the MCP39F511N's TOML")
-declare -A CONFIG_GIVEN=([adecwatts]="${MONITORING_ADECWATTS_CONFIG+set}"
-                         [mcp39f]="${MONITORING_MCP39F_CONFIG+set}")
-MONITORING_ADECWATTS_CONFIG="${MONITORING_ADECWATTS_CONFIG:-}"
-MONITORING_MCP39F_CONFIG="${MONITORING_MCP39F_CONFIG:-}"
 # Set by unpack_archive.
 ARCHIVE_ROOT=""
 #   INSTALL_DEV=1       also install the dev dependency group (pytest), so the
@@ -273,7 +268,7 @@ resolve_drivers() {
 # removed) needs the unit only.
 resolve_records_config() {
     local driver="$1" var="MONITORING_${1^^}_CONFIG"
-    [ -n "${CONFIG_GIVEN[${driver}]}" ] || return 0
+    [ -n "${!var+set}" ] || return 0
     if [ "${TCP_SERVICE}" != "1" ]; then
         echo "[ERROR] ${var} applies to the TCP service only (--tcp-service)." >&2
         exit 1
@@ -373,8 +368,8 @@ check_kept_records_configs() {
     local driver var line value
     [ -n "${ARCHIVE}" ] && [ "${TCP_SERVICE}" = "1" ] && [ -f "${TCP_SERVICE_ENV}" ] || return 0
     for driver in "${RECORDS_DRIVERS[@]}"; do
-        [ -z "${CONFIG_GIVEN[${driver}]}" ] || continue
         var="MONITORING_${driver^^}_CONFIG"
+        [ -z "${!var+set}" ] || continue
         line="$(grep "^${var}=" "${TCP_SERVICE_ENV}" | tail -n 1 || true)"
         value="${line#*=}"
         [ -n "${value}" ] || continue
@@ -427,54 +422,29 @@ ensure_uv() {
     export PATH="$(dirname "${UV_OPT_BIN}"):/usr/local/bin:${PATH}"
 }
 
-ensure_git() {
-    if command -v git >/dev/null 2>&1; then
-        return
-    fi
-
-    echo "[INFO] Installing git..."
-
-    if command -v apt-get >/dev/null 2>&1; then
-        PKG_MGR="apt-get"
-    elif command -v apt >/dev/null 2>&1; then
-        PKG_MGR="apt"
-    else
-        echo "[ERROR] Unable to install git: neither apt nor apt-get is available." >&2
+# Install the packages $@, or stop.
+apt_get_install() {
+    if ! command -v apt-get >/dev/null 2>&1; then
+        echo "[ERROR] Unable to install $*: apt-get is not available." >&2
         exit 1
     fi
-
-    "${PKG_MGR}" update
-    "${PKG_MGR}" install -y git
-
-    if ! command -v git >/dev/null 2>&1; then
-        echo "[ERROR] git could not be installed." >&2
-        exit 1
-    fi
+    echo "[INFO] Installing $*..."
+    apt-get update
+    apt-get install -y "$@"
 }
 
+ensure_git() {
+    command -v git >/dev/null 2>&1 || apt_get_install git
+}
+
+# The tools that build lgpio for the cm4 and cm5 extras (liblgpio-dev is a
+# Raspberry Pi OS package): only those installs need them.
 ensure_swig() {
-    if command -v swig >/dev/null 2>&1; then
-        return
-    fi
+    command -v swig >/dev/null 2>&1 || apt_get_install swig python3-dev build-essential liblgpio-dev
+}
 
-    echo "[INFO] Installing required build tools (swig, python3-dev, build-essential, liblgpio-dev)..."
-
-    if command -v apt-get >/dev/null 2>&1; then
-        PKG_MGR="apt-get"
-    elif command -v apt >/dev/null 2>&1; then
-        PKG_MGR="apt"
-    else
-		echo "[ERROR] Unable to install swig: neither apt nor apt-get is available." >&2
-        exit 1
-    fi
-
-    "${PKG_MGR}" update
-    "${PKG_MGR}" install -y swig python3-dev build-essential liblgpio-dev
-
-        if ! command -v swig >/dev/null 2>&1; then
-		echo "[ERROR] swig could not be installed." >&2
-        exit 1
-    fi
+ensure_unzip() {
+    command -v unzip >/dev/null 2>&1 || apt_get_install unzip
 }
 
 clone_repo() {
@@ -500,49 +470,35 @@ clone_repo() {
     git -C "${INSTALL_DIR}" submodule update --init --recursive -- "${DRIVER_SUBMODULES[@]}"
 }
 
-ensure_unzip() {
-    if command -v unzip >/dev/null 2>&1; then
-        return
+# Whether a download succeeded: $1 what it is, $2 curl's exit, $3 the final HTTP
+# status, $4 where it comes from; else say why. Success needs exit 0 AND a 2xx:
+# curl 8.14 exits 0 after a --fail error it gives up retrying (a Retry-After
+# beyond --retry-max-time).
+download_ok() {
+    local http="$3" reason="download failure"
+    if [[ "$2:$3" =~ ^0:2[0-9][0-9]$ ]]; then
+        return 0
+    elif [[ "$2:$3" =~ ^(28:|(0|22):(408|429|50[0234])$) ]]; then
+        reason="transient ${reason}; retry count or time budget exhausted"
+    elif [ "$2" = "0" ]; then
+        reason+=": expected final HTTP 2xx"
     fi
-    echo "[INFO] Installing unzip..."
-    if command -v apt-get >/dev/null 2>&1; then
-        apt-get update
-        apt-get install -y unzip
-    else
-        echo "[ERROR] unzip is required for a .zip archive, and apt-get is not available." >&2
-        exit 1
-    fi
+    [ "${http:-000}" != "000" ] || http="no HTTP response"
+    echo "[ERROR] $1 ${reason} ($4, HTTP: ${http}, curl exit: $2)." >&2
+    return 1
 }
 
 # Download the ARCHIVE URL into $1, or exit 1. Bounded like the testptp fetch
 # (three retries for transient errors, a 10 s connection timeout), with a
 # 600 s limit per transfer and a 900 s retry budget, so that a long Retry-After
-# cannot block the install. Success needs curl's exit 0 AND a final HTTP 2xx:
-# curl 8.14 exits 0 after a --fail error it gives up retrying.
+# cannot block the install.
 download_archive() {
-    local file="$1" status="" curl_rc=0 http reason
+    local file="$1" status="" curl_rc=0
     echo "[INFO] Downloading the archive ${ARCHIVE}..."
     status="$(curl --fail --location --proto-redir =http,https --silent --show-error \
         --retry 3 --connect-timeout 10 --max-time 600 --retry-max-time 900 \
         --output "${file}" --write-out '%{http_code}' "${ARCHIVE}")" || curl_rc=$?
-    http="${status:-000}"
-    [ "${http}" != "000" ] || http="no HTTP response"
-    if [ "${curl_rc}" -ne 0 ]; then
-        case "${curl_rc}:${status}" in
-            28:*|22:408|22:429|22:500|22:502|22:503|22:504)
-                reason="transient download failure; retry count or time budget exhausted" ;;
-            *) reason="download failure" ;;
-        esac
-    else
-        case "${status}" in
-            2[0-9][0-9]) return 0 ;;
-            408|429|500|502|503|504)
-                reason="transient download failure; retry count or time budget exhausted" ;;
-            *) reason="download failure: expected final HTTP 2xx" ;;
-        esac
-    fi
-    echo "[ERROR] Archive ${reason} (URL: ${ARCHIVE}, HTTP: ${http}, curl exit: ${curl_rc})." >&2
-    exit 1
+    download_ok Archive "${curl_rc}" "${status}" "URL: ${ARCHIVE}" || exit 1
 }
 
 # Unpack ARCHIVE (a path, or an http(s) URL fetched with curl; .zip, .tar.gz or
@@ -644,8 +600,8 @@ setup_python_env() {
         rm -rf "${INSTALL_DIR}/.venv"
     fi
 
-    # The board's GPIO extra (lgpio, gpiozero), built with the tools ensure_swig
-    # installs: FORCE_EXTRA when given (a Docker build sees no board model).
+    # The board's GPIO extra (lgpio, gpiozero): FORCE_EXTRA when given (a Docker
+    # build sees no board model).
     local extra="${FORCE_EXTRA}" model
     if [ -z "${FORCE_EXTRA_GIVEN}" ]; then
         model="$(board_model)"
@@ -670,7 +626,7 @@ setup_python_env() {
 
 # Keep build cleanup and working-directory changes local to this function.
 install_testptp() (
-    local tmpdir="" staged="" status="" curl_rc=0 http reason
+    local tmpdir="" staged="" status="" curl_rc=0 from
     local url="https://raw.githubusercontent.com/torvalds/linux/${TESTPTP_REF}/tools/testing/selftests/ptp/testptp.c"
     echo "[INFO] Installing testptp into ${TESTPTP_DIR}..."
 
@@ -692,35 +648,16 @@ install_testptp() (
     status="$(curl --fail --location --silent --show-error \
         --retry 3 --connect-timeout 10 --max-time 60 --retry-max-time 180 \
         --output "${tmpdir}/testptp.c" --write-out '%{http_code}' "${url}")" || curl_rc=$?
-    http="${status:-000}"
-    [ "${http}" != "000" ] || http="no HTTP response"
-    if [ "${curl_rc}" -ne 0 ]; then
-        case "${curl_rc}:${status}" in
-            28:*|22:408|22:429|22:500|22:502|22:503|22:504)
-                reason="transient download failure; retry count or time budget exhausted" ;;
-            *) reason="download failure" ;;
-        esac
-        echo "[ERROR] testptp ${reason} (ref: ${TESTPTP_REF}, URL: ${url}, HTTP: ${http}, curl exit: ${curl_rc})." >&2
-        return 1
-    fi
-    case "${status}" in
-        2[0-9][0-9]) ;;
-        408|429|500|502|503|504)
-            # curl 8.14 exits 0 after a --fail error it gives up retrying (a
-            # Retry-After beyond --retry-max-time): the status tells it apart.
-            echo "[ERROR] testptp transient download failure; retry count or time budget exhausted (ref: ${TESTPTP_REF}, URL: ${url}, HTTP: ${http}, curl exit: ${curl_rc})." >&2
-            return 1 ;;
-        *)
-            echo "[ERROR] testptp download failure: expected final HTTP 2xx (ref: ${TESTPTP_REF}, URL: ${url}, HTTP: ${http}, curl exit: ${curl_rc})." >&2
-            return 1 ;;
-    esac
+    from="ref: ${TESTPTP_REF}, URL: ${url}"
+    download_ok testptp "${curl_rc}" "${status}" "${from}" || return 1
+    from+=", HTTP: ${status}, curl exit: ${curl_rc}"
     if [ ! -s "${tmpdir}/testptp.c" ]; then
-        echo "[ERROR] testptp download failure: empty source (ref: ${TESTPTP_REF}, URL: ${url}, HTTP: ${http}, curl exit: ${curl_rc})." >&2
+        echo "[ERROR] testptp download failure: empty source (${from})." >&2
         return 1
     fi
     echo "[INFO] Compiling testptp..."
     if ! gcc -Wall -lrt "${tmpdir}/testptp.c" -o "${tmpdir}/testptp"; then
-        echo "[ERROR] testptp compilation failure (ref: ${TESTPTP_REF}, URL: ${url}, HTTP: ${http}, curl exit: ${curl_rc}); installed helper unchanged." >&2
+        echo "[ERROR] testptp compilation failure (${from}); installed helper unchanged." >&2
         return 1
     fi
     if ! mkdir -p "${TESTPTP_DIR}" \
@@ -753,18 +690,7 @@ install_service() {
 install_ptp_client_services() {
     # Ensure linuxptp is installed (provides ptp4l and phc2sys)
     if ! command -v ptp4l >/dev/null 2>&1 || ! command -v phc2sys >/dev/null 2>&1; then
-        if command -v apt-get >/dev/null 2>&1; then
-            PKG_MGR="apt-get"
-        elif command -v apt >/dev/null 2>&1; then
-            PKG_MGR="apt"
-        else
-            echo "[ERROR] Unable to install linuxptp: neither apt nor apt-get is available." >&2
-            return 1
-        fi
-
-        echo "[INFO] Installing linuxptp (ptp4l, phc2sys)..."
-        "${PKG_MGR}" update
-        "${PKG_MGR}" install -y linuxptp
+        apt_get_install linuxptp
     fi
 
     if [ ! -f "${PTP_CLIENT_SERVICE1_SRC}" ] || [ ! -f "${PTP_CLIENT_SERVICE2_SRC}" ]; then
@@ -797,7 +723,7 @@ install_tcp_service() {
     local -a config_lines=()
     for driver in "${RECORDS_DRIVERS[@]}"; do
         var="MONITORING_${driver^^}_CONFIG"
-        if [ -n "${CONFIG_GIVEN[${driver}]}" ]; then
+        if [ -n "${!var+set}" ]; then
             if [ -n "${!var}" ]; then
                 config_lines+=("${var}=${!var}")
             fi

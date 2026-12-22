@@ -318,14 +318,22 @@ resolve_records_drivers() {
     check_records_copies
 }
 
+# Refuse a file the deployment writes ($1, its name in DEPLOY_DIR) that exists
+# and is not a regular file, or is a link: cp would write into it, or through it
+# (ADR 0019, amendment 5).
+refuse_irregular() {
+    if [ -L "${DEPLOY_DIR}/$1" ] || { [ -e "${DEPLOY_DIR}/$1" ] && [ ! -f "${DEPLOY_DIR}/$1" ]; }; then
+        err "${DEPLOY_DIR}/$1 exists and is not a regular file: remove it first."
+        exit 1
+    fi
+}
+
 # Refuse, before any change, a records TOML that is a file the deployment
 # writes in DEPLOY_DIR (cp would then copy a file onto itself, or the manifest
-# over the TOML before the TOML is copied), and a <driver>.toml there that is
-# not a regular file (cp would copy into it, or through it). Same file: by
-# inode, or by path (DEPLOY_DIR's '.', '..' and links resolved by
-# resolve_deploy_dir), even before it exists (ADR 0019, amendments 4 and 5).
+# over the TOML before the TOML is copied), then a <driver>.toml there that is
+# not a regular file (ADR 0019, amendments 4 and 5).
 check_records_copies() {
-    local driver config_var name dir="${DEPLOY_DIR}" toml_real target
+    local driver config_var name
     local -a selected=() names=(docker-compose.yml .env "${PTP_COMPOSE}")
     for driver in "${RECORDS_DRIVERS[@]}"; do
         [ -n "${RECORDS_OVERRIDE[${driver}]:-}" ] || continue
@@ -335,21 +343,15 @@ check_records_copies() {
     [ "${#selected[@]}" -gt 0 ] || return 0
     for driver in "${selected[@]}"; do
         config_var="${RECORDS_PREFIX[${driver}]}_CONFIG"
-        toml_real="$(realpath -e -- "${!config_var}" 2>/dev/null)" || toml_real=""
         for name in "${names[@]}"; do
-            if [ "${!config_var}" -ef "${dir}/${name}" ] \
-                    || { [ -n "${toml_real}" ] && [ "${toml_real}" = "${dir}/${name}" ]; }; then
+            if [ "${!config_var}" -ef "${DEPLOY_DIR}/${name}" ]; then
                 err "${config_var}=${!config_var} is ${DEPLOY_DIR}/${name}, which the deployment writes: give the original TOML or a copy elsewhere."
                 exit 1
             fi
         done
     done
     for driver in "${selected[@]}"; do
-        target="${dir}/${driver}.toml"
-        if [ -L "${target}" ] || { [ -e "${target}" ] && [ ! -f "${target}" ]; }; then
-            err "${DEPLOY_DIR}/${driver}.toml exists and is not a regular file: remove it first."
-            exit 1
-        fi
+        refuse_irregular "${driver}.toml"
     done
 }
 
@@ -421,26 +423,15 @@ require_root() {
     fi
 }
 
-# Refuse, before any change, a manifest or TOML this run writes in DEPLOY_DIR
-# that exists and is not a regular file, or is a link: cp would write into
-# it, or through it (ADR 0019, amendment 5; the .env: check_deployed_env).
+# Refuse, before any change, a manifest this run writes that is no regular file
+# (the TOMLs: check_records_copies; the .env: check_deployed_env).
 check_deploy_outputs() {
-    local name driver
+    local name
     local -a names=()
-    if [ "${PTP_ONLY}" != "1" ]; then
-        names+=(docker-compose.yml)
-        for driver in "${RECORDS_DRIVERS[@]}"; do
-            [ -n "${RECORDS_OVERRIDE[${driver}]:-}" ] || continue
-            names+=("${RECORDS_OVERRIDE[${driver}]}" "${driver}.toml")
-        done
-    fi
+    [ "${PTP_ONLY}" = "1" ] || names+=(docker-compose.yml "${RECORDS_OVERRIDE[@]}")
     [ "${PTP_STACK}" != "ptp-container" ] || names+=("${PTP_COMPOSE}")
     for name in "${names[@]}"; do
-        if [ -L "${DEPLOY_DIR}/${name}" ] \
-                || { [ -e "${DEPLOY_DIR}/${name}" ] && [ ! -f "${DEPLOY_DIR}/${name}" ]; }; then
-            err "${DEPLOY_DIR}/${name} exists and is not a regular file: remove it first."
-            exit 1
-        fi
+        refuse_irregular "${name}"
     done
 }
 
@@ -471,13 +462,11 @@ check_project_name() {
 # amendment 5). down --remove-orphans also removes the one-off containers of
 # docker compose run, which down alone leaves.
 check_project() {
-    local old_project
     if [ "${OLD_ENV}" = "1" ]; then
-        old_project="${OLD_PROJECT:-${DEFAULT_PROJECT_NAME}}"
-        [ "${old_project}" != "${PROJECT_NAME}" ] || return 0
-        container_ids --filter "label=com.docker.compose.project=${old_project}"
+        [ "${OLD_PROJECT}" != "${PROJECT_NAME}" ] || return 0
+        container_ids --filter "label=com.docker.compose.project=${OLD_PROJECT}"
         if [ -n "${CONTAINER_IDS}" ]; then
-            err "${DEPLOY_DIR}/.env records the Compose project ${old_project}, which still has containers: take it down first (docker compose -p ${old_project} down --remove-orphans), or keep MONITORING_PROJECT=${old_project}."
+            err "${DEPLOY_DIR}/.env records the Compose project ${OLD_PROJECT}, which still has containers: take it down first (docker compose -p ${OLD_PROJECT} down --remove-orphans), or keep MONITORING_PROJECT=${OLD_PROJECT}."
             exit 1
         fi
     fi
@@ -675,31 +664,16 @@ ensure_compose() {
     log "Using compose command: ${COMPOSE[*]}."
 }
 
-ensure_git() {
-    command -v git >/dev/null 2>&1 && return
-
-    log "Installing git..."
-    if command -v apt-get >/dev/null 2>&1; then
-        apt-get update && apt-get install -y git
-    elif command -v apt >/dev/null 2>&1; then
-        apt update && apt install -y git
-    else
-        err "Unable to install git: neither apt nor apt-get is available."
+# The command $1, installed as the package of its name when missing.
+ensure_command() {
+    ! command -v "$1" >/dev/null 2>&1 || return 0
+    if ! command -v apt-get >/dev/null 2>&1; then
+        err "Unable to install $1: apt-get is not available."
         exit 1
     fi
-    command -v git >/dev/null 2>&1 || { err "git could not be installed."; exit 1; }
-}
-
-ensure_unzip() {
-    command -v unzip >/dev/null 2>&1 && return
-
-    log "Installing unzip..."
-    if command -v apt-get >/dev/null 2>&1; then
-        apt-get update && apt-get install -y unzip
-    else
-        err "unzip is required for a .zip archive, and apt-get is not available."
-        exit 1
-    fi
+    log "Installing $1..."
+    apt-get update
+    apt-get install -y "$1"
 }
 
 # Download the ARCHIVE URL into $1, or exit 1. As install.sh's: three retries
@@ -707,28 +681,20 @@ ensure_unzip() {
 # retry budget; success needs curl's exit 0 AND a final HTTP 2xx (curl 8.14
 # exits 0 after a --fail error it gives up retrying).
 download_archive() {
-    local file="$1" status="" curl_rc=0 http reason
+    local file="$1" status="" curl_rc=0 reason="download failure"
     log "Downloading the archive ${ARCHIVE}..."
     status="$(curl --fail --location --proto-redir =http,https --silent --show-error \
         --retry 3 --connect-timeout 10 --max-time 600 --retry-max-time 900 \
         --output "${file}" --write-out '%{http_code}' "${ARCHIVE}")" || curl_rc=$?
-    http="${status:-000}"
-    [ "${http}" != "000" ] || http="no HTTP response"
-    if [ "${curl_rc}" -ne 0 ]; then
-        case "${curl_rc}:${status}" in
-            28:*|22:408|22:429|22:500|22:502|22:503|22:504)
-                reason="transient download failure; retry count or time budget exhausted" ;;
-            *) reason="download failure" ;;
-        esac
-    else
-        case "${status}" in
-            2[0-9][0-9]) return 0 ;;
-            408|429|500|502|503|504)
-                reason="transient download failure; retry count or time budget exhausted" ;;
-            *) reason="download failure: expected final HTTP 2xx" ;;
-        esac
+    if [[ "${curl_rc}:${status}" =~ ^0:2[0-9][0-9]$ ]]; then
+        return 0
+    elif [[ "${curl_rc}:${status}" =~ ^(28:|(0|22):(408|429|50[0234])$) ]]; then
+        reason="transient ${reason}; retry count or time budget exhausted"
+    elif [ "${curl_rc}" = "0" ]; then
+        reason+=": expected final HTTP 2xx"
     fi
-    err "Archive ${reason} (URL: ${ARCHIVE}, HTTP: ${http}, curl exit: ${curl_rc})."
+    [ "${status:-000}" != "000" ] || status="no HTTP response"
+    err "Archive ${reason} (URL: ${ARCHIVE}, HTTP: ${status}, curl exit: ${curl_rc})."
     exit 1
 }
 
@@ -753,7 +719,7 @@ unpack_archive() {
     fi
     mkdir "${dest}/tree"
     case "${name}" in
-        *.zip) ensure_unzip; unzip -q "${file}" -d "${dest}/tree" ;;
+        *.zip) ensure_command unzip; unzip -q "${file}" -d "${dest}/tree" ;;
         *.tar.gz|*.tgz) tar -xzf "${file}" -C "${dest}/tree" ;;
         *)
             err "Unsupported archive ${ARCHIVE}: expected .zip, .tar.gz or .tgz."
@@ -780,7 +746,7 @@ fetch_source() {
         log "Unpacking ${ARCHIVE} into a temporary directory (${WORK_DIR})..."
         unpack_archive "${WORK_DIR}"
     else
-        ensure_git
+        ensure_command git
         SRC_DIR="$(mktemp -d)"
         WORK_DIR="${SRC_DIR}"
         log "Cloning ${REPO_URL} into a temporary directory (${SRC_DIR})..."
@@ -1006,17 +972,15 @@ compose_value() {
 
 # Read, before any change, the .env of the deployment in place (OLD_ENV=1):
 # the stack, container and project it records, as Compose applies them
-# (OLD_STACK, OLD_CONTAINER, OLD_PROJECT; empty when unset), the one read this
-# run takes them from.
+# (OLD_STACK, OLD_CONTAINER, OLD_PROJECT; the manifest's defaults when unset or
+# empty), the one read this run takes them from. docker drops one leading '/'
+# of a container's name.
 # Refuse one that is not a regular file (a link included), that cannot be
 # read, that Compose refuses, or whose stack, container or project Compose
 # would replace a '$' in (ADR 0019, amendment 5).
 check_deployed_env() {
     local env="${DEPLOY_DIR}/.env" text
-    if [ -L "${env}" ] || { [ -e "${env}" ] && [ ! -f "${env}" ]; }; then
-        err "${env} exists and is not a regular file: remove it first."
-        exit 1
-    fi
+    refuse_irregular .env
     [ -f "${env}" ] || return 0
     if ! text="$(env_file_text "${env}")"; then
         err "Cannot read ${env}."
@@ -1029,11 +993,12 @@ check_deployed_env() {
     fi
     OLD_ENV=1
     compose_value "${ENV_VALUES[MONITORING_PTP_STACK]:-}"
-    OLD_STACK="${COMPOSE_VALUE}"
+    OLD_STACK="${COMPOSE_VALUE:-container}"
     compose_value "${ENV_VALUES[MONITORING_CONTAINER]:-}"
-    OLD_CONTAINER="${COMPOSE_VALUE}"
+    OLD_CONTAINER="${COMPOSE_VALUE:-${DEFAULT_CONTAINER_NAME}}"
+    OLD_CONTAINER="${OLD_CONTAINER#/}"
     compose_value "${ENV_VALUES[COMPOSE_PROJECT_NAME]:-}"
-    OLD_PROJECT="${COMPOSE_VALUE}"
+    OLD_PROJECT="${COMPOSE_VALUE:-${DEFAULT_PROJECT_NAME}}"
 }
 
 # The settings the deployment compose file interpolates, kept beside it: docker
@@ -1069,40 +1034,27 @@ write_env_file() {
 
 deploy() {
     local -a names=() files=()
-    local name old_stack="" old_container="" old_project="" running="" driver override config_var compose
+    local name running="" driver override config_var compose
     mkdir -p "${DEPLOY_DIR}"
-    # The stack and container of the deployment in place, as Compose runs them
-    # from its .env (the manifest's defaults when unset or empty), as read
-    # before any change (check_deployed_env).
-    if [ "${OLD_ENV}" = "1" ]; then
-        old_stack="${OLD_STACK:-container}"
-        old_container="${OLD_CONTAINER}"
-        old_project="${OLD_PROJECT}"
-    fi
-    old_container="${old_container:-${DEFAULT_CONTAINER_NAME}}"
-    old_container="${old_container#/}"
-    old_project="${old_project:-${DEFAULT_PROJECT_NAME}}"
-
     # Never two stacks (ADR 0022): Compose may start the PTP container before it
     # recreates the one that ran the stack, so that one stops first: the old
     # .env's container, also when the deployment was renamed, running or
     # restarting, and only the old project's monitoring service container by
     # that name (no one-off of docker compose run), stopped by its full ID
     # (ADR 0019, amendment 5). It stops before this deployment's files are
-    # written, so that a failed stop leaves the old .env for a retry. docker
-    # drops one leading '/' of a name, and its name filter is a regular
-    # expression: a name docker cannot hold names no container, and a '.' of a
-    # valid one is matched literally.
-    if [ "${PTP_STACK}" = "ptp-container" ] && [ "${old_stack}" = "container" ] \
-            && [[ "${old_container}" =~ ^[${ALNUM}][${ALNUM}_.-]+$ ]]; then
-        running="$(docker ps -q --no-trunc --filter "name=^${old_container//./\\.}\$" \
-            --filter "label=com.docker.compose.project=${old_project}" \
+    # written, so that a failed stop leaves the old .env for a retry. docker's
+    # name filter is a regular expression: a name docker cannot hold names no
+    # container, and a '.' of a valid one is matched literally.
+    if [ "${PTP_STACK}" = "ptp-container" ] && [ "${OLD_STACK}" = "container" ] \
+            && [[ "${OLD_CONTAINER}" =~ ^[${ALNUM}][${ALNUM}_.-]+$ ]]; then
+        running="$(docker ps -q --no-trunc --filter "name=^${OLD_CONTAINER//./\\.}\$" \
+            --filter "label=com.docker.compose.project=${OLD_PROJECT}" \
             --filter label=com.docker.compose.service=monitoring \
             --filter label=com.docker.compose.oneoff=False \
             --filter status=running --filter status=restarting)"
     fi
     if [ -n "${running}" ]; then
-        log "Stopping ${old_container}, which runs the PPS/PTP stack, before the PTP container starts..."
+        log "Stopping ${OLD_CONTAINER}, which runs the PPS/PTP stack, before the PTP container starts..."
         docker stop -t "${STOP_TIMEOUT_S}" "${running}"
     fi
 
