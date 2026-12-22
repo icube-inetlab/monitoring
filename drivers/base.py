@@ -189,12 +189,12 @@ class RecordDevice(Protocol):
     def read(self) -> Chunk:
         """Return the next item for :meth:`lines` within 0.5 s, so a stop is never held up.
 
-        The item is a raw chunk, or, once, when the port failed, a marker of
+        The item is a raw chunk, or, once, when a read failed, a marker of
         the device's own that :meth:`lines` turns into the output's end; the
         call after it raises.
 
         Raises:
-            DeviceInitError: the port failed; the reader sends it to the parent.
+            DeviceInitError: a read failed; the reader sends it to the parent.
         """
 
     # Collector process.

@@ -1,23 +1,9 @@
 """The Nordic PPK2 behind the driver interface (ADR 0013 S3).
 
-``DRIVER`` is what :func:`drivers.registry.load_driver` returns for ``ppk2``.
-Detection, open, calibration and configuration came from ``monitor.py`` with
-their logic unchanged and log through the same ``PPK2 USB`` logger, so a
-successful run logs and retries as before. Two adaptations fit them to the
-detect/open split: :func:`open_ppk2` first opens the port detection reported,
-and :func:`configure_device` leaves DUT power to :meth:`Ppk2Device.power_on`.
-
-Since S5 detection reports every connected PPK2 and the caller chooses one
-(``--device``); a re-detection inside :func:`open_ppk2` follows the chosen
-serial. Failures raise the driver errors of :mod:`drivers.errors` instead of
-exiting.
-
-:class:`Ppk2Device` implements :class:`drivers.base.Device`. It is opened in
-the parent and reaches the reader and the collector through ``fork``, so its
-``reader_session()`` has nothing to open: it flushes stale input, as the reader
-did before S4, and stops measuring once the reads end. ``read()`` and
-``decode()`` are the driver's ``get_data`` and ``get_samples`` plus
-``digital_channels``, called exactly as before.
+Detection lists every PPK2; if the chosen one re-enumerates over USB,
+:func:`open_ppk2` follows its serial number to the new port. The parent opens
+and calibrates the device, which the reader and the collector inherit through
+``fork``.
 """
 
 import logging
@@ -210,11 +196,9 @@ class Ppk2Device:
 
         Bytes left over from a previous session would be decoded as samples of
         this one. Measuring starts in the parent (:meth:`start`) and stops here,
-        error included, as soon as the reads end: the parent's :meth:`stop`
-        follows only once the collector has drained the queue, tens of seconds
-        at full rate, and until then the PPK2 would sample into a port nobody
-        reads. Inside a hold the port stays open, and the next run would start
-        on the samples the PPK2 queued meanwhile (ADR 0013, A24).
+        error included, as soon as the reads end: inside a hold the port stays
+        open, and the next run would start on the samples the PPK2 queued
+        meanwhile (ADR 0013, A24).
         """
         if self.api.ser.in_waiting:
             self.api.ser.reset_input_buffer()

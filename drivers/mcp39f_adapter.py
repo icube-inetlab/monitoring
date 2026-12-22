@@ -81,11 +81,6 @@ def _port_error(error: PortError) -> DeviceNotFoundError | DeviceInitError:
     return _port_error_as(DeviceInitError, error)
 
 
-def _lost_port_error(error: PortError) -> DeviceInitError:
-    """Every port failure during a run means that the run cannot continue."""
-    return _port_error_as(DeviceInitError, error)
-
-
 def _probe_error(error: BaseException, unit: Mcp39fUnit) -> BaseException:
     """The monitoring error for a failure while probing or setting up the chip."""
     if isinstance(error, PortError):
@@ -127,17 +122,6 @@ def _load(settings: DeviceSettings) -> Mcp39fConfig:
         raise _config_error(error) from error
 
 
-def _selection(unit: Mcp39fUnit, settings: DeviceSettings) -> Selection:
-    """Validate channels and averaging before opening the port."""
-    try:
-        ids = None if settings.channels is None else parse_channel_ids(settings.channels)
-        if settings.rows_per_s is not None:
-            check_rows_per_s(settings.rows_per_s)
-        return select(unit, settings.output_format or DEFAULT_OUTPUT_FORMAT, ids)
-    except (ConfigError, UsageError) as error:
-        raise _config_error(error) from error
-
-
 class Mcp39fDevice:
     """An open, probed MCP39F511N as a records device."""
 
@@ -147,8 +131,6 @@ class Mcp39fDevice:
         self.selection = selection
         self.rows_per_s = rows_per_s
         self.meter = meter
-        # The accumulation interval N the run's -s picks, set by start().
-        self.accumulation_n = accumulation_n_for(rows_per_s)
         self.plain_lines = selection.fmt == "rich"
         # Reader state is built after the fork; collector state at its first reading.
         self._poller: Poller | None = None
@@ -162,14 +144,15 @@ class Mcp39fDevice:
         """A no-op: the DUT is mains-powered."""
 
     def start(self) -> None:
-        """Set the run's N on the chip (ADR 0024); polling starts in the reader process.
+        """Set the N the run's -s picks on the chip (ADR 0024); polling starts in the reader process.
 
         Writes only when the chip holds another N, then reads it back. Runs
         before the workers fork, so both inherit the meter as set. On any
         failure the port is released before the error propagates.
         """
         try:
-            self.meter = set_accumulation_n(self.port, self.meter, self.accumulation_n)
+            self.meter = set_accumulation_n(self.port, self.meter,
+                                            accumulation_n_for(self.rows_per_s))
         except BaseException as error:
             _release(self.port)
             mapped = _probe_error(error, self.selection.device)
@@ -207,7 +190,8 @@ class Mcp39fDevice:
         try:
             return self._poller.poll()
         except PortError as error:
-            self._lost = _lost_port_error(error)
+            # The run cannot go on, whatever the kind (a vanished port too).
+            self._lost = _port_error_as(DeviceInitError, error)
             return PORT_LOST
         except ProbeError as error:
             self._lost = DeviceInitError(f"{self.port.path}: {error}", driver=NAME, model=MODEL)
@@ -260,9 +244,12 @@ class Mcp39fDriver:
         """
         try:
             unit = _load(settings).device(info.serial)
-        except UsageError as error:
+            ids = None if settings.channels is None else parse_channel_ids(settings.channels)
+            if settings.rows_per_s is not None:
+                check_rows_per_s(settings.rows_per_s)
+            selection = select(unit, settings.output_format or DEFAULT_OUTPUT_FORMAT, ids)
+        except (ConfigError, UsageError) as error:
             raise _config_error(error) from error
-        selection = _selection(unit, settings)
         try:
             port = SerialPort(unit.port)
         except PortError as error:

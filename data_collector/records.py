@@ -30,7 +30,7 @@ def data_collector_records(file_value: str | None, samples_per_sec: int | None,
         device: the opened records device, whose lines() turns each chunk into
             output lines and final_lines() returns those held to the end
         q: queue of the reader's items, each paired with its system read time:
-            raw chunks, and once, when the port failed, the device's marker
+            raw chunks, and once, when a read failed, the device's marker
             (:meth:`drivers.base.RecordDevice.read`)
         output_addr: optional (host, port); when set, the lines are streamed to
             that TCP endpoint instead of a file/stdout (service mode)

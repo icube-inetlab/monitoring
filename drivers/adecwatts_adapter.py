@@ -24,7 +24,6 @@ from enum import Enum
 
 from adecwatts.averaging import check_rows_per_s
 from adecwatts.config import Config as AdecwattsConfig
-from adecwatts.config import Device as AdecwattsUnit
 from adecwatts.config import load_config
 from adecwatts.errors import (
     ConfigError,
@@ -88,11 +87,6 @@ def _port_error(error: PortError) -> DeviceNotFoundError | DeviceInitError:
     return _port_error_as(DeviceInitError, error)
 
 
-def _lost_port_error(error: PortError) -> DeviceInitError:
-    """A port failure while reading: the run cannot go on, whatever the kind (a vanished port too)."""
-    return _port_error_as(DeviceInitError, error)
-
-
 def _load(settings: DeviceSettings) -> AdecwattsConfig:
     """The configuration the run names."""
     if settings.config_path is None:
@@ -101,17 +95,6 @@ def _load(settings: DeviceSettings) -> AdecwattsConfig:
     try:
         return load_config(settings.config_path)
     except ConfigError as error:
-        raise _config_error(error) from error
-
-
-def _selection(unit: AdecwattsUnit, settings: DeviceSettings) -> Selection:
-    """The channels and series the run writes, checked before the port is opened."""
-    try:
-        ids = None if settings.channels is None else parse_channel_ids(settings.channels)
-        if settings.rows_per_s is not None:
-            check_rows_per_s(settings.rows_per_s)
-        return select(unit, settings.output_format or DEFAULT_OUTPUT_FORMAT, ids)
-    except (ConfigError, UsageError) as error:
         raise _config_error(error) from error
 
 
@@ -183,7 +166,8 @@ class AdecwattsDevice:
         try:
             return self.port.read()
         except PortError as error:
-            self._lost = _lost_port_error(error)
+            # The run cannot go on, whatever the kind (a vanished port too).
+            self._lost = _port_error_as(DeviceInitError, error)
             return PORT_LOST
 
     # Collector process.
@@ -235,9 +219,12 @@ class AdecwattsDriver:
         """
         try:
             unit = _load(settings).device(info.serial)
-        except UsageError as error:
+            ids = None if settings.channels is None else parse_channel_ids(settings.channels)
+            if settings.rows_per_s is not None:
+                check_rows_per_s(settings.rows_per_s)
+            selection = select(unit, settings.output_format or DEFAULT_OUTPUT_FORMAT, ids)
+        except (ConfigError, UsageError) as error:
             raise _config_error(error) from error
-        selection = _selection(unit, settings)
         try:
             port = SerialPort(unit.port)
         except PortError as error:
