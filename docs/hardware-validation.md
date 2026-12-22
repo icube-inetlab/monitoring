@@ -46,7 +46,7 @@ As of 2026-11-06.
 | `--power-only`, `--stop` | pass (A10); `power_only`, `stop` through the service (A19); both before ADR 0020; since ADR 0020, `--stop` refused and `--power-off` ending `--power-only`, and `power_only`, a stale `stop`, `power_off` refused mid-run then `powered_off`, through the service on `custom-22` (ADR 0020, bench validation) | not applicable: no DUT power control | `--power-only` refused; the service's `stop` mid-run: pass, the summary and every row received (P5) |
 | DUT power held across acquisitions (`power_only`, then `start`/`stop`) | pass on `wifi-sut-1` at 1000 S/s and 10 kS/s, PPS/PTP, the card as a passive load (ADR 0014, bench validation), and again after the tech-debt fixes (A1), both with the node's PTP client masterless; with the card associated and under load (an unlimited UDP flood and a phased load) across 12 starts and stops in one hold (ADR 0014 A2); again across three acquisitions up to full rate, with a consumer on the node (A20); on `custom-22` through its tunnel at 1000 S/s and 10 kS/s (A23); runs inside a hold start on their own samples since `fdcdc9e`, on the PPK2's queue before (A24) | not applicable: no DUT power control | not applicable: no DUT power control |
 | Every row of a run reaches a consumer behind a slow link (`last_run.rows`) | pass on `custom-22` at full rate, PPS/PTP, through an SSH forward and through a 1 MB/s link (ADR 0018, bench validation) | lost 8 s of rows through `wifi-sut-1`'s tunnel at full rate before ADR 0018 (A17); not run since | every service run's rows all received on the dev PC, 2384631 in the 30-min soak (P5); no slow link tried |
-| Unplugged mid-run: clean teardown | - | pending: someone at the bench | the driver's capture ends on the lost port, exit 1 (P5, H17, master off); through monitoring: not run |
+| Unplugged mid-run: clean teardown | pass, by a reset of the unit (`a8f99ee`): exit status 1, `process.pid` removed, the next `--check` ok | pending: someone at the bench | the driver's capture ends on the lost port, exit 1 (P5, H17, master off); through monitoring: not run |
 | Next run after a SIGKILLed reader | - | pass (A5) | pending: not in H2-H19 |
 | Golden master | pass (default tier, A10); the collector's file on a 60 s capture from `wifi-sut-1` with its read times (A22); regenerated for ADR 0026's rows, pass on arm64 on `custom-22` and `custom-23` | pending: `convert.py`'s, after the DC reference | the driver's replay fixtures, against an independent decoder (default tier) |
 | V3, both drivers on one host | pending: no host carries both devices | | - |
@@ -78,7 +78,9 @@ passes through the processes and `process.pid` (`--stop` refused,
 neither node's DUT showing it on USB. Step 1 gave 9517 passed and one failure,
 `tests/test_testptp_fetch.py`'s long `Retry-After` case: the nodes' curl
 8.14.1 exits 0 when it gives up retrying a 503. `2c7473e` judges that case by
-the HTTP status, and the file then passes on both nodes.
+the HTTP status, and the file then passes on both nodes. On `a8f99ee`
+(2026-12-22), after fixes to the error paths, the stops and the calibration
+read, steps 2 to 6 pass on both nodes, and steps 3 to 5 on `cm5`.
 
 The PicoScope 2205 MSO has not been on a bench yet: V2 runs on it in S15, and
 until then the driver refuses it as `unsupported_model`.
