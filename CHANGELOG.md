@@ -11,7 +11,21 @@ kept in the laboratory's internal repository.
 
 ### Runs and the service: failures reported, stops that drain
 
+Changed:
+- Ctrl-C ends an acquisition as `--stop` does: the last rows are written, the
+  DUT is powered off, `process.pid` is removed and the exit status is 0. It
+  lost the last rows and left `process.pid`, which refused the next run; a
+  `SIGINT` to `monitor.py` alone left its workers acquiring (ADR 0014, A8).
+
 Fixed:
+- PPK2: a run whose voltage or mode cannot be sent to the unit fails with
+  `device_init_failed`; it was only logged, and the run went on with the
+  previous ones.
+- Service: when the `monitor.py` of a run or a hold is killed from outside, its
+  workers are ended and the service goes back to `idle`; they went on
+  acquiring, the DUT powered, and `stop` never answered (ADR 0014, A9).
+- A PPS request the kernel refuses fails `pps-enable`, and the container's
+  entrypoint warns; both read as armed (ADR 0016, A4).
 - A reader that crashes or is killed (a PPK2 unplugged mid-run) ends the run
   with exit status 1, or `ended` with an `error` inside a hold, as `the
   acquisition's reader failed (exit code N)`; it was status 0, and without
