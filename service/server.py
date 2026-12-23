@@ -462,6 +462,7 @@ class MonitoringService:
         # Never report the previous session's lag against the new one.
         self._broker.reset()
         asyncio.create_task(self._reap(self._proc, self._session_id))
+        asyncio.create_task(stopping.kill_orphans(self._proc))
         if kind == "acquisition":
             self._begin_run(self._session_id, self._started_at, self._proc.wait())
         return {"status": "ok", "session_id": self._session_id, "argv": argv}

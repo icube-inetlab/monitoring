@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import signal
 import sys
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from service.server import MonitoringService
@@ -692,6 +695,134 @@ monitor.open_device = lambda config: (
 monitor.main(sys.argv[1:])
 '''.replace("@REPO@", str(Path(__file__).resolve().parent.parent))
 
+# The same, whose collector takes 0.1 s a chunk once the test creates
+# slow-decode: the reader reads one every 10 ms, so the queue grows by nine
+# chunks in that time, and the drain of a stop lasts.
+BACKLOGGED_MONITOR_FAKE_UNIT = REAL_MONITOR_FAKE_UNIT.replace(
+    'import sys, time\n', 'import os, sys, time\n').replace(
+    '    def decode(self, chunk):\n',
+    '    def decode(self, chunk):\n'
+    '        if os.path.exists("slow-decode"):\n'
+    '            time.sleep(0.1)\n')
+assert BACKLOGGED_MONITOR_FAKE_UNIT.count("slow-decode") == 1
+assert BACKLOGGED_MONITOR_FAKE_UNIT.startswith("import os,")
+
+# A session, a hold with --hold, that ends on its stop signal with exit status
+# @STATUS@ and leaves a child of its group at work, its PID in child.pid. The
+# child holds none of the session's streams; once the test creates release-child
+# (at most 30 s) it writes finished.txt and exits.
+LINGERING_MONITOR_TEMPLATE = '''\
+import json, os, signal, socket, sys, time
+
+ended = []
+signal.signal(signal.SIGALRM, lambda *a: ended.append(True))
+
+pid = os.fork()
+if pid == 0:
+    os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+    deadline = time.time() + 30
+    while not os.path.exists("release-child") and time.time() < deadline:
+        time.sleep(0.02)
+    open("finished.txt", "w").close()
+    os._exit(0)
+with open("child.pid", "w") as f:
+    f.write(str(pid))
+
+kind = "hold" if "--hold" in sys.argv else "acquisition"
+with open("process.pid", "w") as f:
+    f.write("%d\\n%s\\n" % (os.getpid(), kind))
+if kind == "hold":
+    print(json.dumps({"event": "ready", "serial": "FAKE0001"}), flush=True)
+else:
+    host, port = sys.argv[sys.argv.index("--output-addr") + 1].rsplit(":", 1)
+    s = socket.create_connection((host, int(port)))
+    for i in range(5):
+        s.sendall(("1718450000.%06d ; 7.8000\\n" % i).encode())
+while not ended:
+    time.sleep(0.02)
+os._exit(@STATUS@)
+'''
+
+# An acquisition whose worker is forked and not yet connected, as monitor.py's
+# collector at its start: the worker, its PID in worker.pid, connects only once
+# the test creates connect-late (at most 30 s), then delivers three rows of
+# 1718440000 and keeps its stream open. The next acquisition finds worker.pid
+# and is a plain one: five rows of 1718450000, exit status 0 on its stop signal.
+UNCONNECTED_WORKER_MONITOR = '''\
+import os, signal, socket, sys, time
+
+ended = []
+signal.signal(signal.SIGALRM, lambda *a: ended.append(True))
+host, port = sys.argv[sys.argv.index("--output-addr") + 1].rsplit(":", 1)
+
+
+def deliver(second, rows):
+    s = socket.create_connection((host, int(port)))
+    for i in range(rows):
+        s.sendall(("%d.%06d ; 7.8000\\n" % (second, i)).encode())
+    return s
+
+
+first = not os.path.exists("worker.pid")
+if first:
+    pid = os.fork()
+    if pid == 0:
+        deadline = time.time() + 30
+        while not os.path.exists("connect-late") and time.time() < deadline:
+            time.sleep(0.02)
+        stream = deliver(1718440000, 3)
+        while True:
+            time.sleep(0.05)
+    with open("worker.pid", "w") as f:
+        f.write(str(pid))
+with open("process.pid", "w") as f:
+    f.write("%d\\nacquisition\\n" % os.getpid())
+if not first:
+    stream = deliver(1718450000, 5)
+while not ended:
+    time.sleep(0.02)
+'''
+
+# A session, a hold with --hold, that only the service's SIGTERM to its group
+# ends: it has no process.pid (MODE "starting") or ignores the stop signal
+# ("deaf"), and dies at once of the SIGTERM. Its worker handles the SIGTERM as
+# the timestamp sender does, which releases its GPIO pin: it takes CLEANUP_S,
+# then writes cleaned.txt. The worker's PID is in worker.pid once its handler is
+# set. A hold's worker keeps the hold's stdout, as a forked worker does.
+SIGTERM_CLEANUP_TEMPLATE = '''\
+import json, os, signal, socket, sys, time
+
+MODE = "@MODE@"
+CLEANUP_S = 0.8
+
+
+def clean_up(*a):
+    time.sleep(CLEANUP_S)
+    open("cleaned.txt", "w").close()
+    os._exit(0)
+
+
+signal.signal(signal.SIGALRM, signal.SIG_IGN)
+if os.fork() == 0:
+    signal.signal(signal.SIGTERM, clean_up)
+    with open("worker.pid", "w") as f:
+        f.write(str(os.getpid()))
+    while True:
+        time.sleep(0.05)
+
+if MODE == "deaf":
+    with open("process.pid", "w") as f:
+        f.write(str(os.getpid()))
+if "--hold" in sys.argv:
+    print(json.dumps({"event": "ready", "serial": "FAKE0001"}), flush=True)
+else:
+    host, port = sys.argv[sys.argv.index("--output-addr") + 1].rsplit(":", 1)
+    s = socket.create_connection((host, int(port)))
+    s.sendall(("%.6f ; 7.8000\\n" % time.time()).encode())
+while True:
+    time.sleep(0.05)
+'''
+
 
 def hold_log(tmp_path: Path) -> list[dict]:
     """What a hold stand-in did: its commands, aborts and end, in order."""
@@ -718,6 +849,50 @@ def proc_alive(pid: int) -> bool:
     except (FileNotFoundError, ProcessLookupError):
         return False  # gone before the open, or between it and the read (ESRCH)
     return state != "Z"
+
+
+def group_alive(pgid: int) -> list[int]:
+    """The live processes of process group ``pgid``: a session's monitor.py and its workers."""
+    alive = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            state, _, group = (entry / "stat").read_text().rsplit(")", 1)[1].split()[:3]
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it ended meanwhile
+        if int(group) == pgid and state != "Z":
+            alive.append(int(entry.name))
+    return alive
+
+
+def kill_processes_in(directory: Path) -> None:
+    """SIGKILL every process whose working directory is ``directory``: a test's leftovers.
+
+    A service's sessions run in the test's own directory, workers included, so
+    this finds them whatever became of the process that forked them.
+    """
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            if os.readlink(entry / "cwd") == str(directory.resolve()):
+                os.kill(int(entry.name), signal.SIGKILL)
+        except OSError:
+            continue  # it ended meanwhile, or belongs to another user
+
+
+@asynccontextmanager
+async def guarded_service(tmp_path: Path, source: str) -> AsyncIterator[MonitoringService]:
+    """A service running ``source`` as its monitor.py; none of its processes outlives the block."""
+    service = make_service(tmp_path, source, "guarded_monitor.py")
+    await service.start_servers()
+    try:
+        yield service
+    finally:
+        # First: with a worker left behind, the service's own shutdown could hang.
+        kill_processes_in(tmp_path)
+        await asyncio.wait_for(service.aclose(), timeout=15)
 
 
 async def read_pid(path: Path, timeout: float = 5) -> int:

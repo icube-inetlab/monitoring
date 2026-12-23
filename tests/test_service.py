@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import resource
 import signal
 import socket
 import subprocess
@@ -27,8 +28,10 @@ from service.hold import HoldChannel
 from service.protocol import HoldSettings
 from service.server import MonitoringService
 from service_support import (
+    BACKLOGGED_MONITOR_FAKE_UNIT,
     BURST_MONITOR,
     CLOSED_HOLD,
+    DEAF_MONITOR,
     DISPATCHING_MONITOR,
     FAILING_HOLD,
     FAKE_HOLD,
@@ -40,6 +43,7 @@ from service_support import (
     HANDOFF_MONITOR,
     LAGGING_MONITOR,
     LATE_HOLD,
+    LINGERING_MONITOR_TEMPLATE,
     NEVER_READY_HOLD,
     READER_GONE_TEMPLATE,
     REAL_MONITOR_FAKE_UNIT,
@@ -49,8 +53,11 @@ from service_support import (
     SPLIT_MONITOR_TEMPLATE,
     STARTING_MONITOR,
     STRAY_MONITOR,
+    UNCONNECTED_WORKER_MONITOR,
     assert_pid_gone,
     cmd,
+    group_alive,
+    guarded_service,
     hold_log,
     make_service,
     proc_alive,
@@ -1783,6 +1790,392 @@ def test_a_stop_repeated_during_a_standalone_runs_drain_gets_the_same_reply(tmp_
             await service.aclose()
 
     asyncio.run(scenario())
+
+
+# A session whose monitor.py ALONE is killed from outside (kill -9 on its PID, the
+# OOM killer), through the real monitor.py and its real forked workers. They
+# survive it, with the device, the run's stream and a hold's stdout in hand: the
+# service has to end them, or it never learns that the session has ended.
+
+
+@pytest.fixture
+def no_core_dump():
+    """A soft limit of 1 byte for the processes a test crashes: no core file, no crash handler."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    resource.setrlimit(resource.RLIMIT_CORE, (0 if hard == 0 else 1, hard))
+    yield
+    resource.setrlimit(resource.RLIMIT_CORE, (soft, hard))
+
+
+async def hold_ready(cr, cw) -> None:
+    """Wait for the real hold to report its unit."""
+    await wait_status(cr, cw, lambda s: (s["hold"] or {}).get("device") == "FAKE0002", timeout=10)
+
+
+async def streaming_session(service, cr, cw, lines: LineCounter, kind: str) -> dict:
+    """An acquisition of the real monitor.py, inside a ``hold`` or ``standalone``, once it streams.
+
+    Returns the ``start`` reply, with the session's monitor.py as ``pid``.
+    """
+    if kind == "hold":
+        assert (await cmd(cr, cw, {"action": "power_only", "params": {}}))["status"] == "ok"
+        await hold_ready(cr, cw)
+    before = lines.lines
+    started = await cmd(cr, cw, {"action": "start", "params": {"samples": 100, "pps_ptp": False}})
+    assert started["status"] == "ok", started
+    await wait_until(lambda: lines.lines > before, "the run's first rows", timeout=15)
+    pid = service._proc.pid
+    # monitor.py leads the session's group; its collector and its reader are in it.
+    alive = group_alive(pid)
+    assert pid in alive and len(alive) == 3
+    return {**started, "pid": pid}
+
+
+async def assert_ended_with_its_workers(tmp_path, cr, cw, lines: LineCounter, run: dict,
+                                        rows: int | None = None) -> None:
+    """The service has ended the killed ``run`` for good: no process, idle, its rows counted."""
+    await wait_until(lambda: group_alive(run["pid"]) == [], "the session's workers to be gone")
+    idle = await wait_status(cr, cw, lambda s: s["state"] == "idle")
+    assert (idle["session_id"], idle["hold"]) == (None, None)
+    received = await lines.until_quiet()
+    assert received > 0
+    assert idle["last_run"] == {"session_id": run["session_id"], "rows": received}
+    if rows is not None:
+        assert rows == received
+    await wait_until(lambda: not (tmp_path / "process.pid").exists(), "process.pid to be removed")
+    # Nothing is left for a command to end, and asking changes nothing.
+    assert (await cmd(cr, cw, {"action": "stop"}))["code"] == "not_running"
+    assert await cmd(cr, cw, {"action": "power_off"}) == {"status": "ok", "stop": "already_off"}
+    assert await cmd(cr, cw, {"action": "status"}) == idle
+
+
+def run_with_service(tmp_path, source, scenario) -> None:
+    """Run ``scenario(service, lines, control)``: a line counter, and a maker of control clients.
+
+    Bounded, and every process of the sessions is killed at the end.
+    """
+    async def bounded():
+        async with guarded_service(tmp_path, source) as service:
+            reader, writer = await asyncio.open_connection(*service.data_addr)
+            await wait_consumers(service, 1)
+            lines = LineCounter(reader)
+            clients = [writer]
+
+            async def control():
+                cr, cw = await asyncio.open_connection(*service.control_addr)
+                clients.append(cw)
+                return cr, cw
+
+            await scenario(service, lines, control)
+            lines.close()
+            for w in clients:
+                w.close()
+
+    asyncio.run(asyncio.wait_for(bounded(), timeout=90))
+
+
+@pytest.mark.parametrize("kind, sig", [
+    ("hold", signal.SIGKILL), ("hold", signal.SIGSEGV), ("hold", signal.SIGABRT),
+    ("standalone", signal.SIGKILL),
+], ids=["hold-SIGKILL", "hold-SIGSEGV", "hold-SIGABRT", "standalone-SIGKILL"])
+def test_a_session_killed_from_outside_ends_with_its_workers(tmp_path, no_core_dump, kind, sig):
+    """monitor.py alone dies: its workers follow, and the node is idle within seconds."""
+    async def scenario(service, lines, control):
+        cr, cw = await control()
+        run = await streaming_session(service, cr, cw, lines, kind)
+        os.kill(run["pid"], sig)
+        await assert_ended_with_its_workers(tmp_path, cr, cw, lines, run)
+        assert service._proc.returncode == -sig
+
+    run_with_service(tmp_path, REAL_MONITOR_FAKE_UNIT, scenario)
+
+
+killed_sessions = pytest.mark.parametrize("kind", ["hold", "standalone"])
+
+
+@killed_sessions
+def test_a_stop_right_after_the_kill_from_outside_is_answered(tmp_path, kind):
+    """Sent before the service can have noticed the kill: ``terminated``, with the run's rows."""
+    async def scenario(service, lines, control):
+        cr, cw = await control()
+        run = await streaming_session(service, cr, cw, lines, kind)
+        os.kill(run["pid"], signal.SIGKILL)
+        stopped = await cmd(cr, cw, {"action": "stop"})
+        assert stopped == {"status": "ok", "stop": "terminated", "rows": stopped.get("rows")}
+        await assert_ended_with_its_workers(tmp_path, cr, cw, lines, run, stopped["rows"])
+
+    run_with_service(tmp_path, REAL_MONITOR_FAKE_UNIT, scenario)
+
+
+@killed_sessions
+def test_a_stop_pending_when_the_kill_from_outside_comes_is_answered(tmp_path, kind):
+    """The kill cuts the drain of a ``stop``: ``terminated``, to a ``stop`` repeated after it too.
+
+    The collector is slowed down first, so that rows are still queued when the
+    reader has ended, and the drain would go on for seconds.
+    """
+    async def scenario(service, lines, control):
+        cr, cw = await control()
+        other = await control()
+        run = await streaming_session(service, cr, cw, lines, kind)
+        (tmp_path / "slow-decode").touch()
+        # Some 0.1 s and nine more chunks queued for each of these rows.
+        slowed = lines.lines
+        await wait_until(lambda: lines.lines >= slowed + 8, "a backlog to build up", timeout=15)
+
+        pending = asyncio.create_task(cmd(cr, cw, {"action": "stop"}))
+        await wait_until(lambda: len(group_alive(run["pid"])) == 2, "the reader to stop")
+        assert not pending.done()
+        os.kill(run["pid"], signal.SIGKILL)
+        repeated = await cmd(*other, {"action": "stop"})
+        stopped = await pending
+        assert stopped == {"status": "ok", "stop": "terminated", "rows": stopped.get("rows")}
+        assert repeated == stopped
+        await assert_ended_with_its_workers(tmp_path, cr, cw, lines, run, stopped["rows"])
+
+    run_with_service(tmp_path, BACKLOGGED_MONITOR_FAKE_UNIT, scenario)
+
+
+@killed_sessions
+def test_sessions_run_normally_after_a_kill_from_outside(tmp_path, caplog, kind):
+    """A hold and its run, then a standalone run, each to its clean end.
+
+    The first is asked for from the kill on, until the service takes it: the
+    earliest a client can have it. The killed session's end, once logged, has
+    left the new one's process.pid alone.
+    """
+    caplog.set_level(logging.INFO, logger="service")
+    pid_file = tmp_path / "process.pid"
+
+    async def scenario(service, lines, control):
+        cr, cw = await control()
+        killed = await streaming_session(service, cr, cw, lines, kind)
+        killed_session = service._session_id
+        os.kill(killed["pid"], signal.SIGKILL)
+
+        deadline = asyncio.get_event_loop().time() + 5
+        while (held := await cmd(cr, cw, {"action": "power_only", "params": {}}))["status"] != "ok":
+            assert held["code"] == "already_running"
+            assert asyncio.get_event_loop().time() < deadline, "the node never came free"
+            await asyncio.sleep(0.02)
+        await hold_ready(cr, cw)
+        assert service._proc.pid != killed["pid"]
+        recorded = f"{service._proc.pid}\nhold\n"
+        assert pid_file.read_text() == recorded
+        await wait_until(lambda: f"session {killed_session} exited with code -9" in caplog.text,
+                         "the killed session's end to be logged")
+        assert pid_file.read_text() == recorded
+        assert group_alive(killed["pid"]) == []
+
+        async def run_and_stop(state_after: str) -> None:
+            before = await lines.until_quiet()
+            started = await cmd(cr, cw, {"action": "start",
+                                         "params": {"samples": 100, "pps_ptp": False}})
+            assert started["status"] == "ok", started
+            await wait_until(lambda: lines.lines > before, "the run's first rows", timeout=15)
+            assert pid_file.exists()
+            stopped = await cmd(cr, cw, {"action": "stop"})
+            assert stopped == {"status": "ok", "stop": "graceful", "rows": stopped.get("rows")}
+            assert await lines.until_quiet() - before == stopped["rows"]
+            status = await cmd(cr, cw, {"action": "status"})
+            assert (status["state"], status["last_run"]) == (state_after, {
+                "session_id": started["session_id"], "rows": stopped["rows"]})
+
+        await run_and_stop("powering")
+        assert pid_file.read_text() == recorded
+        assert await cmd(cr, cw, {"action": "power_off"}) == {"status": "ok",
+                                                              "stop": "powered_off"}
+        await run_and_stop("idle")
+        await wait_until(lambda: not pid_file.exists(), "process.pid to be removed")
+
+    run_with_service(tmp_path, REAL_MONITOR_FAKE_UNIT, scenario)
+
+
+def test_a_hold_killed_from_outside_while_powering_leaves_the_node_idle(tmp_path):
+    """No acquisition inside it, so no worker to end and no run to report."""
+    async def scenario(service, lines, control):
+        cr, cw = await control()
+        assert (await cmd(cr, cw, {"action": "power_only", "params": {}}))["status"] == "ok"
+        await hold_ready(cr, cw)
+        pid = service._proc.pid
+        os.kill(pid, signal.SIGKILL)
+        idle = await wait_status(cr, cw, lambda s: s["state"] == "idle")
+        assert (idle["session_id"], idle["hold"], idle["last_run"]) == (None, None, None)
+        assert group_alive(pid) == []
+        await wait_until(lambda: not (tmp_path / "process.pid").exists(), "process.pid to be removed")
+        assert (await cmd(cr, cw, {"action": "stop"}))["code"] == "not_running"
+        assert await cmd(cr, cw, {"action": "power_off"}) == {"status": "ok",
+                                                              "stop": "already_off"}
+
+    run_with_service(tmp_path, REAL_MONITOR_FAKE_UNIT, scenario)
+
+
+# LINGERING_MONITOR_TEMPLATE whose child keeps the session's stdout, as a forked worker does.
+_TO_DEVNULL = "    os.dup2(os.open(os.devnull, os.O_WRONLY), 1)\n"
+assert LINGERING_MONITOR_TEMPLATE.count(_TO_DEVNULL) == 1
+STDOUT_KEEPING_MONITOR = LINGERING_MONITOR_TEMPLATE.replace(_TO_DEVNULL, "").replace("@STATUS@", "0")
+
+
+def test_the_kill_of_a_dead_holds_workers_spares_the_next_session(tmp_path, monkeypatch):
+    """Killed while powering, a hold leaves the node free at once: before its group is killed.
+
+    A process it left keeps its stdout, so the kill waits for the poll, made long
+    enough here for the next hold to be up by then.
+    """
+    monkeypatch.setattr("service.stopping.STOP_POLL_INTERVAL_S", 2.0)
+
+    async def scenario(service, lines, control):
+        cr, cw = await control()
+
+        async def hold() -> dict:
+            held = await cmd(cr, cw, {"action": "power_only", "params": {}})
+            assert held["status"] == "ok", held
+            await wait_status(cr, cw, lambda s: s["hold"]["device"] == "FAKE0001")
+            return held
+
+        await hold()
+        killed = service._proc
+        left = await read_pid(tmp_path / "child.pid")
+        os.kill(killed.pid, signal.SIGKILL)
+        await wait_until(lambda: killed.returncode is not None, "the hold to be found dead")
+
+        held = await hold()
+        # Past the killed hold's poll, whenever it started.
+        await asyncio.sleep(2.5)
+        assert not proc_alive(left)
+        status = await cmd(cr, cw, {"action": "status"})
+        assert (status["state"], status["session_id"]) == ("powering", held["session_id"])
+        (tmp_path / "release-child").touch()
+        assert await cmd(cr, cw, {"action": "power_off"}) == {"status": "ok",
+                                                              "stop": "powered_off"}
+
+    run_with_service(tmp_path, STDOUT_KEEPING_MONITOR, scenario)
+
+
+def test_a_run_killed_before_its_stream_opens_leaves_the_next_no_worker_and_no_row(tmp_path,
+                                                                                   monkeypatch):
+    """With no stream to wait for, the node is idle at once: its workers must be gone as soon.
+
+    One left until the next poll, made far longer than the test here, would keep
+    the device and, connecting late, mix its rows into the next run's.
+    """
+    monkeypatch.setattr("service.stopping.STOP_POLL_INTERVAL_S", 60.0)
+
+    async def scenario(service, lines, control):
+        consumer = RecordingConsumer()
+        service._broker.add_consumer(consumer)
+        cr, cw = await control()
+        killed = await cmd(cr, cw, {"action": "start", "params": {}})
+        assert killed["status"] == "ok", killed
+        pid = await read_pid(tmp_path / "process.pid")
+        worker = await read_pid(tmp_path / "worker.pid")
+        assert proc_alive(worker)
+        # The killed run's poll is under way; the next run's own, and its stop, are short.
+        monkeypatch.setattr("service.stopping.STOP_POLL_INTERVAL_S", 0.05)
+        os.kill(pid, signal.SIGKILL)
+        idle = await wait_status(cr, cw, lambda s: s["state"] == "idle")
+        assert idle["last_run"] == {"session_id": killed["session_id"], "rows": 0}
+
+        (tmp_path / "connect-late").touch()
+        started = await cmd(cr, cw, {"action": "start", "params": {}})
+        assert started["status"] == "ok", started
+        await wait_until(lambda: b"1718450000.000004 ; 7.8000\n" in consumer.data,
+                         "the next run's rows")
+        await lines.until_quiet()  # time for a late row to show
+        assert consumer.data.decode().splitlines() == [
+            f"1718450000.{i:06d} ; 7.8000" for i in range(5)]
+        assert not proc_alive(worker), "the killed run's worker outlived it"
+        assert await cmd(cr, cw, {"action": "stop"}) == {"status": "ok", "stop": "graceful",
+                                                         "rows": 5}
+
+    run_with_service(tmp_path, UNCONNECTED_WORKER_MONITOR, scenario)
+
+
+def test_a_worker_deaf_to_sigterm_does_not_outlive_its_killed_session(tmp_path):
+    """Stuck in a driver call, it would keep the device: only a SIGKILL ends it."""
+    async def scenario(service, lines, control):
+        cr, cw = await control()
+        assert (await cmd(cr, cw, {"action": "start", "params": {}}))["status"] == "ok"
+        worker = await read_pid(tmp_path / "child.pid")
+        pid = await read_pid(tmp_path / "process.pid")
+        assert proc_alive(worker)
+        os.kill(pid, signal.SIGKILL)
+        await assert_pid_gone(worker)
+        await wait_status(cr, cw, lambda s: s["state"] == "idle")
+
+    run_with_service(tmp_path, DEAF_MONITOR, scenario)
+
+
+def test_an_ended_holds_open_stdout_never_costs_the_next_run_its_process_pid(tmp_path, caplog):
+    """A process the hold left keeps its stdout: the service logs the hold's end only later.
+
+    By then the next run has its own process.pid. Without it, the run's stop would
+    be a SIGTERM, which loses the measurements still queued.
+    """
+    caplog.set_level(logging.INFO, logger="service")
+    pid_file = tmp_path / "process.pid"
+
+    async def scenario(service, lines, control):
+        cr, cw = await control()
+        held = await cmd(cr, cw, {"action": "power_only", "params": {}})
+        assert held["status"] == "ok"
+        hold = await read_pid(pid_file)
+        exited = f"session {held['session_id']} exited with code 0"
+        os.kill(hold, signal.SIGALRM)  # it ends by itself
+        await wait_status(cr, cw, lambda s: s["state"] == "idle")
+
+        assert (await cmd(cr, cw, {"action": "start", "params": {}}))["status"] == "ok"
+        await wait_until(lambda: lines.lines == 5, "the run's rows")
+        recorded = f"{service._proc.pid}\nacquisition\n"
+        assert pid_file.read_text() == recorded
+        assert exited not in caplog.text
+
+        (tmp_path / "release-child").touch()
+        await wait_until(lambda: exited in caplog.text, "the hold's end to be logged")
+        assert pid_file.exists(), "the hold's end removed the run's process.pid"
+        assert pid_file.read_text() == recorded
+        assert await cmd(cr, cw, {"action": "stop"}) == {"status": "ok", "stop": "graceful",
+                                                         "rows": 5}
+        await wait_until(lambda: not pid_file.exists(), "process.pid to be removed")
+
+    run_with_service(tmp_path, STDOUT_KEEPING_MONITOR, scenario)
+
+
+@pytest.mark.parametrize("status", [0, 3])
+@pytest.mark.parametrize("start, end", [("start", "stop"), ("power_only", "power_off")],
+                         ids=["standalone", "hold"])
+def test_a_process_that_outlives_a_session_that_exited_is_left_alone(tmp_path, caplog, start, end,
+                                                                     status):
+    """monitor.py exited, whatever its status: nothing of its group is killed, nor waited for.
+
+    The session's end is logged and its process.pid removed at once, while a
+    process of its group is still at work; that process then finishes.
+    """
+    caplog.set_level(logging.INFO, logger="service")
+    outcome = {"stop": "powered_off"} if start == "power_only" else {
+        "stop": "terminated" if status else "graceful", "rows": 5}
+
+    async def scenario(service, lines, control):
+        cr, cw = await control()
+        assert (await cmd(cr, cw, {"action": start, "params": {}}))["status"] == "ok"
+        await read_pid(tmp_path / "process.pid")
+        child = await read_pid(tmp_path / "child.pid")
+        if start == "start":
+            await wait_until(lambda: lines.lines == 5, "the run's rows")
+
+        assert await cmd(cr, cw, {"action": end}) == {"status": "ok", **outcome}
+        exited = f"session {service._session_id} exited with code {status}"
+        await wait_until(lambda: exited in caplog.text and not (tmp_path / "process.pid").exists(),
+                         "the session's end", timeout=1)
+        assert (await cmd(cr, cw, {"action": "status"}))["state"] == "idle"
+        # Time for a kill that comes late to show.
+        await asyncio.sleep(1.0)
+        assert proc_alive(child)
+        (tmp_path / "release-child").touch()
+        await assert_pid_gone(child)
+        assert (tmp_path / "finished.txt").exists(), "it was killed"
+
+    run_with_service(tmp_path, LINGERING_MONITOR_TEMPLATE.replace("@STATUS@", str(status)), scenario)
 
 
 def _dispatching_service(tmp_path, hold_source: str) -> MonitoringService:

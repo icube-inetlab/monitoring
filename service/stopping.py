@@ -182,6 +182,24 @@ async def _abort_hold_acquisition(
     return "killed"
 
 
+async def kill_orphans(proc: asyncio.subprocess.Process) -> None:
+    """Once ``proc`` has exited, kill the workers it left if it was killed alone (ADR 0014 A9).
+
+    Killed from outside (``kill -9``, out of memory), a monitor.py leaves its
+    acquisition's workers running: they keep the device and, forked from a hold,
+    its stdout, so its end never shows. ``returncode`` is polled for the same
+    reason: ``proc.wait()`` returns only once the pipes are closed too. Without
+    pipes it returns at once, before another session can start.
+    """
+    exited = asyncio.ensure_future(proc.wait())
+    while proc.returncode is None:
+        await asyncio.wait({exited}, timeout=STOP_POLL_INTERVAL_S)
+    # Not after a SIGTERM: stop_session's went to the workers too, and the
+    # timestamp sender may still be releasing its pin.
+    if proc.returncode < 0 and proc.returncode != -signal.SIGTERM:
+        killpg_quiet(proc.pid, signal.SIGKILL)
+
+
 async def wait_for_stream_end(broker: DataBroker) -> bool:
     """Wait for an ended run's ingest stream to end, for as long as it delivers (ADR 0018).
 

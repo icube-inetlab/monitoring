@@ -22,12 +22,14 @@ from service_support import (
     LEAKY_MONITOR,
     READER_GONE_TEMPLATE,
     SECOND_ABORT_HOLD,
+    SIGTERM_CLEANUP_TEMPLATE,
     STALLED_HOLD,
     STALLED_MONITOR,
     STARTING_MONITOR,
     STUBBORN_POWER_ONLY,
     assert_pid_gone,
     cmd,
+    guarded_service,
     hold_log,
     make_service,
     proc_alive,
@@ -273,6 +275,49 @@ def test_stop_kills_a_group_deaf_to_sigterm(tmp_path, monkeypatch):
             await service.aclose()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("start, mode, end, reply", [
+    ("start", "starting", "stop", {"stop": "terminated", "rows": 1}),
+    ("start", "deaf", "stop", {"stop": "terminated", "rows": 1}),
+    ("power_only", "starting", "power_off", {"stop": "powered_off"}),
+    ("power_only", "deaf", "power_off", {"stop": "terminated"}),
+], ids=["run-without-pid", "run-deaf-to-the-stop", "hold-without-pid", "hold-deaf-to-the-stop"])
+def test_a_worker_cleans_up_after_the_services_sigterm(tmp_path, monkeypatch, start, mode, end,
+                                                       reply):
+    """monitor.py dies at once of the service's SIGTERM; its worker still ends its own way.
+
+    The timestamp sender releases its GPIO pin on that SIGTERM, which takes a
+    moment. Only a session killed from outside has its workers killed: the
+    service's own SIGTERM is no reason to SIGKILL them behind it.
+    """
+    if mode == "deaf":
+        monkeypatch.setattr("service.stopping.GRACEFUL_STOP_TIMEOUT_S", 0.5)
+        monkeypatch.setattr("service.stopping.POWER_ONLY_STOP_TIMEOUT_S", 0.5)
+
+    async def scenario():
+        async with guarded_service(tmp_path, SIGTERM_CLEANUP_TEMPLATE.replace("@MODE@", mode)) \
+                as service:
+            reader, writer = await asyncio.open_connection(*service.data_addr)
+            await wait_consumers(service, 1)
+            cr, cw = await asyncio.open_connection(*service.control_addr)
+            assert (await cmd(cr, cw, {"action": start, "params": {}}))["status"] == "ok"
+            worker = await read_pid(tmp_path / "worker.pid")
+            if start == "start":
+                await asyncio.wait_for(reader.readline(), timeout=5)
+            elif mode == "deaf":
+                await read_pid(tmp_path / "process.pid")
+            assert not (tmp_path / "cleaned.txt").exists()
+
+            assert await cmd(cr, cw, {"action": end}) == {"status": "ok", **reply}
+            assert service._proc.returncode == -signal.SIGTERM
+            await assert_pid_gone(worker)
+            assert (tmp_path / "cleaned.txt").exists(), "the worker was killed during its clean-up"
+            assert (await cmd(cr, cw, {"action": "status"}))["state"] == "idle"
+            for w in (writer, cw):
+                w.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=60))
 
 
 def test_a_stop_before_process_pid_reports_terminated(tmp_path):
