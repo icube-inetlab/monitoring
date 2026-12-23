@@ -24,13 +24,13 @@ fork's pull request gets no run), on the project's self-hosted runner, as root
 in the `ghcr.io/astral-sh/uv:python3.12-bookworm-slim` image; the `picoscope`
 extra brings numpy, which the PicoScope driver's conversion tests need (they are
 skipped without it). The job first installs shellcheck and curl: the shellcheck
-tests of `test_setup_sh.py` and `test_install_sh.py` (`shellcheck -S error`)
-fail without it when `CI` is set and not empty (GitHub Actions sets `CI=true`),
-and skip without it elsewhere (ADR 0019, amendment 1, item 4; the rule is
-`ci_support.py`'s, applied with its own messages by `shellcheck_support.py`). The job
-also generates the fr_FR.UTF-8 locale (C.UTF-8 is built in): the wizard's
-C.UTF-8 and fr_FR.UTF-8 cases in `test_setup_sh.py` fail without their locale
-when `CI` is set and not empty, and skip without it elsewhere (the same rule). The `install` tier only needs a Docker daemon: it
+tests of `test_setup_sh.py`, `test_install_sh.py`, `test_pps_enable_sh.py` and
+`test_entrypoint_sh.py` (`shellcheck -S error`) fail without it when `CI` is set
+and not empty (GitHub Actions sets `CI=true`), and skip without it elsewhere
+(ADR 0019, amendment 1, item 4; the rule is `ci_support.py`'s, applied with its
+own messages by `shellcheck_support.py`). The job also generates the fr_FR.UTF-8
+locale (C.UTF-8 is built in): the wizard's C.UTF-8 and fr_FR.UTF-8 cases in
+`test_setup_sh.py` fail without their locale when `CI` is set and not empty, and skip without it elsewhere (the same rule). The `install` tier only needs a Docker daemon: it
 runs on demand (`workflow_dispatch`) through `.github/workflows/install-tier.yml`,
 on the same runner with the host's Docker daemon, and that workflow fails when
 the tier's build test is skipped. The `ppk2`, `rpi4` and `docker` tiers need the physical

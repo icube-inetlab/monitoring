@@ -1,13 +1,13 @@
-"""The shellcheck rule of the installers' tests (ADR 0019, amendment 1, item 4).
+"""The rule of the shellcheck tests (ADR 0019, amendment 1, item 4).
 
 In CI (``CI`` set and not empty) a missing shellcheck fails the test, since the
 ``pytest`` job installs it; elsewhere it skips; present, it runs
 ``shellcheck -S error <script>``, bounded, in CI or not.
 
-Checked twice: ``shellcheck_support`` called directly, and the two shellcheck
-tests of ``test_setup_sh.py`` and ``test_install_sh.py`` run by a child pytest.
+Checked twice: ``shellcheck_support`` called directly, and the scripts'
+shellcheck tests (``SHELLCHECK_TESTS``) run by a child pytest.
 Each run sees a PATH without the host's shellcheck: an empty directory, a
-directory holding only ``bash`` (the setup.sh tests need it), or a stub
+directory holding only ``bash`` and ``sh`` (the scripts' tests need them), or a stub
 shellcheck that logs its arguments and exits with a given status.
 """
 
@@ -34,11 +34,15 @@ FORMER_FORGE = "git" + "lab"
 CI_MESSAGE = ("shellcheck is required in CI (CI is set) but is not on PATH: "
               "the pytest job of .github/workflows/ci.yml installs it")
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-INSTALLER_TESTS = {
+SHELLCHECK_TESTS = {
     "tests/test_setup_sh.py::test_setup_sh_shellcheck_clean_at_error_level":
         REPO_ROOT / "setup.sh",
     "tests/test_install_sh.py::test_install_sh_shellcheck_clean_at_error_level":
         REPO_ROOT / "install.sh",
+    "tests/test_pps_enable_sh.py::test_pps_enable_sh_shellcheck_clean_at_error_level":
+        REPO_ROOT / "services" / "pps-enable.sh",
+    "tests/test_entrypoint_sh.py::test_entrypoint_sh_shellcheck_clean_at_error_level":
+        REPO_ROOT / "docker" / "entrypoint.sh",
 }
 
 
@@ -185,11 +189,11 @@ class TestShellcheckPresent:
         assert time.monotonic() - start < 10
 
 
-def run_installer_tests(tmp_path: Path, path: Path, ci: str | None) -> dict[str, tuple[str, str]]:
-    """The two installer shellcheck tests run by a child pytest with PATH=``path``;
-    each node id mapped to its outcome (passed, skipped, failed, error) and message."""
+def run_shellcheck_tests(tmp_path: Path, path: Path, ci: str | None) -> dict[str, tuple[str, str]]:
+    """``SHELLCHECK_TESTS`` run by a child pytest with PATH=``path``; each node id
+    mapped to its outcome (passed, skipped, failed, error) and message."""
     report = tmp_path / "report.xml"
-    # Neither the outer run's CI nor its PYTEST_ADDOPTS (a -k would deselect both).
+    # Neither the outer run's CI nor its PYTEST_ADDOPTS (a -k would deselect them).
     env = {key: value for key, value in os.environ.items()
            if key not in ("CI", "PYTEST_ADDOPTS")}
     env["PATH"] = str(path)
@@ -197,7 +201,7 @@ def run_installer_tests(tmp_path: Path, path: Path, ci: str | None) -> dict[str,
         env["CI"] = ci
     child = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q",
-         f"--junitxml={report}", *INSTALLER_TESTS],
+         f"--junitxml={report}", *SHELLCHECK_TESTS],
         cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
         timeout=CHILD_TIMEOUT_S)
     assert report.exists(), child.stdout + child.stderr
@@ -215,29 +219,30 @@ def run_installer_tests(tmp_path: Path, path: Path, ci: str | None) -> dict[str,
 
 
 @pytest.fixture
-def bash_only(tmp_path) -> Path:
-    """A directory holding only ``bash``, which the setup.sh tests require."""
+def shells_only(tmp_path) -> Path:
+    """A directory holding only ``bash`` and ``sh``, which the scripts' tests require."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("bash not available")
-    (bin_dir / "bash").symlink_to(bash)
+    for name in ("bash", "sh"):
+        shell = shutil.which(name)
+        if shell is None:
+            pytest.skip(f"{name} not available")
+        (bin_dir / name).symlink_to(shell)
     return bin_dir
 
 
-class TestTheInstallerShellcheckTests:
-    """``test_setup_sh.py`` and ``test_install_sh.py`` follow the rule."""
+class TestTheShellcheckTests:
+    """Each of ``SHELLCHECK_TESTS`` follows the rule."""
 
-    def test_without_shellcheck_outside_ci_both_skip(self, tmp_path, bash_only):
-        outcomes = run_installer_tests(tmp_path, bash_only, ci=None)
+    def test_without_shellcheck_outside_ci_all_skip(self, tmp_path, shells_only):
+        outcomes = run_shellcheck_tests(tmp_path, shells_only, ci=None)
         assert outcomes == {
-            node: ("skipped", "shellcheck not installed") for node in INSTALLER_TESTS}
+            node: ("skipped", "shellcheck not installed") for node in SHELLCHECK_TESTS}
 
-    def test_without_shellcheck_in_ci_both_fail_naming_the_ci_job(self, tmp_path, bash_only):
-        outcomes = run_installer_tests(tmp_path, bash_only, ci="true")
+    def test_without_shellcheck_in_ci_all_fail_naming_the_ci_job(self, tmp_path, shells_only):
+        outcomes = run_shellcheck_tests(tmp_path, shells_only, ci="true")
         assert {node: result for node, (result, _) in outcomes.items()} == {
-            node: "failed" for node in INSTALLER_TESTS}
+            node: "failed" for node in SHELLCHECK_TESTS}
         for _, message in outcomes.values():
             assert "shellcheck is required in CI" in message
             assert ".github/workflows/ci.yml" in message
@@ -247,29 +252,29 @@ class TestTheInstallerShellcheckTests:
             assert message == f"Failed: {CI_MESSAGE}"
 
     @pytest.mark.parametrize("ci", [None, "true"])
-    def test_with_shellcheck_both_run_it_on_their_script(self, tmp_path, bash_only, ci):
+    def test_with_shellcheck_each_runs_it_on_its_script(self, tmp_path, shells_only, ci):
         log = tmp_path / "log"
-        stub_shellcheck(bash_only, log)
-        outcomes = run_installer_tests(tmp_path, bash_only, ci=ci)
+        stub_shellcheck(shells_only, log)
+        outcomes = run_shellcheck_tests(tmp_path, shells_only, ci=ci)
         assert {node: result for node, (result, _) in outcomes.items()} == {
-            node: "passed" for node in INSTALLER_TESTS}
+            node: "passed" for node in SHELLCHECK_TESTS}
         assert sorted(runs(log)) == sorted(
-            ["-S", "error", str(script)] for script in INSTALLER_TESTS.values())
+            ["-S", "error", str(script)] for script in SHELLCHECK_TESTS.values())
 
-    def test_a_finding_fails_both(self, tmp_path, bash_only):
-        stub_shellcheck(bash_only, tmp_path / "log", status=1, finding="SC2168 (error)")
-        outcomes = run_installer_tests(tmp_path, bash_only, ci=None)
+    def test_a_finding_fails_all(self, tmp_path, shells_only):
+        stub_shellcheck(shells_only, tmp_path / "log", status=1, finding="SC2168 (error)")
+        outcomes = run_shellcheck_tests(tmp_path, shells_only, ci=None)
         assert {node: result for node, (result, _) in outcomes.items()} == {
-            node: "failed" for node in INSTALLER_TESTS}
+            node: "failed" for node in SHELLCHECK_TESTS}
         for _, message in outcomes.values():
             assert "SC2168 (error)" in message
 
-    def test_an_unreadable_script_fails_both(self, tmp_path, bash_only):
+    def test_an_unreadable_script_fails_all(self, tmp_path, shells_only):
         # As real shellcheck on a missing file: status 2, its error on stderr only.
-        stub_shellcheck(bash_only, tmp_path / "log", status=2,
+        stub_shellcheck(shells_only, tmp_path / "log", status=2,
                         then="printf '%s' 'openBinaryFile: does not exist' >&2")
-        outcomes = run_installer_tests(tmp_path, bash_only, ci=None)
+        outcomes = run_shellcheck_tests(tmp_path, shells_only, ci=None)
         assert {node: result for node, (result, _) in outcomes.items()} == {
-            node: "failed" for node in INSTALLER_TESTS}
+            node: "failed" for node in SHELLCHECK_TESTS}
         for _, message in outcomes.values():
             assert "openBinaryFile: does not exist" in message

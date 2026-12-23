@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+from shellcheck_support import shellcheck_at_error_level
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ENTRYPOINT = REPO_ROOT / "docker" / "entrypoint.sh"
 PTP4L_COMPAT = REPO_ROOT / "services" / "ptp4l-compat.sh"
@@ -37,6 +39,12 @@ def test_the_scripts_are_executable_and_parse(path):
     assert os.access(path, os.X_OK), f"{path.name} is not executable"
     result = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_entrypoint_sh_shellcheck_clean_at_error_level():
+    # Without shellcheck: fails in CI (ADR 0019, amendment 1, item 4), skips elsewhere.
+    result = shellcheck_at_error_level(ENTRYPOINT)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def start_ptp_stack(tmp_path, stack=None, device=True):

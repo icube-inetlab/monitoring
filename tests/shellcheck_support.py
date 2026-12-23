@@ -1,4 +1,4 @@
-"""shellcheck for the installers' tests (ADR 0019, amendment 1, item 4).
+"""shellcheck for the scripts' tests (ADR 0019, amendment 1, item 4).
 
 One rule for every shellcheck test, ``ci_support``'s: in CI (``CI`` set and
 not empty; GitHub Actions sets ``CI=true``) a missing shellcheck fails the

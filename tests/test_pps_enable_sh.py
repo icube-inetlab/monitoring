@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from shellcheck_support import shellcheck_at_error_level
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PPS_ENABLE = REPO_ROOT / "services" / "pps-enable.sh"
 PPS_ENABLE_UNIT = REPO_ROOT / "services" / "pps-enable.service"
@@ -108,6 +110,12 @@ def test_the_script_is_executable_and_parses():
     assert os.access(PPS_ENABLE, os.X_OK), f"{PPS_ENABLE.name} is not executable"
     result = subprocess.run(["sh", "-n", str(PPS_ENABLE)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_pps_enable_sh_shellcheck_clean_at_error_level():
+    # Without shellcheck: fails in CI (ADR 0019, amendment 1, item 4), skips elsewhere.
+    result = shellcheck_at_error_level(PPS_ENABLE)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 class TestRearm:
