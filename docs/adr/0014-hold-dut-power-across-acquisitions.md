@@ -656,3 +656,44 @@ neither host showing a DUT on USB.
 PPS/PTP: `stop`, sent right after the kill, answered `terminated`, the workers
 gone after 0.02 s, `idle`, a second `stop` `not_running`, and the next run
 streaming 0.9 s (PPS/PTP: 2.7 s) after its start.
+
+### A10 -- A run ends when its collector or its reader dies (2026-12-23)
+
+- **Gap.** Two deaths with the queue's pipe full still hung a run for ever, a
+  hold with the DUT powered.
+  - *The collector's.* A1's check, `is_alive()`, still says True for an instant
+    while the collector exits, and a collector can also die once the `None`
+    sentinel is queued. Nobody reads the sentinel then: the queue's feeder
+    thread stays blocked on the pipe, and the process's exit, or the hold's
+    `join_thread()`, waits for it. 3 to 16 of 300 runs under load.
+  - *The reader's.* Killed while its write waits for room, it leaves the queue's
+    lock held, and half a chunk in the pipe if the chunk is larger than a page
+    (the PicoScope's; the PPK2's 1 KiB reads go in whole): no sentinel can
+    follow, and the collector waits for good. It happened every time, and is the
+    likely out-of-memory case: a collector that falls behind fills the pipe, and
+    the backlog grows in the reader's memory.
+- **Decision (maintainer, 2026-12-23).** The run ends in every case, with status
+  1 or an `error` in `ended`, as A3 and A7 say. When it is the reader that was
+  killed, the rows of every chunk whole in the pipe are written; the backlog in
+  its memory is lost with it.
+- **How.** The collector's process sentinel replaces `is_alive()`, and the queue
+  of a collector that failed is no longer waited for (`cancel_join_thread`).
+  After a reader that failed, `stop_workers` queues no `None`: it closes the
+  parent's writing end of the pipe, the last one, and `RunQueue.get` turns the
+  end of the pipe, half a chunk before it or not, into the `None` the collectors
+  end on. A run whose reader ends normally still ends on the sentinel, so it
+  does not depend on every copy of the writing end being closed.
+- **Rejected.** To give the collector 10 s once the pipe is empty, then terminate
+  it: it lost what a `-f` file still buffered and the last averaged row, waited
+  for nothing, and left a blocked thread in the hold.
+- **Accepted.** Inside a hold, a collector that dies with the sentinel waiting for
+  room leaves its feeder thread blocked, as A1 accepts for an abort during the
+  drain. `RunQueue` and `stop_workers` use the queue's private `_writer`, which
+  Python 3.12 to 3.14 have.
+
+**Bench (2026-12-23)**, on the x86_64 dev PC, a PPK2 in ampere-meter mode
+(`--no-pps-ptp -s 1000`), the collector stopped for 1 s, then the reader killed
+and the collector resumed. Before, by `SIGKILL` or `SIGTERM`: still running 20 s
+later, `process.pid` left. After: status 1 in 0.11 s, "the acquisition's reader
+failed (exit code -9)" (or -15), nothing left, the next run complete. A collector
+killed under the run or during `--stop`: status 1 in less than 0.1 s.
