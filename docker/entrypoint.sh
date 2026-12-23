@@ -34,10 +34,20 @@ PPS_REARM_INTERVAL="${PPS_REARM_INTERVAL:-2}"
 
 log() { echo "[entrypoint] $*"; }
 
+# testptp exits 0 even when the kernel refuses its request, and says so on stderr
+# alone: anything there is a failure. Its stdout is not checked (the wording of
+# "okay" is upstream's).
+run_testptp() {
+    local errors status=0
+    errors="$("${TESTPTP}" -d "${PTP_DEVICE}" "$@" 2>&1 >&3)" || status=$?
+    [ -z "${errors}" ] || { echo "${errors}" >&2; status=1; }
+    return "${status}"
+} 3>&1
+
 # Program the PHC pin as a periodic output and request one pulse per second.
 arm_pps() {
-    "${TESTPTP}" -d "${PTP_DEVICE}" -L0,2 || log "warning: testptp -L0,2 failed"
-    "${TESTPTP}" -d "${PTP_DEVICE}" -p 1000000000 || log "warning: testptp -p failed"
+    run_testptp -L0,2 || log "warning: testptp -L0,2 failed"
+    run_testptp -p 1000000000 || log "warning: testptp -p failed"
 }
 
 # The periodic output has been observed to die silently while a node keeps

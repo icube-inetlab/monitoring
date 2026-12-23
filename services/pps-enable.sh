@@ -19,10 +19,20 @@ PTP_DEVICE="${PTP_DEVICE:-/dev/ptp0}"
 PPS_REARM_TIMEOUT="${PPS_REARM_TIMEOUT:-60}"
 PPS_REARM_INTERVAL="${PPS_REARM_INTERVAL:-2}"
 
+# testptp exits 0 even when the kernel refuses its request, and says so on stderr
+# alone: anything there is a failure. Its stdout is not checked (the wording of
+# "okay" is upstream's).
+run_testptp() {
+    status=0
+    errors="$("${TESTPTP}" -d "${PTP_DEVICE}" "$@" 2>&1 >&3)" || status=$?
+    [ -z "${errors}" ] || { echo "${errors}" >&2; status=1; }
+    return "${status}"
+} 3>&1
+
 # Program the PHC pin as a periodic output and request one pulse per second.
 arm_pps() {
-    "${TESTPTP}" -d "${PTP_DEVICE}" -L0,2
-    "${TESTPTP}" -d "${PTP_DEVICE}" -p 1000000000
+    run_testptp -L0,2
+    run_testptp -p 1000000000
 }
 
 # True once the local ptp4l reports its port in SLAVE.
