@@ -17,7 +17,8 @@ starts it. The steps below do the same by hand, from an installed
 `ptp4l-client.service` synchronizes the NIC's PHC with the PTP grandmaster and
 `phc2sys-client.service` the system clock with the PHC. Start them first:
 `pps-enable.sh` arms the PPS, then again once `ptp4l` is SLAVE (at most 60 s
-later), and its `start` returns once re-armed. It runs
+later), and its `start` returns once re-armed. It fails if the kernel refuses
+the PPS, with the reason in its journal. It runs
 `/opt/monitoring/bin/testptp`, which `install.sh` builds with the host stack
 (`BUILD_TESTPTP=1` builds it without the units).
 ```bash

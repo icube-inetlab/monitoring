@@ -155,7 +155,7 @@ monitoring --list-drivers                  # which drivers this host can load, a
 monitoring --check                         # ok: ppk2/PPK2: serial <serial> at /dev/ttyACM0
 monitoring -t 30 -s 1000 -f out.csv        # 30 s, 1000 rows per second, PPS/PTP timestamps
 monitoring -t 30 -s 1000 -npps -f out.csv  # the same with system-time stamps, no PPS/PTP needed
-monitoring --stop                          # from another shell in the same directory: end a run early
+monitoring --stop                          # from another shell in the same directory: end a run early, as Ctrl-C does
 ```
 
 Each row is `<unix time> ; <current in mA>`, e.g. `1785062959.001000 ; 84.1234`.
@@ -177,7 +177,7 @@ python monitor.py [-t TIME] [-m MODE] [-f FILE | --output-addr HOST:PORT] [-v VO
 ### Command-Line Arguments
 | Argument | Description |
 |----------|-------------|
-| `-t`, `--time` | Duration of the monitoring session (seconds); omitted, until `--stop` |
+| `-t`, `--time` | Duration of the monitoring session (seconds); omitted, until `--stop` or Ctrl-C |
 | `-m`, `--mode` | Measurement mode: `source_meter` or `ampere_meter` (default: `ampere_meter`). `source_meter` powers the DUT from the PPK2 and must be requested explicitly. |
 | `-f`, `--file` | Output file to store measurements; omitted, stdout |
 | `--output-addr` | Stream measurements as plain-text lines to a TCP `HOST:PORT` endpoint instead of writing a file/stdout (used by the service; mutually exclusive with `-f`) |

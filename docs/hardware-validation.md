@@ -634,7 +634,9 @@ Formats and limits:
   `phc2sys` over the system clock: stop the host units before starting the
   container's PTP, or keep the host's ([`../docker/README.md`](../docker/README.md),
   "PTP: host vs. container").
-- **A dead PPS.** `testptp`'s `periodic output request okay` proves nothing.
+- **A dead PPS.** `testptp`'s `periodic output request okay` proves nothing; a
+  refused request fails `pps-enable` (ADR 0016 A4), but an accepted one can
+  still give no PPS.
   A PPS armed before ptp4l is SLAVE stays silent, and so did a container's
   once the host units that had armed it were stopped before the container
   was recreated; the collector then logs `no pps after 100050 samples`, once

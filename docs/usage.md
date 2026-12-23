@@ -101,6 +101,21 @@ and usage.
 The codes are defined in
 [ADR 0013](adr/0013-multi-driver-monitoring-architecture.md), section 2.1.
 
+## Ending a run
+A run ends after `-t` seconds. To end it earlier, or without `-t`:
+
+- Ctrl-C in its terminal, or a `SIGINT` to the `monitor.py` process;
+- `monitor.py --stop` from another shell in the same directory.
+
+Both write the last rows, power the DUT off (PPK2) and remove `process.pid`,
+and the run exits with status 0, or 1 if it had failed. A loop in a bash script
+therefore goes on to its next run after a Ctrl-C. At a high rate the last rows
+can take a while: further Ctrl-C change nothing, and Ctrl-\ gives up on them.
+It then leaves `process.pid` behind, to delete by hand before the next run.
+
+A run started in the background by a script (`monitor.py ... &`) ignores
+Ctrl-C, as the shell asks: end it with `--stop`.
+
 ## Output and timestamps
 Each row is `<unix time> ; <current in mA>`, e.g. `1785062959.001000 ; 84.1234`,
 the same text in a file, on stdout and on the service's data endpoint; only

@@ -121,8 +121,8 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
 - It pairs each read with the system time taken just before it, in both modes:
   the anchor of the `--no-pps-ptp` timeline, and in PPS/PTP mode the time the
   collector judges each frame by (ADR 0015).
-- Stops on `SIGALRM` (either the `--time` timer or an explicit `--stop`). It is
-  the process whose PID is stored, so stopping it stops the acquisition.
+- Stops on `SIGALRM` (the `--time` timer, an explicit `--stop` or a Ctrl-C). It
+  is the process whose PID is stored, so stopping it stops the acquisition.
 
 ### `data_collector/` -- decode, timestamp, average, write
 - `data_collector()` consumes the queue. For each chunk it calls the device's
@@ -585,6 +585,7 @@ The single source of "who signals whom":
 |---|---|---|
 | `SIGALRM` | internal `signal.alarm(--time)` -> `reader` | the requested duration elapsed; `reader` sets `time_elapsed` and leaves its loop |
 | `SIGALRM` | `monitor.py --stop` / the service's `stop` -> `reader` (PID from `process.pid`) | external stop; identical teardown to the timer. One that reaches `reader` before it installs its handler kills it (the default disposition): same teardown |
+| `SIGINT` | terminal (Ctrl-C) -> `monitor.py` during an acquisition | sends `reader` the `SIGALRM` of an external stop; the workers keep `SIGINT` blocked (ADR 0014 A8) |
 | `None` (queue) | `monitor.main()` -> `data_collector[_noptp]` | end-of-stream: drain the remaining chunks and exit |
 | `SIGINT` / `SIGTERM` / `SIGALRM` | terminal / `--power-off` / the service's `power_off` -> the `--power-only` or `--hold` process | end that mode (a hold first stops its running acquisition), then power the DUT off |
 | JSON lines on stdin / stdout | the service <-> the `--hold` process | commands `start` / `stop`; events `ready` / `started` / `ended` / `rejected` |
