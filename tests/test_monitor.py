@@ -15,12 +15,13 @@ import logging
 import multiprocessing
 import os
 import re
+import select
 import signal
 import socket
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,6 +31,7 @@ import monitor
 from drivers import ppk2_adapter, registry
 from drivers.base import DeviceInfo, DeviceSettings
 from drivers.errors import DeviceInitError
+from signal_support import terminal_signals
 
 
 class RecordingDevice:
@@ -1243,20 +1245,26 @@ def _closed_port() -> int:
 
 @pytest.fixture
 def standalone_run(tmp_path):
-    """Start a standalone run's ``script`` in a child Python; kill what it leaves behind."""
+    """Start a standalone run's ``script`` in a child Python; kill what it leaves behind.
+
+    ``stdout`` names the file in ``tmp_path`` that takes its output;
+    ``preexec_fn`` sets the signal dispositions it starts with.
+    """
     procs = []
 
-    def start(*argv: str, script: str = STANDALONE_RUN) -> subprocess.Popen:
+    def start(*argv: str, script: str = STANDALONE_RUN, stdout: str = os.devnull,
+              preexec_fn=None) -> subprocess.Popen:
         path = tmp_path / "run.py"
         path.write_text(script)
         # Its own session, as the service starts it: the workers it forks
         # join its process group, which the teardown kills.
-        with open(tmp_path / "stderr.txt", "wb") as stderr:
+        with (open(tmp_path / "stderr.txt", "wb") as stderr,
+              open(tmp_path / stdout, "wb") as output):
             procs.append(subprocess.Popen(
                 [sys.executable, str(path), str(tmp_path / "calls.txt"),
                  str(Path(monitor.__file__).parent), *argv],
-                cwd=tmp_path, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=stderr, start_new_session=True))
+                cwd=tmp_path, stdin=subprocess.DEVNULL, stdout=output,
+                stderr=stderr, start_new_session=True, preexec_fn=preexec_fn))
         return procs[-1]
 
     yield start
@@ -1266,6 +1274,10 @@ def standalone_run(tmp_path):
         if proc.returncode is None:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
+    # Workers that a failing run, reaped by its test, left behind.
+    for pid in _running(tmp_path):
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
 
 
 def _running(tmp_path) -> list[int]:
@@ -1858,3 +1870,729 @@ class TestAnothersPidFile:
         assert (tmp_path / "process.pid").read_text() == left
         assert ("Traceback" in (tmp_path / "stderr.txt").read_text()) == (status == 1)
         assert _running(tmp_path) == []
+
+
+# A standalone run whose rows tell which chunks were written: chunk N, noted in
+# read.txt as it is read, decodes to one row of N mA at -s 100, except the
+# first, which fills the 0.5 s warm-up the collector skips. The collector notes
+# its PID at the first chunk, and the reader the end of its session, once it
+# reads no more. ctrl_c() sends a real SIGINT to TO, the run's process group (as
+# a terminal does) or its main process alone.
+NUMBERED_SETUP = STANDALONE_SETUP + '''\
+import os, signal
+from drivers.errors import DeviceInitError
+
+MAIN = os.getpid()
+CHUNK_BYTES = 65536
+
+
+def ctrl_c():
+    with open("ctrl-c.txt", "a") as f:
+        f.write("sent\\n")
+    if "TO" == "group":
+        os.killpg(MAIN, signal.SIGINT)
+    else:
+        os.kill(MAIN, signal.SIGINT)
+
+
+@contextmanager
+def reader_session(self):
+    self.count = 0
+    yield
+    open("session-ended", "w").close()
+
+
+def read(self):
+    time.sleep(0.01)
+    self.count += 1
+    with open("read.txt", "a") as f:
+        f.write(f"{self.count}\\n")
+    return self.count.to_bytes(4, "big").ljust(CHUNK_BYTES)
+
+
+def decode(self, chunk):
+    number = int.from_bytes(chunk[:4], "big")
+    if number == 1:
+        with open("collector.pid", "w") as f:
+            f.write(str(os.getpid()))
+    length = 50_000 if number == 1 else 1000
+    return [1000.0 * number] * length, [0] * length, [0] * length
+
+
+Device.reader_session = reader_session
+Device.read = read
+Device.decode = decode
+'''
+
+# The collector stops itself at its fifth chunk, until a SIGCONT.
+STALLED_COLLECTOR = '''\
+def stalling_decode(self, chunk):
+    if int.from_bytes(chunk[:4], "big") == 5:
+        os.kill(os.getpid(), signal.SIGSTOP)
+    return decode(self, chunk)
+
+
+Device.decode = stalling_decode
+'''
+
+# A PPS/PTP run whose timestamp sender only waits (no GPIO here).
+PPS_RUN = '''\
+monitor.UNIX_TIME_AVAILABLE = True
+monitor.unix_time = lambda: time.sleep(3600)
+'''
+
+
+def _numbered(hook: str = "", to: str = "group") -> str:
+    """The script of a numbered run, ``hook`` put before its main()."""
+    return NUMBERED_SETUP.replace("TO", to) + hook + "monitor.main(sys.argv[3:])\n"
+
+
+def _ctrl_c(proc: subprocess.Popen, to: str) -> None:
+    """A SIGINT to the run's whole process group, as a terminal's, or to its main process alone."""
+    if to == "group":
+        os.killpg(proc.pid, signal.SIGINT)
+    else:
+        os.kill(proc.pid, signal.SIGINT)
+
+
+def _until(ready, proc: subprocess.Popen, what: str, timeout: float = 20) -> None:
+    """Wait for ``ready()``, while ``proc`` runs."""
+    deadline = time.monotonic() + timeout
+    while not ready():
+        assert proc.poll() is None, f"the run ended (status {proc.returncode}) before: {what}"
+        assert time.monotonic() < deadline, f"never: {what}"
+        time.sleep(0.01)
+
+
+def _read_count(tmp_path) -> int:
+    """How many chunks the reader has read."""
+    path = tmp_path / "read.txt"
+    return path.read_text().count("\n") if path.exists() else 0
+
+
+def _assert_every_row_written(tmp_path, output: str = "a.csv") -> None:
+    """Each chunk read is one row, in order, but the first (the warm-up)."""
+    rows = [line.split(" ; ")[1].strip() for line in (tmp_path / output).read_text().splitlines()]
+    assert rows == [f"{number}.0000" for number in range(2, _read_count(tmp_path) + 1)]
+
+
+def _notices(tmp_path) -> int:
+    """How many times the run said it is ending, its last rows being written."""
+    lines = (tmp_path / "stderr.txt").read_text().splitlines()
+    return sum("last rows" in line.lower() for line in lines)
+
+
+def _assert_ended_cleanly(tmp_path, calls=("power_on", "start", "power_off", "stop")) -> None:
+    """The run is torn down whole, by the calls --stop leads to, and shows no traceback."""
+    stderr = (tmp_path / "stderr.txt").read_text()
+    assert "Traceback" not in stderr
+    assert "KeyboardInterrupt" not in stderr
+    assert not (tmp_path / "process.pid").exists()
+    assert _running(tmp_path) == []
+    assert (tmp_path / "calls.txt").read_text().split() == list(calls)
+
+
+def _process_state(pid: int) -> str:
+    """The state letter /proc gives ``pid``: T once a SIGSTOP stopped it."""
+    return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+
+
+class TestCtrlC:
+    """Ctrl-C on a foreground acquisition ends it as ``--stop`` does (ADR 0014 A8).
+
+    The signals are real, sent to a run in a child Python that starts with a
+    terminal's dispositions: a CI runner may ignore SIGINT (signal_support.py).
+    """
+
+    RUN = ("--no-pps-ptp", "-s", "100")
+    TO = pytest.mark.parametrize("to", ["group", "main"])
+
+    @pytest.fixture
+    def numbered_run(self, standalone_run):
+        def start(*argv, hook="", to="group", stdout=os.devnull, preexec_fn=terminal_signals):
+            return standalone_run(*argv, script=_numbered(hook, to), stdout=stdout,
+                                  preexec_fn=preexec_fn)
+
+        return start
+
+    @staticmethod
+    def under_way(proc, tmp_path, reads=20) -> None:
+        """Wait until process.pid is written and the reader has read ``reads`` chunks."""
+        written_pid_file(tmp_path / "process.pid", proc)
+        _until(lambda: _read_count(tmp_path) >= reads, proc, f"{reads} chunks read")
+
+    @pytest.mark.parametrize("end", ["group", "main", "--stop"])
+    @pytest.mark.parametrize("output, duration", [
+        ("file", ()), ("file", ("-t", "120")), ("stdout", ()),
+    ], ids=["file", "file-timed", "stdout"])
+    def test_the_run_ends_as_with_stop(self, numbered_run, tmp_path, output, duration, end):
+        proc = numbered_run(*self.RUN, *(["-f", "a.csv"] if output == "file" else []), *duration,
+                            stdout="out.txt")
+        self.under_way(proc, tmp_path)
+
+        if end == "--stop":
+            assert monitor_cli(tmp_path, "--stop").returncode == 0
+        else:
+            _ctrl_c(proc, end)
+
+        assert proc.wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path)
+        _assert_every_row_written(tmp_path, "a.csv" if output == "file" else "out.txt")
+        # Said without -V, and by the main process alone.
+        assert _notices(tmp_path) == (0 if end == "--stop" else 1)
+
+    @TO
+    def test_the_next_run_starts(self, numbered_run, tmp_path, to):
+        proc = numbered_run(*self.RUN, "-f", "a.csv")
+        self.under_way(proc, tmp_path)
+        _ctrl_c(proc, to)
+        assert proc.wait(timeout=20) == 0
+
+        for name in ("read.txt", "calls.txt", "a.csv"):
+            (tmp_path / name).unlink()
+        assert numbered_run(*self.RUN, "-f", "a.csv", "-t", "1").wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path)
+        assert _read_count(tmp_path) > 1
+        _assert_every_row_written(tmp_path)
+
+    def test_a_pps_run_ends_too(self, numbered_run, tmp_path):
+        # Its timestamp sender is in the group as well.
+        proc = numbered_run("-f", "a.csv", hook=PPS_RUN)
+        self.under_way(proc, tmp_path)
+        _ctrl_c(proc, "group")
+
+        assert proc.wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path)
+        assert _notices(tmp_path) == 1
+
+    @pytest.mark.parametrize("argv, hook, workers", [
+        (RUN, "", 2), ((), PPS_RUN, 3),
+    ], ids=["no-pps-ptp", "pps-ptp"])
+    def test_the_workers_ignore_it(self, numbered_run, tmp_path, argv, hook, workers):
+        # The main process is stopped as the signal comes: nothing but the
+        # signal itself can reach the workers, which go on.
+        proc = numbered_run(*argv, "-f", "a.csv", hook=hook)
+        self.under_way(proc, tmp_path)
+        _until((tmp_path / "collector.pid").exists, proc, "a chunk decoded")
+        os.kill(proc.pid, signal.SIGSTOP)
+        _until(lambda: _process_state(proc.pid) == "T", proc, "the main process stopped")
+        before = sorted(_running(tmp_path))
+        assert len(before) == 1 + workers
+
+        _ctrl_c(proc, "group")
+        reads = _read_count(tmp_path)
+        _until(lambda: _read_count(tmp_path) >= reads + 20, proc, "20 more chunks read")
+        assert sorted(_running(tmp_path)) == before
+
+        os.kill(proc.pid, signal.SIGCONT)
+        assert proc.wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path)
+        if not hook:
+            _assert_every_row_written(tmp_path)
+
+    @pytest.mark.parametrize("chunk_bytes", [65536, 16], ids=["reader-flushing", "collector-draining"])
+    @pytest.mark.parametrize("first", ["ctrl-c", "-t", "--stop"])
+    def test_more_of_them_during_the_drain_change_nothing(self, numbered_run, tmp_path, first,
+                                                          chunk_bytes):
+        # The collector is stopped with a backlog to write. Large chunks fill
+        # the queue's pipe, and the reader cannot exit; with small ones it has,
+        # and the teardown waits for the collector alone.
+        proc = numbered_run(*self.RUN, "-f", "a.csv", *(("-t", "1") if first == "-t" else ()),
+                            hook=STALLED_COLLECTOR + f"CHUNK_BYTES = {chunk_bytes}\n")
+        collector = int(written_pid_file(tmp_path / "collector.pid", proc))
+        _until(lambda: _process_state(collector) == "T", proc, "the collector stopped")
+        if first != "-t":
+            self.under_way(proc, tmp_path)
+        if first == "ctrl-c":
+            _ctrl_c(proc, "group")
+        elif first == "--stop":
+            assert monitor_cli(tmp_path, "--stop").returncode == 0
+        _until((tmp_path / "session-ended").exists, proc, "the reader's last read")
+        if chunk_bytes == 16:
+            _until(lambda: "stop" in (tmp_path / "calls.txt").read_text().split(), proc,
+                   "the device stopped")
+
+        _ctrl_c(proc, "group")
+        _until(lambda: _notices(tmp_path) >= 1, proc, "a notice")
+        for to in ("main", "group") * 5:
+            _ctrl_c(proc, to)
+            time.sleep(0.02)  # one signal each: two pending ones would merge
+        assert _process_state(collector) == "T"  # all of them came during the drain
+        os.kill(collector, signal.SIGCONT)
+
+        assert proc.wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path)
+        assert _read_count(tmp_path) > 5
+        _assert_every_row_written(tmp_path)
+        assert _notices(tmp_path) == 1  # the first one's alone
+
+    # Notes the process each SIGALRM of the main process goes to, one line each.
+    NOTED_ALARMS = '''\
+def noted_kill(pid, sig, kill=os.kill):
+    if os.getpid() == MAIN and sig == signal.SIGALRM:
+        with open("alarms.txt", "a") as f:
+            f.write(f"{pid}\\n")
+    kill(pid, sig)
+
+
+os.kill = noted_kill
+'''
+
+    @pytest.mark.parametrize("reader", ["running", "reaped"])
+    def test_only_a_reader_not_yet_reaped_is_signaled(self, numbered_run, tmp_path, reader):
+        # Once it is, its PID may be another process's. The collector, stopped
+        # with small chunks to write, keeps the teardown waiting meanwhile.
+        proc = numbered_run(*self.RUN, "-f", "a.csv", *(("-t", "1") if reader == "reaped" else ()),
+                            hook=STALLED_COLLECTOR + "CHUNK_BYTES = 16\n" + self.NOTED_ALARMS)
+        pid = int(written_pid_file(tmp_path / "process.pid", proc).split()[0])
+        collector = int(written_pid_file(tmp_path / "collector.pid", proc))
+        _until(lambda: _process_state(collector) == "T", proc, "the collector stopped")
+        if reader == "reaped":
+            _until(lambda: not Path(f"/proc/{pid}").exists(), proc, "the reader reaped")
+        _ctrl_c(proc, "group")
+        _until(lambda: _notices(tmp_path) >= 1, proc, "a notice")
+        _until(lambda: not Path(f"/proc/{pid}").exists(), proc, "the reader reaped")
+        os.kill(collector, signal.SIGCONT)
+
+        assert proc.wait(timeout=20) == 0
+        alarms = tmp_path / "alarms.txt"
+        assert (alarms.read_text().split() if alarms.exists() else []) == (
+            [str(pid)] if reader == "running" else [])
+        _assert_ended_cleanly(tmp_path)
+        _assert_every_row_written(tmp_path)
+
+    def test_one_during_a_log_write_ends_the_run(self, numbered_run, tmp_path):
+        # It comes inside the write of the first line logged once the run is
+        # under way: a notice that went through the same stream would fail.
+        hook = '''\
+import io
+
+
+class Terminal(io.RawIOBase):
+    def writable(self):
+        return True
+
+    def fileno(self):
+        return 2
+
+    def write(self, data):
+        if (os.getpid() == MAIN and os.path.exists("process.pid")
+                and signal.SIGINT not in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+                and not os.path.exists("ctrl-c.txt")):
+            ctrl_c()
+        return os.write(2, data)
+
+
+sys.stderr = io.TextIOWrapper(io.BufferedWriter(Terminal()), line_buffering=True)
+'''
+        proc = numbered_run(*self.RUN, "-f", "a.csv", "-V", hook=hook)
+
+        assert proc.wait(timeout=20) == 0
+        assert (tmp_path / "ctrl-c.txt").exists()  # a line was logged
+        _assert_ended_cleanly(tmp_path)
+        assert "Logging error" not in (tmp_path / "stderr.txt").read_text()
+        assert _notices(tmp_path) == 1
+        _assert_every_row_written(tmp_path)
+
+    def test_a_notice_nobody_can_read_changes_nothing(self, numbered_run, tmp_path):
+        # As in `monitor.py ... 2>&1 | tee log`, whose tee the Ctrl-C ends too.
+        hook = "end, stderr = os.pipe()\nos.close(end)\nos.dup2(stderr, 2)\n"
+        proc = numbered_run(*self.RUN, "-f", "a.csv", hook=hook)
+        self.under_way(proc, tmp_path)
+        _ctrl_c(proc, "group")
+
+        assert proc.wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path)
+        _assert_every_row_written(tmp_path)
+
+    def test_the_stop_does_not_wait_for_the_notice(self, numbered_run, tmp_path):
+        # As in `monitor.py ... 2>&1 | less`: stderr is a full pipe that nobody
+        # reads until the reader has ended.
+        hook = '''\
+stderr = os.open("stderr.fifo", os.O_WRONLY | os.O_NONBLOCK)
+for size in (4096, 1):
+    try:
+        while True:
+            os.write(stderr, b"\\n" * size)
+    except BlockingIOError:
+        pass
+os.set_blocking(stderr, True)
+os.dup2(stderr, 2)
+'''
+        os.mkfifo(tmp_path / "stderr.fifo")
+        pipe = os.open(tmp_path / "stderr.fifo", os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            proc = numbered_run(*self.RUN, "-f", "a.csv", hook=hook)
+            self.under_way(proc, tmp_path)
+            _ctrl_c(proc, "group")
+            _until((tmp_path / "session-ended").exists, proc, "the reader's last read", timeout=10)
+
+            # The pipe ends once the run and its workers have.
+            deadline = time.monotonic() + 20
+            stderr = b""
+            while True:
+                assert select.select([pipe], [], [], max(0, deadline - time.monotonic()))[0], (
+                    "the run never ended")
+                chunk = os.read(pipe, 65536)
+                if not chunk:
+                    break
+                stderr += chunk
+        finally:
+            os.close(pipe)
+        (tmp_path / "stderr.txt").write_bytes(stderr)
+
+        assert proc.wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path)
+        assert _notices(tmp_path) == 1
+        _assert_every_row_written(tmp_path)
+
+    def test_with_stderr_closed_the_notice_goes_nowhere_else(self, numbered_run, tmp_path):
+        # As in `monitor.py ... 2>&-`: the next file opened, here one that
+        # stands for the unit's serial port, takes descriptor 2.
+        def closed_stderr():
+            terminal_signals()
+            os.close(2)
+
+        hook = '''\
+port = os.open("port", os.O_WRONLY | os.O_CREAT)
+if sys.stderr is not None or port != 2:
+    sys.exit(f"sys.stderr {sys.stderr}, port {port}")
+'''
+        proc = numbered_run(*self.RUN, "-f", "a.csv", hook=hook, preexec_fn=closed_stderr)
+        self.under_way(proc, tmp_path)
+        _ctrl_c(proc, "group")
+
+        assert proc.wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path)
+        _assert_every_row_written(tmp_path)
+        assert (tmp_path / "port").read_bytes() == b""
+
+    @pytest.mark.parametrize("when", ["device-start", "under-way"])
+    def test_a_records_run_writes_its_last_lines(self, numbered_run, tmp_path, when):
+        # Its device starts before both workers are forked, and holds back
+        # lines (its summary) that the collector writes at the very end.
+        hook = '''\
+def lines(self, chunk):
+    return [str(int.from_bytes(chunk[:4], "big"))]
+
+
+Device.plain_lines = True
+Device.lines = lines
+Device.final_lines = lambda self: ["summary"]
+''' + (self.AS_THE_DEVICE_STARTS if when == "device-start" else "")
+        proc = numbered_run("--driver", "mcp39f", "-f", "a.csv", hook=hook)
+        if when == "under-way":
+            self.under_way(proc, tmp_path)
+            _ctrl_c(proc, "group")
+
+        assert proc.wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path)
+        assert _notices(tmp_path) == 1
+        assert (tmp_path / "a.csv").read_text().splitlines() == [
+            *(str(number) for number in range(1, _read_count(tmp_path) + 1)), "summary"]
+
+    @TO
+    def test_one_during_each_device_call_of_the_teardown_changes_nothing(self, numbered_run,
+                                                                         tmp_path, to):
+        hook = '''\
+def interrupted(name):
+    def call(self):
+        ctrl_c()
+        self._note(name)
+    return call
+
+
+Device.power_off = interrupted("power_off")
+Device.stop = interrupted("stop")
+'''
+        proc = numbered_run(*self.RUN, "-f", "a.csv", "-t", "1", hook=hook, to=to)
+
+        assert proc.wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path)
+        _assert_every_row_written(tmp_path)
+        assert _notices(tmp_path) == 1  # the first one's alone
+
+    @TO
+    def test_repeated_until_the_process_is_gone(self, numbered_run, tmp_path, to):
+        proc = numbered_run(*self.RUN, "-f", "a.csv")
+        self.under_way(proc, tmp_path)
+        deadline = time.monotonic() + 20
+        # An ended process keeps its PID, and its group, until poll() reaps it.
+        while proc.poll() is None:
+            assert time.monotonic() < deadline, "the run never ended"
+            _ctrl_c(proc, to)
+            time.sleep(0.002)
+
+        assert proc.returncode == 0
+        _assert_ended_cleanly(tmp_path)
+        _assert_every_row_written(tmp_path)
+
+    # A late Ctrl-C, sent once main() has returned, at the interpreter's exit
+    # handlers, or later still: as it clears the script's globals, when it has
+    # already put the signals that had a Python handler back at SIG_DFL.
+    AFTER_MAIN = '''\
+main = monitor.main
+
+
+def main_then_ctrl_c(argv):
+    try:
+        main(argv)
+    finally:
+        ctrl_c()
+        time.sleep(0.1)
+
+
+monitor.main = main_then_ctrl_c
+'''
+    AT_EXIT = "import atexit\natexit.register(ctrl_c)\n"
+    AT_FINALIZATION = '''\
+class Late:
+    def __del__(self, pid=os.getpid(), getpid=os.getpid, kill=os.kill, sig=signal.SIGINT):
+        if getpid() == pid:
+            kill(pid, sig)
+
+
+late = Late()
+'''
+
+    @pytest.mark.parametrize("hook", [AFTER_MAIN, AT_EXIT, AT_FINALIZATION],
+                             ids=["after-main", "atexit", "finalization"])
+    def test_a_later_one_has_no_effect_until_the_process_is_gone(self, numbered_run, tmp_path, hook):
+        proc = numbered_run(*self.RUN, "-f", "a.csv", hook=hook)
+        self.under_way(proc, tmp_path)
+        _ctrl_c(proc, "group")
+
+        assert proc.wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path)
+        _assert_every_row_written(tmp_path)
+
+    # A Ctrl-C sent by the run itself at a point of its start: in the delay
+    # run_acquisition opens with, as the device starts (the collector runs, the
+    # reader does not), right after the Nth worker's fork, by each worker as it
+    # is born, or as process.pid is written.
+    IN_THE_DELAY = '''\
+from types import SimpleNamespace
+
+
+def interrupted_sleep(seconds, sleep=time.sleep):
+    monitor.time = time
+    ctrl_c()
+    sleep(seconds)
+
+
+monitor.time = SimpleNamespace(**{**vars(time), "sleep": interrupted_sleep})
+'''
+    AS_THE_DEVICE_STARTS = '''\
+def start(self):
+    ctrl_c()
+    self._note("start")
+
+
+Device.start = start
+'''
+    AFTER_FORK = '''\
+forks = []
+
+
+class Process(monitor.MP_CONTEXT.Process):
+    def start(self):
+        super().start()
+        forks.append(self.pid)
+        if len(forks) == NTH:
+            ctrl_c()
+
+
+monitor.MP_CONTEXT.Process = Process
+'''
+    AT_EACH_BIRTH = "os.register_at_fork(after_in_child=ctrl_c)\n"
+    AS_THE_PID_FILE_IS_WRITTEN = '''\
+def interrupted_open(path, mode="r"):
+    if "w" in mode:
+        ctrl_c()
+    return open(path, mode)
+
+
+monitor.open = interrupted_open
+'''
+
+    @TO
+    @pytest.mark.parametrize("argv, hook", [
+        (RUN, IN_THE_DELAY),
+        ((*RUN, "-t", "120"), IN_THE_DELAY),
+        ((), PPS_RUN + AFTER_FORK.replace("NTH", "1")),
+        (RUN, AFTER_FORK.replace("NTH", "1")),
+        (RUN, AS_THE_DEVICE_STARTS),
+        (RUN, AFTER_FORK.replace("NTH", "2")),
+        (RUN, AT_EACH_BIRTH),
+        (RUN, AS_THE_PID_FILE_IS_WRITTEN),
+    ], ids=["delay", "delay-timed", "sender-forked", "collector-forked", "device-start",
+            "reader-forked", "births", "pid-file"])
+    def test_one_during_the_start_ends_the_run(self, numbered_run, tmp_path, argv, hook, to):
+        proc = numbered_run(*argv, "-f", "a.csv", hook=hook, to=to)
+
+        try:
+            status = proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            status = "still running"
+        assert (tmp_path / "ctrl-c.txt").exists()  # the hook ran
+        assert status == 0
+        _assert_ended_cleanly(tmp_path)
+        # One is sent at each birth, and the second may come as the first is noticed.
+        assert _notices(tmp_path) == 1 or (hook == self.AT_EACH_BIRTH and _notices(tmp_path) == 2)
+        if argv:
+            _assert_every_row_written(tmp_path)
+
+    @TO
+    def test_a_start_that_fails_reports_its_error(self, numbered_run, tmp_path, to):
+        hook = '''\
+def start(self):
+    ctrl_c()
+    raise OSError(5, "write failed")
+
+
+Device.start = start
+'''
+        proc = numbered_run(*self.RUN, "-f", "a.csv", hook=hook, to=to)
+
+        assert proc.wait(timeout=20) == 1
+        stderr = (tmp_path / "stderr.txt").read_text()
+        assert stderr.splitlines()[-1] == "OSError: [Errno 5] write failed"
+        assert "KeyboardInterrupt" not in stderr
+        assert not (tmp_path / "process.pid").exists()
+        assert _running(tmp_path) == []
+
+    @pytest.mark.parametrize("error, line", [
+        ('OSError(5, "Input/output error")', "the acquisition's reader failed (exit code 1)"),
+        ('DeviceInitError("unit lost", driver="ppk2", model="PPK2")',
+         "error[device_init_failed]: ppk2/PPK2: unit lost"),
+    ], ids=["reader-crash", "driver-error"])
+    def test_a_reader_that_fails_as_it_stops_fails_the_run(self, numbered_run, tmp_path, error, line):
+        hook = f'''\
+@contextmanager
+def failing_session(self):
+    with reader_session(self):
+        yield
+    raise {error}
+
+
+Device.reader_session = failing_session
+'''
+        proc = numbered_run(*self.RUN, "-f", "a.csv", hook=hook)
+        self.under_way(proc, tmp_path)
+        _ctrl_c(proc, "group")
+
+        assert proc.wait(timeout=20) == 1
+        stderr = (tmp_path / "stderr.txt").read_text()
+        assert stderr.count(line) == 1
+        assert "KeyboardInterrupt" not in stderr
+        assert not (tmp_path / "process.pid").exists()
+        assert _running(tmp_path) == []
+        assert (tmp_path / "calls.txt").read_text().split() == [
+            "power_on", "start", "power_off", "stop"]
+        _assert_every_row_written(tmp_path)
+
+    def test_a_collector_that_dies_in_the_drain_fails_the_run(self, numbered_run, tmp_path):
+        # Small chunks: the reader has exited, and the teardown waits for the
+        # collector alone.
+        proc = numbered_run(*self.RUN, "-f", "a.csv", hook=STALLED_COLLECTOR + "CHUNK_BYTES = 16\n")
+        self.under_way(proc, tmp_path)
+        collector = int(written_pid_file(tmp_path / "collector.pid", proc))
+        _until(lambda: _process_state(collector) == "T", proc, "the collector stopped")
+        _ctrl_c(proc, "group")
+        _until(lambda: "stop" in (tmp_path / "calls.txt").read_text().split(), proc,
+               "the device stopped")
+        os.kill(collector, signal.SIGKILL)
+
+        assert proc.wait(timeout=20) == 1
+        stderr = (tmp_path / "stderr.txt").read_text()
+        assert stderr.count("the acquisition's output ended (collector exit code -9)") == 1
+        _assert_ended_cleanly(tmp_path)
+
+    @TO
+    def test_ignored_at_launch_it_stays_ignored(self, numbered_run, tmp_path, to):
+        # As a non-interactive shell starts a `cmd &` job.
+        proc = numbered_run(*self.RUN, "-f", "a.csv",
+                            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN))
+        self.under_way(proc, tmp_path)
+        before = sorted(_running(tmp_path))
+        _ctrl_c(proc, to)
+        reads = _read_count(tmp_path)
+        _until(lambda: _read_count(tmp_path) >= reads + 20, proc, "20 more chunks read")
+        assert sorted(_running(tmp_path)) == before
+        assert _notices(tmp_path) == 0
+
+        assert monitor_cli(tmp_path, "--stop").returncode == 0
+        assert proc.wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path)
+        _assert_every_row_written(tmp_path)
+
+    # Notes what run_acquisition leaves its caller: its SIGINT handler, and
+    # SIGINT not blocked.
+    CALLER = '''\
+run_acquisition = monitor.run_acquisition
+
+
+def callers(signum, stack):
+    pass
+
+
+def from_a_caller(*args):
+    signal.signal(signal.SIGINT, HANDLER)
+    try:
+        run_acquisition(*args)
+    finally:
+        with open("state.txt", "w") as f:
+            f.write(f"handler kept: {signal.getsignal(signal.SIGINT) == HANDLER}, blocked: "
+                    f"{signal.SIGINT in signal.pthread_sigmask(signal.SIG_BLOCK, ())}")
+
+
+monitor.run_acquisition = from_a_caller
+'''
+    READER_FAILS = '''\
+def failing_read(self):
+    raise DeviceInitError("unit lost", driver="ppk2", model="PPK2")
+
+
+Device.read = failing_read
+'''
+    START_FAILS = '''\
+def failing_start(self):
+    raise OSError(5, "write failed")
+
+
+Device.start = failing_start
+'''
+
+    @pytest.mark.parametrize("handler", ["signal.default_int_handler", "callers", "signal.SIG_IGN"],
+                             ids=["default", "callers", "ignored"])
+    @pytest.mark.parametrize("hook, status", [("", 0), (READER_FAILS, 1), (START_FAILS, 1)],
+                             ids=["returns", "reader-fails", "start-fails"])
+    def test_a_run_without_one_gives_the_callers_handler_back(self, numbered_run, tmp_path, hook,
+                                                              status, handler):
+        proc = numbered_run(*self.RUN, "-f", "a.csv", "-t", "1",
+                            hook=hook + self.CALLER.replace("HANDLER", handler))
+
+        assert proc.wait(timeout=20) == status
+        assert (tmp_path / "state.txt").read_text() == "handler kept: True, blocked: False"
+
+    @TO
+    def test_power_only_still_ends_on_it(self, standalone_run, tmp_path, to):
+        proc = standalone_run("--power-only", preexec_fn=terminal_signals)
+        written_pid_file(tmp_path / "process.pid", proc)
+        _ctrl_c(proc, to)
+
+        assert proc.wait(timeout=20) == 0
+        _assert_ended_cleanly(tmp_path, calls=("power_on", "power_off"))
+
+    def test_a_sigterm_still_kills_the_run(self, numbered_run, tmp_path):
+        # To the group, as the service's fallback sends it: no teardown.
+        proc = numbered_run(*self.RUN, "-f", "a.csv")
+        self.under_way(proc, tmp_path)
+        os.killpg(proc.pid, signal.SIGTERM)
+
+        assert proc.wait(timeout=20) == -signal.SIGTERM
+        deadline = time.monotonic() + 20
+        while _running(tmp_path):
+            assert time.monotonic() < deadline, "a worker outlived the SIGTERM"
+            time.sleep(0.01)
+        assert (tmp_path / "calls.txt").read_text().split() == ["power_on", "start"]

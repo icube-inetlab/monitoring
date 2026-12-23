@@ -882,6 +882,26 @@ def test_the_stop_signal_ends_an_idle_hold(hold, sig):
     assert h.pid_file() is None
 
 
+@pytest.mark.parametrize("to", ["group", "main"])
+def test_ctrl_c_during_a_run_ends_the_hold(hold, tmp_path, to):
+    # A terminal's Ctrl-C reaches the run's workers too, which end in their own
+    # way: the run's error is not looked at then.
+    h = hold("abort")
+    h.send({"cmd": "start", "argv": run_argv(tmp_path / "a.csv")})
+    assert h.event() == {"event": "started"}
+    h.wait_reading()
+    if to == "group":
+        os.killpg(h.proc.pid, signal.SIGINT)
+        assert h.event()["event"] == "ended"
+    else:
+        os.kill(h.proc.pid, signal.SIGINT)
+        assert h.event() == ENDED
+    assert h.proc.wait(timeout=10) == 0
+    assert h.calls() == ["start", "stop", "power_off", "close"]
+    assert h.pid_file() is None
+    assert running(tmp_path) == []
+
+
 def monitor_cli(cwd: Path, *argv: str) -> subprocess.CompletedProcess:
     """``monitor.py`` run from another shell in ``cwd``, where the hold wrote its process.pid."""
     return subprocess.run([sys.executable, str(REPO / "monitor.py"), *argv], cwd=cwd,

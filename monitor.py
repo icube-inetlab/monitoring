@@ -108,6 +108,9 @@ POWER_ONLY_POLL_S = 0.2
 # --power-only and --hold end on Ctrl-C, SIGTERM, or the SIGALRM --power-off sends.
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)
 
+# What a Ctrl-C prints during an acquisition, which it ends as --stop does (run_acquisition).
+INTERRUPT_NOTICE = b"Ctrl-C: ending the run; writing its last rows...\n"
+
 # A --hold session (ADR 0014): its command loop re-checks its end flag at this
 # rate, for the same reason, and repeats a run's stop signal at it (_stop_run).
 # HOLD_ABORT_SIGNAL (limits) aborts the acquisition running in it: a signal and
@@ -692,6 +695,9 @@ def _mode_note(config: Config) -> str:
 def run_acquisition(config: Config, device: Device | RecordDevice) -> None:
     """Run one acquisition from start to teardown, which removes its PID file.
 
+    Ctrl-C (SIGINT) ends it as --stop does (ADR 0014 A8), unless SIGINT was
+    ignored at launch; from the first one on, SIGINT is ignored.
+
     Raises, once the run is torn down:
         MonitoringDriverError: the reader failed with it (:func:`read_until_stopped`).
         OSError, MonitoringDriverError: the device failed the teardown; the
@@ -700,14 +706,41 @@ def run_acquisition(config: Config, device: Device | RecordDevice) -> None:
             failed, or it saw no PPS edge: ADR 0017), or the reader did without
             sending one.
     """
-    time.sleep(0.1)  # Short delay to avoid capturing startup noise
+    def end_run(signum: int, stack: FrameType | None) -> None:
+        # The run is ending: another Ctrl-C is ignored until the process has
+        # exited, where it would still spoil the exit status.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        # A reader already reaped takes no signal: its PID may be another's.
+        if workers.reader.exitcode is None:
+            with suppress(ProcessLookupError):
+                os.kill(workers.reader.pid, signal.SIGALRM)
+        # Not logged: a log write this signal interrupted cannot be re-entered.
+        # Last, since it can block; sys.stderr is None if launched with it closed.
+        with suppress(AttributeError, OSError):
+            os.write(sys.stderr.fileno(), INTERRUPT_NOTICE)
 
-    # Queue for inter-process communication
-    q = MP_CONTEXT.Queue()
-    workers = start_workers(config, device, q, write_pid=True)
-
-    _wait_for_reader(config, workers)
+    # A terminal's Ctrl-C reaches the whole process group. It is blocked while
+    # the workers are forked: they keep it blocked, so they drain undisturbed,
+    # and one that comes meanwhile waits for them to exist.
+    previous = signal.getsignal(signal.SIGINT)
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
     try:
+        time.sleep(0.1)  # Short delay to avoid capturing startup noise
+
+        # Queue for inter-process communication
+        q = MP_CONTEXT.Queue()
+        workers = start_workers(config, device, q, write_pid=True)
+        if previous is not signal.SIG_IGN:
+            signal.signal(signal.SIGINT, end_run)
+    except BaseException:
+        # The failed start is what to report, not a Ctrl-C that came meanwhile.
+        signal.sigtimedwait({signal.SIGINT}, 0)
+        raise
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+
+    try:
+        _wait_for_reader(config, workers)
         stop_workers(config, device, q, workers)
         failure = _reader_failure(workers)
         if failure is not None:
@@ -719,6 +752,8 @@ def run_acquisition(config: Config, device: Device | RecordDevice) -> None:
         # The run is over, even when the device failed the teardown (an
         # unplugged PPK2): the file would refuse the next one (ADR 0014 A6).
         _remove_pid_file(workers.reader.pid)
+        if signal.getsignal(signal.SIGINT) is end_run:
+            signal.signal(signal.SIGINT, previous)
 
 
 def _wait_for_reader(config: Config, workers: Workers) -> None:
