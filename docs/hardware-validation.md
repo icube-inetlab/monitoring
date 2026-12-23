@@ -83,7 +83,10 @@ the HTTP status, and the file then passes on both nodes. On `a8f99ee`
 read, steps 2 to 6 pass on both nodes, and steps 3 to 5 on `cm5`. On `5d7f579`
 (2026-12-23), after ADR 0014 A8 and A9, ADR 0016 A4 and the check of the PPK2's
 configuration writes, steps 2 to 6 pass on `custom-22`, and steps 3 to 5 on
-`cm5`.
+`cm5`. On `3042eab` (2026-12-23), after ADR 0014 A10 and the check of the PPK2's
+power-on and start commands, steps 2 to 6 pass on `custom-22`; there, a PPS/PTP
+run whose collector or reader is killed, the queue's pipe full or not, ends with
+status 1 within 0.3 s, and the next run is complete.
 
 The PicoScope 2205 MSO has not been on a bench yet: V2 runs on it in S15, and
 until then the driver refuses it as `unsupported_model`.
