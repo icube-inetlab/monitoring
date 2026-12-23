@@ -30,7 +30,7 @@ shopt -u nocasematch xpg_echo
 #   --dry-run           probe and ask, then print the command; change nothing
 #                       (runs without root, some probes then unknown)
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 # Only the self-extracting wrapper sets this: saved examples must outlive it.
 WIZARD_TEMP_ROOT="${MONITORING_WIZARD_TEMP_ROOT:-}"
 

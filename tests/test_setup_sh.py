@@ -2095,13 +2095,16 @@ def _drain(leader: int, proc: subprocess.Popen) -> bytes:
 
 
 def run_setup(host: Host, answers: list, *args: str, stdin_tty: bool = True,
-              stdout_tty: bool = True, as_root: bool = False, cwd: Path | None = None) -> Run:
+              stdout_tty: bool = True, as_root: bool = False, cwd: Path | None = None,
+              launch: tuple[str, ...] | None = None) -> Run:
     """Run the copy of setup.sh ``args`` on a terminal, whiptail answering ``answers``.
 
     ``args`` default to --dry-run. ``as_root``: sourced, with its root check
     stubbed, after checking that its commands name the stub installers. ``cwd``:
-    the working directory it starts in (the host's root by default).
+    the working directory it starts in (the host's root by default). ``launch``:
+    the words that start it (its absolute path by default), not with ``as_root``.
     """
+    assert not (as_root and launch), "launch is ignored as root"
     if not args and not as_root:
         args = ("--dry-run",)
     host.queue.write_text(json.dumps(answers))
@@ -2128,7 +2131,7 @@ def run_setup(host: Host, answers: list, *args: str, stdin_tty: bool = True,
                             "is_root() { return 0; }", 'main "$@"'])
         argv = ["bash", "-c", script, "setup-test", *args]
     else:
-        argv = [str(host.setup_sh), *args]
+        argv = [*(launch or (str(host.setup_sh),)), *args]
     out_file, err_file = host.root / "stdout.txt", host.root / "stderr.txt"
     leader, follower = os.openpty()
     try:
@@ -2719,6 +2722,24 @@ class TestDryRun:
         passed = {word.split("=", 1)[1] for word in env}
         assert {value: value in shown for value in self.CUSTOM} == {
             value: value in passed for value in self.CUSTOM}
+
+
+class TestCdpath:
+    def test_a_relative_start_uses_its_own_directory(self, host):
+        """Whatever CDPATH finds, and nothing more printed than without CDPATH."""
+        answers = [yes(), yes(), menu("bare-metal"), checklist("ppk2"), menu("host"), no(), yes()]
+        launch = ("bash", "wizard/setup.sh")
+        plain = run_setup(host, answers, launch=launch)
+        # CDPATH finds a complete copy of the wizard: a run using it would not fail.
+        shutil.copytree(host.root / "wizard", host.root / "elsewhere" / "wizard")
+        host.extra["CDPATH"] = str(host.root / "elsewhere")
+        run = run_setup(host, answers, launch=launch)
+        assert run.returncode == 0, run.stderr
+        assert printed_command(run.stdout) == (
+            ["DRIVERS=ppk2"], ["bash", str(host.install_sh), "--ptp", "host"])
+        # The terminal, stderr and every screen.
+        assert run == plain
+        assert_nothing_changed(host)
 
 
 class TestHardwareScreen:
