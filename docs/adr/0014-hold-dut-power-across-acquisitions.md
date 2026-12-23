@@ -152,8 +152,9 @@ A service-facing mode; `-P` keeps its meaning on the command line.
   process group, which then powers the DUT off (T3), and the state becomes
   `idle`.
 - A hold that dies (crash, kill) ends both sessions: `idle`, and the DUT
-  unpowered by the PPK2 itself. A service that dies closes the hold's
-  input, which ends the hold and powers the DUT off.
+  unpowered by the PPK2 itself, once the service has ended the hold's workers
+  (A9). A service that dies closes the hold's input, which ends the hold and
+  powers the DUT off.
 
 ## Consequences
 
@@ -590,3 +591,68 @@ row. Not benched: the path is driver-neutral and no hardware was used.
   that fails ends the workers as any failed start does. A run removes the file
   only while it names that run: after `--stop`, the next one may have written
   its own. The service's `stop` of a run that failed replies `terminated`.
+
+### A8 -- Ctrl-C ends a foreground acquisition as `--stop` does (2026-12-23)
+
+- **Gap.** A terminal's Ctrl-C sends `SIGINT` to `monitor.py` and to its
+  workers alike: each died in a traceback, the last rows lost and `process.pid`
+  left, which refused the next run; only the port's closing cut the DUT's power
+  (T3). A `SIGINT` to `monitor.py` alone left its workers acquiring, the DUT
+  powered.
+- **Decision (maintainer, 2026-12-23).** Either one ends the run as `--stop`
+  does: the last rows are written, the DUT powered off, `process.pid` removed.
+  The exit status is `--stop`'s: 0, or 1 if the reader or the collector failed.
+  The first Ctrl-C says so on stderr; the next ones change nothing, since the
+  rows are still being written: Ctrl-\ gives up on them. One that comes while
+  the workers start is acted on once they exist; one that comes earlier, while
+  the unit is opened, interrupts the command as before, since nothing runs yet.
+  A `SIGINT` ignored at launch (a script's `monitor.py ... &`) stays ignored.
+  `--power-only`, `--hold` and the service's stops are unchanged.
+- **How.** `run_acquisition` blocks `SIGINT` while it forks its workers, which
+  inherit the block and drain undisturbed. Its handler then sends the reader
+  `--stop`'s `SIGALRM`, and has `SIGINT` ignored until the process has exited:
+  a run can be over a few tens of milliseconds later, and a second `SIGINT`
+  during the interpreter's exit would still change the exit status.
+
+**Bench (2026-12-23)**, a PPK2 in ampere-meter mode, runs without `-t`, before
+and after the fix on the x86_64 dev PC (`--no-pps-ptp -s 1000`):
+
+| `SIGINT` | Before | After |
+|---|---|---|
+| to the group, once or three times in a row | killed by it, a traceback, `process.pid` left, no power-off sent | status 0 in 0.06 s, the last row within 1 ms of the signal, power-off sent, nothing left |
+| to `monitor.py` alone | still acquiring 8 s later | the same, in 0.03 s |
+| to the group, as the workers start | killed by it, as above | status 0 in 0.03 s, no row |
+
+On `custom-22` with PPS/PTP (`-s 100`), after the fix: status 0 in 0.11 to
+0.22 s in the same four cases, the last whole second written, GPIO17 an input
+again. On both hosts the next run works. The DUT's power was not observed,
+neither host showing a DUT on USB.
+
+### A9 -- A hold killed from outside ends, with its workers (2026-12-23)
+
+- **Gap.** "A hold that dies ends both sessions" (Decision) did not hold
+  during an acquisition. The workers of a `--hold` process killed alone
+  (`SIGKILL`, the out-of-memory killer) went on acquiring, the DUT powered.
+  They also kept the hold's stdout open: the service never saw its end, stayed
+  `running`, and never answered `stop`.
+- **Decision (2026-12-23).** Once a `monitor.py` has been ended by a signal, the
+  service kills what is left of its process group: within 0.25 s for a hold, at
+  once for an acquisition outside one, before another session can start. The
+  session then ends as any other: `idle`, `hold: null`, the run in `last_run`,
+  a waiting `stop` answered `terminated`, a later one `not_running`. The rows
+  not yet written are lost. The DUT loses its power as the PPK2's port closes
+  (T3).
+- **How.** `stopping.kill_orphans` watches the process's exit status, not
+  asyncio's `wait()`, which also waits for the pipes to close. A normal end
+  kills nothing, and neither does one by `SIGTERM`: the service's own goes to
+  the whole group, where the timestamp sender may still be releasing its GPIO.
+  Not covered: an outside `SIGTERM` to the `monitor.py` of an acquisition
+  outside a hold, alone (a hold handles `SIGTERM` itself), and a service that
+  shuts down before it has seen the exit.
+
+**Bench (2026-12-23)**, a PPK2 in ampere-meter mode, the hold killed by
+`SIGKILL` under a run. Before, on the x86_64 dev PC: `stop` without a reply in
+12 s, `running`, both workers left. After, there and on `custom-22` with
+PPS/PTP: `stop`, sent right after the kill, answered `terminated`, the workers
+gone after 0.02 s, `idle`, a second `stop` `not_running`, and the next run
+streaming 0.9 s (PPS/PTP: 2.7 s) after its start.

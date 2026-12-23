@@ -152,8 +152,8 @@ with the entrypoint:
   the PPS, asks `pmc -u -b 0 'GET PORT_DATA_SET'` every 2 s for `portState
   SLAVE`, at most 60 s (`PPS_REARM_INTERVAL`, `PPS_REARM_TIMEOUT`, the
   entrypoint's names and defaults), then arms it again; without SLAVE in time
-  it re-arms anyway. A failed `testptp` still fails the unit. The unit stays a
-  oneshot with `RemainAfterExit=yes`, now `After=ptp4l-client.service`
+  it re-arms anyway. A failed `testptp` still fails the unit (A4). The unit
+  stays a oneshot with `RemainAfterExit=yes`, now `After=ptp4l-client.service`
   (ordering only), its journal tag `pps-enable`. `systemctl restart
   pps-enable` returns once re-armed. Unit names are unchanged, so are both
   installers' lists and the undo.
@@ -262,3 +262,31 @@ beside `host`, `container` and `none`: the whole stack in a container of its
 own, beside the monitoring container. Decision 2's rule is unchanged, one place
 and never a mix, now across the host's units, the monitoring container and the
 PTP container; the defaults without a terminal are unchanged.
+
+### A4 -- A PPS the kernel refuses fails `pps-enable` (2026-12-23)
+
+- **Gap.** `testptp` answers a refused request (`-L`, the pin's function; `-p`,
+  the periodic output) with an error message alone, and exits 0. So A1's "a
+  failed `testptp` still fails the unit" held for an unopenable `/dev/ptp0`
+  only: with the PPS refused, the unit read `active`, and the container's
+  entrypoint did not warn.
+- **Decision (2026-12-23).** Both scripts take any line `testptp` writes on
+  stderr as a failure. `pps-enable.sh` exits with status 1 and the unit reads
+  `failed`, the kernel's reason in its journal; the entrypoint logs its warning
+  and goes on, as for any other failure. Rejected: looking for the `okay` of an
+  accepted request, whose wording may change in the `testptp.c` the host builds
+  from Linux's `master`.
+- **Consequence.** `install.sh --ptp host` stops where it starts `pps-enable`
+  on a host whose clock refuses the PPS. The wizard already offers no PPS/PTP
+  stack on a clock without a periodic output.
+
+**Bench (2026-12-23)**, `custom-22` (CM4), its own `testptp`, a wrapper asking
+for pin 9, which the PHC does not have:
+
+| Command | Result |
+|---|---|
+| `testptp -d /dev/ptp0 -L9,2` | `PTP_PIN_SETFUNC: Invalid argument` on stderr, status 0 |
+| `pps-enable.sh`, before | status 0, re-armed once `ptp4l` was SLAVE, as if the PPS were on |
+| `pps-enable.sh`, after | status 1 at the first refusal, the message on stderr |
+| the entrypoint's arming, after | `warning: testptp -L0,2 failed`, then the periodic output requested |
+| `pps-enable.sh`, after, on the real pin | both armings accepted, status 0; two PPS/PTP runs follow, 18 and 19 seconds of 100 rows |
