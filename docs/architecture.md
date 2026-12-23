@@ -65,7 +65,10 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
   through a pipe. The parent tears the run down as usual, removes `process.pid`
   and reports the error as above, exit status 1. A reader that fails without
   one (a crash, a kill) ends the run with status 1 too, logged as "the
-  acquisition's reader failed (exit code N)" (ADR 0014 A7).
+  acquisition's reader failed (exit code N)" (ADR 0014 A7). The collector of
+  such a run ends on the end of the queue's pipe (`RunQueue`) instead of the
+  `None` sentinel, which could not get past the lock of a reader killed in its
+  write (ADR 0014 A10).
 - Waits for the reader for at most `-t`, and ends the run on its collector's
   end (`_wait_for_reader`, ADR 0014 A3). A collector that ends under a running
   reader (its output failed: an unwritable `-f`, a refused `--output-addr`)
@@ -355,6 +358,9 @@ lines, which the records pipeline writes ([below](#drivers----device-agnostic-dr
   - `open()` then applies the source voltage and mode (`configure_device`).
     `Ppk2Device` maps `power_on`/`power_off` to the DUT-power switch,
     `start`/`stop` to measuring and `close` to the driver's reset and release.
+    A voltage, mode, power-on or start command the port refuses raises
+    `device_init_failed`; the teardown's (`stop`, `power_off`, `close`) are only
+    logged, so that it goes on.
   - For the reader and the collector (S4), `Ppk2Device.reader_session()` flushes
     stale input, opens nothing (the unit reaches the reader through `fork`) and
     stops measuring once the reads end, error included: inside a hold the PPK2
@@ -586,7 +592,7 @@ The single source of "who signals whom":
 | `SIGALRM` | internal `signal.alarm(--time)` -> `reader` | the requested duration elapsed; `reader` sets `time_elapsed` and leaves its loop |
 | `SIGALRM` | `monitor.py --stop` / the service's `stop` -> `reader` (PID from `process.pid`) | external stop; identical teardown to the timer. One that reaches `reader` before it installs its handler kills it (the default disposition): same teardown |
 | `SIGINT` | terminal (Ctrl-C) -> `monitor.py` during an acquisition | sends `reader` the `SIGALRM` of an external stop; the workers keep `SIGINT` blocked (ADR 0014 A8) |
-| `None` (queue) | `monitor.main()` -> `data_collector[_noptp]` | end-of-stream: drain the remaining chunks and exit |
+| `None` (queue) | `monitor.main()` -> `data_collector[_noptp]` | end-of-stream: drain the remaining chunks and exit. After a reader that failed, the end of the queue's pipe says it (`RunQueue`) |
 | `SIGINT` / `SIGTERM` / `SIGALRM` | terminal / `--power-off` / the service's `power_off` -> the `--power-only` or `--hold` process | end that mode (a hold first stops its running acquisition), then power the DUT off |
 | JSON lines on stdin / stdout | the service <-> the `--hold` process | commands `start` / `stop`; events `ready` / `started` / `ended` / `rejected` |
 | `SIGUSR2` | the service -> the `--hold` process | abort the acquisition running in the hold: `SIGTERM` to its workers, `SIGKILL` on the next; the DUT stays powered |
