@@ -48,6 +48,8 @@ POLL_INTERVAL_S = 1.0
 
 
 def parse_addr(value: str, default_port: int) -> tuple[str, int]:
+    if value.endswith("]"):
+        value = f"{value}:{default_port}"
     host, sep, port = value.rpartition(":")
     if not sep:
         return value, default_port

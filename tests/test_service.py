@@ -121,23 +121,33 @@ def test_start_fanout_guard_and_stop(tmp_path):
     (":9000", ("0.0.0.0", 9000)),
     ("9000", ("0.0.0.0", 9000)),
     ("host:", ("host", 9001)),
+    ("::1:9000", ("::1", 9000)),  # unbracketed: the last group is the port
 ])
 def test_parse_addr(value, addr):
     assert server.parse_addr(value, "0.0.0.0", 9001) == addr
 
 
-@pytest.mark.parametrize("value", ["[node]:9000", "[127.0.0.1]:9000", "[]:9000"])
+@pytest.mark.parametrize("host", ["::1", "fe80::1%eth0"])
+def test_a_bracketed_ipv6_literal_alone_takes_the_default_port(host):
+    """The default port given (7000: neither endpoint's own), never the last group."""
+    assert server.parse_addr(f"[{host}]", "0.0.0.0", 7000) == (host, 7000)
+    assert client_example.parse_addr(f"[{host}]", 7000) == (host, 7000)
+
+
+@pytest.mark.parametrize(("suffix", "port"), [(":9000", 9000), ("", 9001)],
+                         ids=["with-port", "alone"])
+@pytest.mark.parametrize("host", ["[node]", "[127.0.0.1]", "[]"])
 @pytest.mark.parametrize("parse", [
     lambda value: server.parse_addr(value, "0.0.0.0", 9001),
     lambda value: client_example.parse_addr(value, 9001),
 ], ids=["service", "client"])
-def test_a_bracketed_host_that_is_no_ipv6_literal_is_not_altered(parse, value):
+def test_a_bracketed_host_that_is_no_ipv6_literal_is_not_altered(parse, host, suffix, port):
     """Refused, or passed on as written: never another host than the one given."""
     try:
-        addr = parse(value)
+        addr = parse(host + suffix)
     except ValueError:
         return
-    assert addr == (value.removesuffix(":9000"), 9000)
+    assert addr == (host, port)
 
 
 def test_a_session_started_as_a_stop_returns_keeps_its_process_pid(tmp_path, monkeypatch):

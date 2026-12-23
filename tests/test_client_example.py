@@ -306,6 +306,7 @@ def test_the_client_prints_every_row_behind_a_slow_link(tmp_path, capsys):
     ("127.0.0.1:9000", ("127.0.0.1", 9000)),
     (":9000", ("", 9000)),
     ("node", ("node", 9001)),
+    ("::1:9000", ("::1", 9000)),  # unbracketed: the last group is the port
 ])
 def test_parse_addr(value, addr):
     assert parse_addr(value, 9001) == addr
