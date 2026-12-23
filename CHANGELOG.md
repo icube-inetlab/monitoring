@@ -20,7 +20,13 @@ Changed:
 Fixed:
 - PPK2: a run whose voltage or mode cannot be sent to the unit fails with
   `device_init_failed`; it was only logged, and the run went on with the
-  previous ones.
+  previous ones. So does one whose DUT power-on or start command cannot be sent.
+- A run ends whenever its collector dies: with the queue's pipe full,
+  `monitor.py` could stay at its exit for ever, after its error message, and a
+  hold could stop answering with the DUT powered. A reader killed while the
+  pipe is full (the out-of-memory killer) hung the run each time; the
+  collector now writes what the pipe holds, and the run ends with exit status 1,
+  or `ended` with an `error` inside a hold (ADR 0014, A10).
 - Service: when the `monitor.py` of a run or a hold is killed from outside, its
   workers are ended and the service goes back to `idle`; they went on
   acquiring, the DUT powered, and `stop` never answered (ADR 0014, A9).
@@ -42,7 +48,8 @@ Fixed:
 - Service: a `stop` that comes as a timed run's reader ends lets the run drain
   instead of killing it, and a run that failed is stopped as `terminated`, not
   `graceful`; a last line cut short no longer runs into the next run's first
-  one (ADR 0018); an IPv6 endpoint (`[::1]:9000`) works.
+  one (ADR 0018); an IPv6 endpoint (`[::1]:9000`) works, `[::1]` with the
+  default port.
 
 Removed:
 - The `not enough samples` warning, which nothing could trigger any more (ADR
@@ -67,6 +74,8 @@ Fixed:
   and ends on commands that name the deployment it made.
 - `install.sh --ptp host` beside a container's stack names the steps that work
   (ADR 0022), and a failed archive install leaves no temporary copy.
+- `setup.sh` started by a relative path (`bash dir/setup.sh`) with an exported
+  `CDPATH` finds its own directory.
 - The update commands of `docker/README.md` use the deployment's own `.env`:
   the previous ones made a records-only container privileged and dropped its
   port and its TOML.
