@@ -1340,6 +1340,8 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         info, device = open_device(config)
+        if not config.check:
+            device.power_on()  # enable DUT power
     except MonitoringDriverError as error:
         _report_driver_error(error)
         sys.exit(1)
@@ -1351,8 +1353,6 @@ def main(argv: list[str] | None = None) -> None:
         where = "" if info.location is None else f" at {info.location}"
         print(f"ok: {info.driver}/{info.model}: serial {info.serial}{where}")
         return
-
-    device.power_on()  # enable DUT power
 
     if config.power_only:
         # Power the DUT without acquiring (e.g. to flash firmware), then exit.

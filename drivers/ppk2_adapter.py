@@ -157,16 +157,15 @@ def _close_quiet(ppk2_device: PPK2_API | None) -> None:
         logger.debug(f"Ignoring close error on a device being discarded: {e}")
 
 
-def configure_device(ppk2_device: PPK2_API, settings: DeviceSettings) -> None:
-    """Apply the run's source voltage and measurement mode.
+@contextmanager
+def _checked_writes(ppk2_device: PPK2_API, action: str) -> Iterator[None]:
+    """Make a command the port refuses raise, as "could not ``action``".
 
-    DUT power follows in :meth:`Ppk2Device.power_on`, so the device receives the
-    same commands in the same order as when this function also powered it.
+    The driver only logs a failed write, for its teardowns' sake; a run would go
+    on without what the command asked for.
 
     Raises:
-        DeviceInitError: a command could not be written. The driver only logs a
-            failed write, for its teardowns' sake; here the run would go on with
-            the voltage or the mode the unit had before.
+        DeviceInitError: a command could not be written.
     """
     port = ppk2_device.ser
 
@@ -174,19 +173,32 @@ def configure_device(ppk2_device: PPK2_API, settings: DeviceSettings) -> None:
         try:
             port.write(command)
         except OSError as error:
-            raise DeviceInitError(f"could not set the source voltage and the mode: {error}",
+            raise DeviceInitError(f"could not {action}: {error}",
                                   driver=NAME, model=MODEL) from error
 
     # The driver catches OSError alone, so this port's error reaches the caller.
     ppk2_device.ser = SimpleNamespace(write=write)
     try:
+        yield
+    finally:
+        ppk2_device.ser = port
+
+
+def configure_device(ppk2_device: PPK2_API, settings: DeviceSettings) -> None:
+    """Apply the run's source voltage and measurement mode.
+
+    DUT power follows in :meth:`Ppk2Device.power_on`, so the device receives the
+    same commands in the same order as when this function also powered it.
+
+    Raises:
+        DeviceInitError: a command could not be written.
+    """
+    with _checked_writes(ppk2_device, "set the source voltage and the mode"):
         ppk2_device.set_source_voltage(settings.source_voltage_mv)
         if settings.mode == "source_meter":
             ppk2_device.use_source_meter()  # set source meter mode
         elif settings.mode == "ampere_meter":
             ppk2_device.use_ampere_meter()  # set ampere meter mode
-    finally:
-        ppk2_device.ser = port
 
 
 class Ppk2Device:
@@ -198,13 +210,21 @@ class Ppk2Device:
         self.api = api
 
     def power_on(self) -> None:
-        self.api.toggle_DUT_power("ON")
+        with _checked_writes(self.api, "power the DUT on"):
+            self.api.toggle_DUT_power("ON")
 
     def power_off(self) -> None:
         self.api.toggle_DUT_power("OFF")
 
     def start(self) -> None:
-        self.api.start_measuring()
+        try:
+            with _checked_writes(self.api, "start measuring"):
+                self.api.start_measuring()
+        except DeviceInitError:
+            # A write that timed out may still reach the unit: inside a hold it
+            # would measure on, with nobody reading.
+            self.api.stop_measuring()
+            raise
 
     def stop(self) -> None:
         self.api.stop_measuring()

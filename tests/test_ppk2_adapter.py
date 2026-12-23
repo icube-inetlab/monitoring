@@ -6,7 +6,12 @@ calibration, stty) are tested at the end of this module; the decode on real
 captured reads is pinned by the golden master (test_golden_master.py).
 """
 
+import io
+import json
 import logging
+import multiprocessing
+import os
+import signal
 import struct
 import subprocess
 import termios
@@ -22,7 +27,7 @@ from drivers.errors import DeviceInitError, DeviceNotFoundError
 from drivers.ppk2_adapter import DRIVER, Ppk2Device
 from drivers.registry import load_driver
 from limits import MODES, VOLTAGE_MAX_MV, VOLTAGE_MIN_MV
-from ppk2 import PPK2_API
+from ppk2 import PPK2_API, PPK2ConfigurationError
 from ppk2_support import FakeDevice
 
 INFO = DeviceInfo(driver="ppk2", model="PPK2", serial="E6F6FC62", location="/dev/ttyACM0")
@@ -140,15 +145,23 @@ AMPERE_METER = b"\x11\x01"
 SOURCE_METER = b"\x11\x02"
 DUT_ON = b"\x0c\x01"
 DUT_OFF = b"\x0c\x00"
+START = b"\x06"  # AVERAGE_START
+STOP = b"\x07"  # AVERAGE_STOP
 RESET = b"\x20"
 EVERY_COMMAND = frozenset(bytes([opcode]) for opcode in range(256))
+# How a command that fails may release the unit: explicitly, in the teardown's
+# order, or by the driver's own reset, which may not have come yet.
+RELEASES = ([], [DUT_OFF], [RESET], [DUT_OFF, RESET])
 
 MODE_COMMANDS = [pytest.param("ampere_meter", AMPERE_METER, id="ampere"),
                  pytest.param("source_meter", SOURCE_METER, id="source")]
 
 
 class RefusingPort(Port):
-    """A Port recording every write it is given; it raises ``error`` on the commands in ``refused``."""
+    """A Port recording every write it is given; it raises ``error`` on the commands in ``refused``.
+
+    A command is refused by its opcode, whatever its arguments, or as a whole.
+    """
 
     def __init__(self, answers, refused, error):
         super().__init__(answers)
@@ -159,7 +172,7 @@ class RefusingPort(Port):
 
     def write(self, data):
         self.writes.append(bytes(data))
-        if data[:1] in self.refused:
+        if data[:1] in self.refused or data in self.refused:
             raise self.error
         super().write(data)
         return len(data)
@@ -199,7 +212,11 @@ def unit(monkeypatch):
     monkeypatch.setattr("ppk2.ppk2.EfficientSerial", open_port)
     monkeypatch.setattr(ppk2_adapter, "PPK2_API", Api)
     monkeypatch.setattr(ppk2_adapter, "configure_serial_line", lambda port: None)
-    return unit
+    yield unit
+    # An api collected during a later test resets its unit: a refusal then would
+    # be logged into that test's caplog.
+    for port in unit.ports:
+        port.refused = frozenset()
 
 
 class TestConfigurationWrites:
@@ -233,6 +250,15 @@ class TestConfigurationWrites:
         sent = [VOLTAGE_3300] if refused == "voltage" else [VOLTAGE_3300, mode_command]
         [port] = unit.ports
         assert port.writes == CALIBRATION_READ + sent
+
+    def test_the_message_names_the_configuration(self, unit):
+        # Not the DUT power or the measuring, which have messages of their own.
+        unit.error = SerialTimeoutException("Write timeout")
+        unit.refused = {SET_POWER_MODE}
+        with pytest.raises(DeviceInitError) as exc:
+            DRIVER.open(INFO, DeviceSettings(mode="ampere_meter", source_voltage_mv=3300))
+        assert str(exc.value) == (
+            "ppk2/PPK2: could not set the source voltage and the mode: Write timeout")
 
     @pytest.mark.parametrize("refused", [REGULATOR_SET, SET_POWER_MODE], ids=["voltage", "mode"])
     @pytest.mark.parametrize("gone", [False, True], ids=["port-back", "port-gone"])
@@ -361,6 +387,227 @@ class TestConfigurationWritesThroughMain:
         }["".join(argv)]
         assert port.writes == [*CALIBRATION_READ, VOLTAGE_5000, AMPERE_METER, last]
         assert started == stages
+
+    def test_a_refused_power_on_ends_the_command(self, unit, started, tmp_path, capsys, caplog):
+        # In each mode: TestPowerOnErrors of test_runtime_selection.py.
+        unit.error = SerialException("write failed: [Errno 5] Input/output error")
+        unit.refused = {DUT_ON}  # not DUT_OFF, whose refusal would be logged
+        with pytest.raises(SystemExit) as exc:
+            monitor.main([])
+        assert exc.value.code == 1
+
+        out, err = capsys.readouterr()
+        assert out == ""
+        [line] = err.splitlines()
+        assert line.startswith("error[device_init_failed]: ppk2/PPK2: ")
+        assert "write failed: [Errno 5] Input/output error" in line
+        assert caplog.record_tuples == []  # as for a refused voltage or mode
+        assert started == []
+        assert not (tmp_path / "process.pid").exists()
+        # One try, then nothing but what releases the unit.
+        [port] = unit.ports
+        sent = [*CALIBRATION_READ, VOLTAGE_5000, AMPERE_METER, DUT_ON]
+        assert port.writes[:len(sent)] == sent
+        assert port.writes[len(sent):] in RELEASES
+
+
+class TestPowerOnAndStartWrites:
+    """A run never goes on with a DUT the PPK2 did not power, or without its samples.
+
+    Only power_on() and start() report a refused write: what ends a run logs it.
+    A START that timed out may still have reached the unit, which would measure
+    on with nobody reading: a refused one is followed by one STOP.
+    """
+
+    CALLS = pytest.mark.parametrize("method, command", [("power_on", DUT_ON), ("start", START)],
+                                    ids=["power-on", "start"])
+
+    @pytest.fixture
+    def opened(self, unit):
+        """Open INFO's unit; return (device, its port), the port's writes forgotten."""
+        device = DRIVER.open(INFO, DeviceSettings(mode="ampere_meter", source_voltage_mv=3300))
+        [port] = unit.ports
+        port.writes.clear()
+        return device, port
+
+    @pytest.mark.parametrize("method, command, message, sent", [
+        ("power_on", DUT_ON, "could not power the DUT on", [DUT_ON]),
+        ("start", START, "could not start measuring", [START, STOP]),
+    ], ids=["power-on", "start"])
+    @pytest.mark.parametrize("make_error", [
+        lambda: SerialTimeoutException("Write timeout"),
+        lambda: OSError(19, "No such device"),
+    ], ids=["timeout", "oserror"])
+    def test_a_refused_one_raises(self, opened, caplog, method, command, message, sent, make_error):
+        device, port = opened
+        port.error = make_error()
+        port.refused = {command[:1]}
+        with pytest.raises(DeviceInitError) as exc:
+            getattr(device, method)()
+
+        assert exc.value.code == "device_init_failed"
+        assert (exc.value.driver, exc.value.model) == ("ppk2", "PPK2")
+        assert exc.value.message == f"{message}: {port.error}"
+        assert exc.value.__cause__ is port.error
+        assert port.writes == sent
+        # Its own port, still open: the unit can be read and released.
+        assert device.api.ser is port
+        assert not port.closed
+        assert caplog.record_tuples == []  # raised, so not logged too
+
+    def test_a_refused_stop_after_a_refused_start_is_only_logged(self, opened, monkeypatch, caplog):
+        # The start's error is the one to report, not the stop's.
+        device, port = opened
+        errors = {START: SerialTimeoutException("Write timeout"),
+                  STOP: SerialException("write failed: [Errno 5] Input/output error")}
+
+        def write(data):
+            port.writes.append(bytes(data))
+            raise errors[data]
+
+        monkeypatch.setattr(port, "write", write)
+        with pytest.raises(DeviceInitError) as exc:
+            device.start()
+        assert exc.value.message == "could not start measuring: Write timeout"
+        assert exc.value.__cause__ is errors[START]
+        assert port.writes == [START, STOP]
+        assert device.api.ser is port
+        assert [(r.levelno, str(errors[STOP]) in r.getMessage()) for r in caplog.records] == [
+            (logging.ERROR, True)]
+
+    @pytest.mark.parametrize("method, command, refusal", [
+        ("power_on", DUT_ON, [DUT_ON]), ("start", START, [START, STOP]),
+    ], ids=["power-on", "start"])
+    def test_a_refused_one_can_be_tried_again(self, opened, method, command, refusal):
+        # A hold's next acquisition starts the same device.
+        device, port = opened
+        port.error = SerialTimeoutException("Write timeout")
+        port.refused = {command[:1]}
+        for _ in range(2):
+            with pytest.raises(DeviceInitError):
+                getattr(device, method)()
+        port.refused = frozenset()
+        getattr(device, method)()
+        assert port.writes == [*refusal, *refusal, command]
+        assert device.api.ser is port
+
+    @pytest.mark.parametrize("read_fails", [False, True], ids=["reads-end", "read-fails"])
+    def test_a_refused_stop_after_the_reads_is_only_logged(self, opened, caplog, read_fails):
+        # The error of a failed read is the one to report, not the stop's.
+        read_error = OSError(5, "read failed") if read_fails else None
+        device, port = opened
+        port.error = SerialException("write failed: [Errno 5] Input/output error")
+        port.refused = EVERY_COMMAND
+        raised = None
+        try:
+            with device.reader_session():
+                if read_error is not None:
+                    raise read_error
+        except OSError as error:
+            raised = error
+        assert raised is read_error
+        assert port.writes == [STOP]
+        assert [(r.levelno, str(port.error) in r.getMessage()) for r in caplog.records] == [
+            (logging.ERROR, True)]
+
+    def test_a_start_without_a_voltage_keeps_the_drivers_error(self, unit):
+        api = ppk2_adapter.PPK2_API(INFO.location)
+        api.use_ampere_meter()
+        [port] = unit.ports
+        port.writes.clear()
+        with pytest.raises(PPK2ConfigurationError, match="Input voltage not set!"):
+            Ppk2Device(api).start()
+        assert port.writes == []
+        assert api.ser is port
+
+    @CALLS
+    @pytest.mark.parametrize("kind", [ValueError, KeyboardInterrupt])
+    def test_an_error_that_is_not_the_ports_is_left_as_it_is(self, opened, method, command, kind):
+        device, port = opened
+        port.error = kind("not a port error")
+        port.refused = {command[:1]}
+        with pytest.raises(kind) as exc:
+            getattr(device, method)()
+        assert exc.value is port.error
+        assert port.writes == [command]
+        assert device.api.ser is port
+
+
+class TestRefusedStartThroughMain:
+    """A start the port refuses, through monitor.main, once the collector is forked.
+
+    The workers are real processes. The reader, never due to start, is a stand-in
+    that ends at once, so a run that wrongly goes on ends too.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _refused_start(self, unit, monkeypatch, tmp_path):
+        unit.error = SerialException("write failed: [Errno 5] Input/output error")
+        unit.refused = {START}
+        monkeypatch.setattr(monitor, "UNIX_TIME_AVAILABLE", True)
+        monkeypatch.setattr(monitor, "PID_FILE", str(tmp_path / "process.pid"))
+        monkeypatch.setattr(monitor, "read_until_stopped", lambda *args: None)
+
+    def test_it_ends_an_acquisition(self, unit, tmp_path, capsys):
+        with pytest.raises(SystemExit) as exc:
+            monitor.main(["--no-pps-ptp", "-f", str(tmp_path / "out.csv")])
+        assert exc.value.code == 1
+
+        out, err = capsys.readouterr()
+        assert out == ""
+        [line] = err.splitlines()
+        assert line.startswith("error[device_init_failed]: ppk2/PPK2: ")
+        assert "write failed: [Errno 5] Input/output error" in line
+        assert multiprocessing.active_children() == []
+        assert not (tmp_path / "process.pid").exists()
+        [port] = unit.ports
+        sent = [*CALIBRATION_READ, VOLTAGE_5000, AMPERE_METER, DUT_ON, START, STOP]
+        assert port.writes[:len(sent)] == sent
+        assert port.writes[len(sent):] in RELEASES
+
+    def test_a_hold_rejects_the_acquisition_and_keeps_the_dut_powered(self, unit, monkeypatch,
+                                                                      tmp_path):
+        # A start once the hold is ready, another once the first is answered,
+        # and only then the end of input, which ends the hold.
+        commands_fd, sending_fd = os.pipe()
+        sending = os.fdopen(sending_fd, "wb", buffering=0)
+        command = {"cmd": "start", "argv": ["--no-pps-ptp", "-f", str(tmp_path / "out.csv")]}
+        to_send = [json.dumps(command).encode() + b"\n"] * 2
+
+        class Events(io.StringIO):
+            """The hold's events; each one written sends the next command, or ends the input."""
+
+            def write(self, text):
+                if to_send:
+                    sending.write(to_send.pop())
+                else:
+                    sending.close()
+                return super().write(text)
+
+        events = Events()
+        hold_until_ended = monitor.hold_until_ended
+        monkeypatch.setattr(monitor, "hold_until_ended",
+                            lambda *args: hold_until_ended(*args, commands_fd, events))
+        signal.alarm(10)  # ends a hold that leaves a start unanswered
+        try:
+            monitor.main(["--hold"])
+        finally:
+            signal.alarm(0)
+            sending.close()
+            os.close(commands_fd)
+
+        ready, *answers = [json.loads(line) for line in events.getvalue().splitlines()]
+        assert ready == {"event": "ready", "serial": INFO.serial}
+        assert [(answer["event"], answer["cmd"]) for answer in answers] == [("rejected", "start")] * 2
+        for answer in answers:
+            assert answer["message"].startswith(
+                "the acquisition could not start: error[device_init_failed]: ppk2/PPK2: ")
+            assert "write failed: [Errno 5] Input/output error" in answer["message"]
+        assert multiprocessing.active_children() == []
+        # The DUT is powered off only as the hold ends.
+        [port] = unit.ports
+        assert port.writes == [*CALIBRATION_READ, VOLTAGE_5000, AMPERE_METER, DUT_ON,
+                               START, STOP, START, STOP, DUT_OFF, RESET]
 
 
 class TestDevice:

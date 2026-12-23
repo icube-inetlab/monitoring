@@ -224,6 +224,56 @@ class TestDriverErrors:
         assert drivers["fake"].calls == ["detect"]
 
 
+class TestPowerOnErrors:
+    """A unit that does not power the DUT is reported as one that does not open."""
+
+    @pytest.fixture
+    def stages(self, monkeypatch):
+        """Stand in for what follows the power-on; return the names of the stages reached."""
+        stages = []
+        for stage in ("run_acquisition", "power_dut_until_stopped", "hold_until_ended"):
+            monkeypatch.setattr(monitor, stage, lambda *args, stage=stage: stages.append(stage))
+        return stages
+
+    @staticmethod
+    def _fail_power_on(monkeypatch, error):
+        def power_on(device):
+            device.calls.append(("power_on", device.info.serial))
+            raise error
+
+        monkeypatch.setattr(FakeDevice, "power_on", power_on)
+
+    @pytest.mark.parametrize("argv", [[], ["--power-only"], ["--hold"]],
+                             ids=["run", "power-only", "hold"])
+    @pytest.mark.parametrize("make_error, expected", [
+        (lambda: DeviceInitError("no answer", driver="fake", model="FAKE-1", hint="plug it in again"),
+         ["error[device_init_failed]: fake/FAKE-1: no answer", "hint: plug it in again"]),
+        (lambda: UnsupportedModelError("no DUT switch", driver="fake", variant="X", serial="AAAA"),
+         ["error[unsupported_model]: fake: no DUT switch (variant 'X', serial AAAA)"]),
+    ], ids=["hint", "another-code"])
+    def test_reported_with_its_code(self, drivers, stages, monkeypatch, tmp_path, capsys, argv,
+                                    make_error, expected):
+        self._fail_power_on(monkeypatch, make_error())
+        assert fail(["--driver", "fake", "--device", "AAAA", *argv], capsys) == expected
+        assert stages == []
+        assert not (tmp_path / "process.pid").exists()
+        calls = drivers["fake"].calls
+        assert calls[2] == ("power_on", "AAAA")
+        # Nothing after it but what releases the unit, once each, in the teardown's order.
+        off, close = ("power_off", "AAAA"), ("close", "AAAA")
+        assert calls[3:] in ([], [off], [close], [off, close])
+
+    def test_an_error_that_is_not_a_drivers_is_not_reported_as_one(self, drivers, stages,
+                                                                   monkeypatch, capsys):
+        error = RuntimeError("a bug")
+        self._fail_power_on(monkeypatch, error)
+        with pytest.raises(RuntimeError) as exc:
+            monitor.main([])
+        assert exc.value is error
+        assert capsys.readouterr() == ("", "")
+        assert stages == []
+
+
 class TestListDrivers:
     def test_lists_each_driver_and_whether_it_loads(self, drivers, capsys, tmp_path):
         # Even while a run holds the PID file: listing touches no unit.
