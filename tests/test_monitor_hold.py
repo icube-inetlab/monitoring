@@ -43,7 +43,16 @@ REPO = Path(monitor.__file__).parent
 # second opens with a PPS pulse on D0 and D1 stays idle: its labels never
 # anchor; each of its decodes is noted in DECODES. The first run's reader fails
 # at its fifth read: with a raw error ("crash"), with a driver error
-# ("driver-error"), or killed ("killed"), its last read delivered.
+# ("driver-error"), or killed ("killed"), its last read delivered. The first
+# run's collector stops itself (SIGSTOP) at its first chunk in the "stalled"
+# modes, its PID in COLLECTOR; the reader, its PID in READER, notes each read in
+# READS. It reads as a "bulk" one in "stalled". In "stalled-last", its second
+# read is its last, as if a stop came during it, and leaves 65000 bytes in the
+# pipe: the reader can exit, but no None fits behind. "stalled-late" does as
+# "stalled-last" does, but the device's stop kills the collector, and is_alive()
+# says True once more of a worker that has ended, as it can for an instant once
+# its sentinel is ready. In "slow-feeder", the hold's queue feeder threads take
+# half a second more to end.
 HOLD = '''\
 import os, signal, sys, time
 from contextlib import contextmanager
@@ -55,6 +64,9 @@ CALLS, MODE = sys.argv[1], sys.argv[2]
 READING = os.path.join(os.path.dirname(CALLS), "reading")
 STOPPED = os.path.join(os.path.dirname(CALLS), "stopped")
 DECODES = os.path.join(os.path.dirname(CALLS), "decodes")
+COLLECTOR = os.path.join(os.path.dirname(CALLS), "collector")
+READER = os.path.join(os.path.dirname(CALLS), "reader")
+READS = os.path.join(os.path.dirname(CALLS), "reads")
 
 
 class Device:
@@ -89,6 +101,11 @@ class Device:
         self.stops += 1
         if MODE == "stop-fails" and self.stops == 1:
             raise OSError(5, "write failed")
+        if MODE == "stalled-late" and self.stops == 1:
+            with open(COLLECTOR) as f:
+                collector = int(f.read())
+            os.kill(collector, signal.SIGKILL)
+            os.waitid(os.P_PID, collector, os.WEXITED | os.WNOWAIT)
 
     def close(self):
         self._note("close")
@@ -99,8 +116,26 @@ class Device:
         if MODE == "dying":
             open(STOPPED, "w").close()
 
+    def _stalled_read(self):
+        if self.reads == 1:
+            with open(READER, "w") as f:
+                f.write(str(os.getpid()))
+        with open(READS, "a") as f:
+            f.write("read\\n")
+        time.sleep(0.01)
+        if MODE == "stalled":
+            return b"x" * 65536
+        if self.reads == 1:
+            return b"x"
+        while not (os.path.exists(COLLECTOR) and os.path.getsize(COLLECTOR)):
+            time.sleep(0.01)
+        os.kill(os.getpid(), signal.SIGALRM)
+        return b"x" * 65000
+
     def read(self):
         self.reads += 1
+        if MODE.startswith("stalled") and self.starts == 1:
+            return self._stalled_read()
         if self.reads == 5 and MODE == "stubborn":
             signal.signal(signal.SIGTERM, self._on_abort)
         if self.reads == 5 and MODE == "term":
@@ -124,6 +159,11 @@ class Device:
         os.kill(os.getppid(), signal.SIGUSR2)
 
     def decode(self, chunk):
+        # The first run's collector is forked before the device's first start.
+        if MODE.startswith("stalled") and self.starts == 0 and not os.path.exists(COLLECTOR):
+            with open(COLLECTOR, "w") as f:
+                f.write(str(os.getpid()))
+            os.kill(os.getpid(), signal.SIGSTOP)
         if MODE == "stuck":
             time.sleep(3600)
         if MODE == "dying":
@@ -144,6 +184,29 @@ class Device:
 if MODE in ("no-pps", "no-unix-time"):
     monitor.UNIX_TIME_AVAILABLE = True
     monitor.unix_time = lambda: time.sleep(3600)
+if MODE == "stalled-late":
+    Process = monitor.MP_CONTEXT.Process
+    is_alive = Process.is_alive
+    said = set()
+
+    def late_is_alive(self):
+        if is_alive(self):
+            return True
+        late = self.pid not in said
+        said.add(self.pid)
+        return late
+
+    Process.is_alive = late_is_alive
+if MODE == "slow-feeder":
+    from multiprocessing.queues import Queue
+    feed, hold_pid = Queue._feed, os.getpid()
+
+    def slow_feed(*args):
+        feed(*args)
+        if os.getpid() == hold_pid:
+            time.sleep(0.5)
+
+    Queue._feed = staticmethod(slow_feed)
 if MODE == "lost-term":
     # Only the hold's first fork, the collector of the start that fails.
     # SIGTERM stays blocked across that fork, so the child is born with it
@@ -216,6 +279,18 @@ def children(pid: int) -> list[int]:
     return pids
 
 
+def process_state(pid: int) -> str:
+    """The state letter /proc gives ``pid``: T once a SIGSTOP stopped it."""
+    return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+
+
+def sigterm_pending(pid: int) -> bool:
+    """Whether a SIGTERM sent to ``pid`` waits for it to go on."""
+    status = Path(f"/proc/{pid}/status").read_text()
+    pending = int(status.partition("ShdPnd:")[2].split()[0], 16)
+    return bool(pending & 1 << (signal.SIGTERM - 1))
+
+
 class Hold:
     """A running hold, driven through its stdin and stdout."""
 
@@ -261,6 +336,42 @@ class Hold:
         """
         self.wait_reading(timeout)
         os.kill(self.proc.pid, signal.SIGUSR2)
+
+    def until(self, ready, what: str, timeout: float = 10.0) -> None:
+        """Wait for ``ready()``."""
+        deadline = time.monotonic() + timeout
+        while not ready():
+            assert time.monotonic() < deadline, f"never: {what}"
+            time.sleep(0.01)
+
+    def stalled_run(self, more_reads: int = 0) -> tuple[int, int]:
+        """Start a "stalled" mode's first run; the PIDs of its reader and its stopped collector.
+
+        ``more_reads`` are waited for then: ten fill the pipe with a part of
+        the first.
+        """
+        self.send({"cmd": "start", "argv": run_argv(self.dir / "a.csv")})
+        assert self.event() == {"event": "started"}
+        pid_file = self.dir / "collector"
+        self.until(lambda: pid_file.exists() and pid_file.read_text(), "a chunk decoded")
+        collector = int(pid_file.read_text())
+        self.until(lambda: process_state(collector) == "T", "the collector stopped")
+        reads = self.dir / "reads"
+        wanted = reads.read_text().count("\n") + more_reads
+        self.until(lambda: reads.read_text().count("\n") >= wanted, f"{wanted} reads")
+        return int((self.dir / "reader").read_text()), collector
+
+    def goes_on(self) -> None:
+        """The DUT is still powered, the next run works, and the hold ends with status 0."""
+        assert self.calls() == ["start", "stop"]
+        assert self.pid_file() == self.own_pid_file
+        self.send({"cmd": "start", "argv": run_argv(self.dir / "b.csv", "-t", "1")})
+        assert self.event() == {"event": "started"}
+        assert self.event() == ENDED
+        assert " ; " in (self.dir / "b.csv").read_text()
+        self.proc.stdin.close()
+        assert self.proc.wait(timeout=10) == 0
+        assert self.calls() == ["start", "stop", "start", "stop", "power_off", "close"]
 
     def log(self) -> str:
         return (self.dir / "stderr.txt").read_text()
@@ -833,6 +944,76 @@ def test_a_run_whose_output_ends_during_its_stop_ends(hold, tmp_path):
     h.proc.stdin.close()
     assert h.proc.wait(timeout=10) == 0
     assert h.calls() == ["start", "stop", "power_off", "close"]
+
+
+COLLECTOR_KILLED = {"event": "ended", "aborted": False,
+                    "error": "the acquisition's output ended (collector exit code -9)"}
+READER_KILLED = {"event": "ended", "aborted": False,
+                 "error": "the acquisition's reader failed (exit code -9)"}
+
+
+def test_a_run_whose_collector_is_just_ending_ends(hold):
+    # Killed with the pipe full, its reader ended, the collector is still said
+    # to be alive as the teardown reaches it: a None queued for it would never
+    # leave, nor the thread that writes it, in the hold that later runs fork from.
+    h = hold("stalled-late")
+    h.send({"cmd": "start", "argv": run_argv(h.dir / "a.csv")})
+    assert h.event() == {"event": "started"}
+    assert h.event() == COLLECTOR_KILLED
+    assert len(os.listdir(f"/proc/{h.proc.pid}/task")) == 1
+    h.goes_on()
+
+
+def test_a_run_that_ends_normally_leaves_the_hold_single_threaded(hold):
+    # The thread that sent the None is waited for, however long it takes to end.
+    h = hold("slow-feeder")
+    h.send({"cmd": "start", "argv": run_argv(h.dir / "a.csv")})
+    assert h.event() == {"event": "started"}
+    h.send({"cmd": "stop"})
+    assert h.event() == ENDED
+    assert len(os.listdir(f"/proc/{h.proc.pid}/task")) == 1
+
+
+def test_a_run_whose_collector_dies_with_the_none_waiting_for_room_ends(hold):
+    # The reader has exited, the device has stopped, and the None waits behind
+    # a full pipe for the stopped collector, which is then killed.
+    h = hold("stalled-last")
+    reader, collector = h.stalled_run()
+    h.until(lambda: "stop" in h.calls(), "the device stopped")
+    h.until(lambda: not Path(f"/proc/{reader}").exists(), "the reader reaped")
+    time.sleep(0.2)  # the None is queued right after
+    assert process_state(collector) == "T"
+    os.kill(collector, signal.SIGKILL)
+    assert h.event() == COLLECTOR_KILLED
+    h.goes_on()
+
+
+def test_a_run_whose_reader_is_killed_with_the_pipe_full_ends(hold):
+    # The reader dies holding the queue's lock, a part of a chunk in the pipe:
+    # no None can follow it, and no thread may be left trying, in the hold.
+    h = hold("stalled")
+    reader, collector = h.stalled_run(10)
+    os.kill(reader, signal.SIGKILL)
+    h.until(lambda: "stop" in h.calls(), "the device stopped")
+    time.sleep(0.5)
+    assert process_state(collector) == "T"  # waited for
+    os.kill(collector, signal.SIGCONT)
+    assert h.event(5) == READER_KILLED
+    assert len(os.listdir(f"/proc/{h.proc.pid}/task")) == 1
+    h.goes_on()
+
+
+def test_an_abort_ends_the_wait_for_a_killed_readers_collector(hold):
+    h = hold("stalled")
+    reader, collector = h.stalled_run(10)
+    os.kill(reader, signal.SIGKILL)
+    h.until(lambda: "stop" in h.calls(), "the device stopped")
+    os.kill(h.proc.pid, signal.SIGUSR2)
+    # Stopped, the collector takes the abort's SIGTERM only as it goes on.
+    h.until(lambda: sigterm_pending(collector), "the abort's SIGTERM")
+    os.kill(collector, signal.SIGCONT)
+    assert h.event() == ABORTED
+    h.goes_on()
 
 
 def test_an_abort_leaves_the_hold_single_threaded(hold, tmp_path):

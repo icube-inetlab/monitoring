@@ -10,6 +10,7 @@ with the adapter's Driver and Device.
 """
 
 import dataclasses
+import fcntl
 import io
 import logging
 import multiprocessing
@@ -20,9 +21,13 @@ import signal
 import socket
 import subprocess
 import sys
+import termios
+import threading
 import time
 from contextlib import contextmanager, suppress
+from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from queue import Empty
 from types import SimpleNamespace
 
 import pytest
@@ -57,17 +62,25 @@ class FakeProcess:
     """Stand-in for a worker process; records its start and joins under its target's name.
 
     The teardown finds it ended, through its sentinel (``workers_ended``) and
-    its exit code.
+    its exit code, but a collector, which ends once the ``None`` is queued. One
+    not ``alive`` ended before; one ``ending`` has just ended: its sentinel is
+    ready, and ``is_alive()`` does not say so yet.
     """
 
-    def __init__(self, calls, target, args=(), alive=True):
+    def __init__(self, calls, target, args=(), alive=True, ending=False):
         self.calls = calls
         self.name = target.__name__
         self.args = args
         self.pid = 4242
         self.alive = alive
-        self.sentinel = object()
+        self.ending = ending
+        self.sentinel = self  # what workers_ended's wait looks at
         self.exitcode = 0
+
+    @property
+    def ended(self):
+        return (not self.alive or self.ending or not self.name.startswith("data_collector")
+                or ("put", None) in self.calls)
 
     def start(self):
         self.calls.append(("start", self.name))
@@ -139,8 +152,13 @@ class StartedWorker(FakeProcess):
 
 @pytest.fixture
 def workers_ended(monkeypatch):
-    """The teardown's wait on the workers' sentinels returns at once: they have ended."""
-    monkeypatch.setattr(monitor, "wait", lambda objects, timeout=None: objects)
+    """The teardown's wait on the workers' sentinels returns at once, with those that have ended."""
+    def wait(sentinels, timeout=None):
+        ready = [worker for worker in sentinels if worker.ended]
+        assert ready or timeout is not None, "a wait on live workers alone would never end"
+        return ready
+
+    monkeypatch.setattr(monitor, "wait", wait)
 
 
 class TestProcessArgumentsDefaults:
@@ -896,13 +914,15 @@ class TestDriverRouting:
             assert workers["unix_time"].waits == [monitor.HOLD_POLL_S] * 2
             assert (workers["data_collector"].terminates, workers["data_collector"].waits) == (0, [])
 
-    def test_an_ended_collector_takes_no_sentinel(self):
+    @pytest.mark.parametrize("state", [{"alive": False}, {"ending": True}],
+                             ids=["ended", "just-ending"])
+    def test_an_ended_collector_takes_no_sentinel(self, state):
         # Queued for nobody, the sentinel would start the queue's feeder thread
         # in this process and leave it blocked on a full pipe.
         calls = []
         workers = monitor.Workers(reader=FakeProcess(calls, monitor.reader),
                                   collector=FakeProcess(calls, monitor.data_collector_noptp,
-                                                        alive=False),
+                                                        **state),
                                   unix_time=None, reader_failure=None)
 
         class Queue:
@@ -912,6 +932,22 @@ class TestDriverRouting:
         monitor.stop_workers(self.CONFIG, RecordingDevice(calls), Queue(), workers, power_off=False)
         assert calls == ["stop", ("join", "reader"),
                          ("join", "data_collector_noptp")]
+
+    def test_a_stop_before_the_readers_handler_is_set_still_queues_the_none(self):
+        # Such a reader ends on the SIGALRM itself: a normal end, not a failure.
+        calls = []
+        workers = monitor.Workers(reader=FakeProcess(calls, monitor.reader),
+                                  collector=FakeProcess(calls, monitor.data_collector_noptp),
+                                  unix_time=None, reader_failure=None)
+        workers.reader.exitcode = -signal.SIGALRM
+
+        class Queue:
+            def put(self, item):
+                calls.append(("put", item))
+
+        monitor.stop_workers(self.CONFIG, RecordingDevice(calls), Queue(), workers, power_off=False)
+        assert calls == ["stop", ("join", "reader"),
+                         ("put", None), ("join", "data_collector_noptp")]
 
     def test_a_failed_device_stop_still_drains_the_collector(self):
         calls = []
@@ -2596,3 +2632,247 @@ Device.start = failing_start
             assert time.monotonic() < deadline, "a worker outlived the SIGTERM"
             time.sleep(0.01)
         assert (tmp_path / "calls.txt").read_text().split() == ["power_on", "start"]
+
+
+# The descriptor the collector reads the queue's pipe on, for _pipe_bytes().
+NOTED_PIPE = '''\
+start_workers = monitor.start_workers
+
+
+def noted_pipe(config, device, q, write_pid=False):
+    with open("pipe.fd", "w") as f:
+        f.write(str(q._reader.fileno()))
+    return start_workers(config, device, q, write_pid=write_pid)
+
+
+monitor.start_workers = noted_pipe
+'''
+
+# The run's second and last read leaves one chunk of 65000 bytes in the pipe of
+# a collector stopped at its first: the reader can exit, but nothing fits behind
+# that chunk, a None no more than another. The read ends the reader as a --stop
+# that comes during it does. A SIGCONT takes the collector to its FATE.
+LAST_CHUNK_FILLS_THE_PIPE = '''\
+def last_read(self):
+    chunk = read(self)
+    if self.count == 1:
+        return chunk[:16]
+    while not os.path.exists("stalled"):
+        time.sleep(0.01)
+    os.kill(os.getpid(), signal.SIGALRM)
+    return chunk[:65000]
+
+
+def stalling_decode(self, chunk):
+    rows = decode(self, chunk)
+    if int.from_bytes(chunk[:4], "big") == 1:
+        open("stalled", "w").close()
+        os.kill(os.getpid(), signal.SIGSTOP)
+        FATE
+    return rows
+
+
+Device.read = last_read
+Device.decode = stalling_decode
+'''
+
+# The first chunk decodes to half a row more than the warm-up: each row is then
+# half a chunk and half the next, and half of the last chunk is left for the
+# partial row of a normal end.
+HALF_A_ROW_LATE = '''\
+whole_rows_decode = decode
+
+
+def decode(self, chunk):
+    columns = whole_rows_decode(self, chunk)
+    if int.from_bytes(chunk[:4], "big") == 1:
+        return [column + column[:500] for column in columns]
+    return columns
+'''
+
+
+def _pipe_bytes(tmp_path, collector: int) -> int:
+    """How many bytes the queue's pipe holds, which its ``collector`` has not read."""
+    path = f"/proc/{collector}/fd/{(tmp_path / 'pipe.fd').read_text()}"
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        return int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)), sys.byteorder)
+    finally:
+        os.close(fd)
+
+
+def _until_the_pipe_is_full(proc, tmp_path, collector: int) -> None:
+    """Wait until the pipe of a stopped ``collector`` takes no more of what its reader reads."""
+    _until(lambda: _process_state(collector) == "T", proc, "the collector stopped")
+    held = None
+    while held != (now := _pipe_bytes(tmp_path, collector)) or not held:
+        held, reads = now, _read_count(tmp_path)
+        _until(lambda: _read_count(tmp_path) >= reads + 10, proc, "10 more chunks read")
+
+
+def _chunks_in_the_pipe(tmp_path, collector: int, chunk_bytes: int) -> tuple[int, int]:
+    """How many chunks the pipe holds whole, each behind the 4 bytes of its length, and the bytes
+    of one cut after them."""
+    message = len(ForkingPickler.dumps((bytes(chunk_bytes), time.time()))) + 4
+    return divmod(_pipe_bytes(tmp_path, collector), message)
+
+
+def _until_stopped_device(proc, tmp_path) -> None:
+    """Wait until the run's teardown has stopped the device."""
+    _until(lambda: "stop" in (tmp_path / "calls.txt").read_text().split(), proc,
+           "the device stopped")
+
+
+def _until_gone(proc, pid: int) -> None:
+    """Wait until the run has reaped its worker ``pid``."""
+    _until(lambda: not Path(f"/proc/{pid}").exists(), proc, f"worker {pid} reaped")
+
+
+class TestRunQueue:
+    @pytest.mark.parametrize("wait", [{"block": False}, {"timeout": 0.01}],
+                             ids=["no-block", "timeout"])
+    def test_a_get_that_does_not_wait_for_an_item_says_it_is_empty(self, wait):
+        q = monitor.RunQueue(ctx=monitor.MP_CONTEXT)
+        # Another writer, which ends after 2 s: a get that waits returns None then.
+        writer = os.dup(q._writer.fileno())
+        end = threading.Timer(2, os.close, (writer,))
+        end.start()
+        with pytest.raises(Empty):
+            q.get(**wait)
+        end.cancel()
+        end.join()
+        os.close(writer)
+
+
+class TestCollectorDies:
+    """A run ends though its collector dies with the ``None`` waiting behind a full pipe.
+
+    Queued for nobody, it would keep the queue's feeder thread, and so the
+    process's exit, waiting for ever.
+    """
+
+    RUN = ("--no-pps-ptp", "-s", "100", "-f", "a.csv")
+
+    def stalled_in_the_drain(self, standalone_run, tmp_path, fate="pass"):
+        """A run whose teardown waits for its stopped collector, no ``None`` fitting in the pipe.
+
+        Returns it and the collector's PID.
+        """
+        proc = standalone_run(*self.RUN, script=_numbered(
+            LAST_CHUNK_FILLS_THE_PIPE.replace("FATE", fate)))
+        reader = int(written_pid_file(tmp_path / "process.pid", proc).split()[0])
+        collector = int(written_pid_file(tmp_path / "collector.pid", proc))
+        _until_stopped_device(proc, tmp_path)
+        _until_gone(proc, reader)
+        time.sleep(0.2)  # the None is queued right after
+        assert _process_state(collector) == "T"
+        return proc, collector
+
+    @pytest.mark.parametrize("fate, sig, code", [
+        ("pass", signal.SIGKILL, -9), ("os._exit(4)", signal.SIGCONT, 4),
+    ], ids=["killed", "exits"])
+    def test_with_the_none_waiting_for_room(self, standalone_run, tmp_path, fate, sig, code):
+        proc, collector = self.stalled_in_the_drain(standalone_run, tmp_path, fate)
+        os.kill(collector, sig)
+
+        assert proc.wait(timeout=10) == 1
+        stderr = (tmp_path / "stderr.txt").read_text()
+        assert stderr.count(f"the acquisition's output ended (collector exit code {code})") == 1
+        _assert_ended_cleanly(tmp_path)
+
+    def test_one_that_goes_on_still_gets_the_none(self, standalone_run, tmp_path):
+        # Late, once there is room for it: the collector then ends by itself.
+        proc, collector = self.stalled_in_the_drain(standalone_run, tmp_path)
+        os.kill(collector, signal.SIGCONT)
+
+        assert proc.wait(timeout=10) == 0
+        _assert_ended_cleanly(tmp_path)
+        assert _read_count(tmp_path) == 2
+        _assert_every_row_written(tmp_path)
+
+
+class TestKilledReader:
+    """A reader killed from outside, by the out-of-memory killer say, ends its run.
+
+    With the pipe full it dies holding the queue's lock: no ``None`` can reach
+    the collector, which writes every chunk the pipe holds whole and then ends
+    as at any end of run, however long it takes. (With room in the pipe:
+    TestReaderCrash.)
+    """
+
+    RUN = ("--no-pps-ptp", "-s", "100", "-f", "a.csv")
+
+    def killed(self, standalone_run, tmp_path, *argv, hook="", sig=signal.SIGKILL,
+               chunk_bytes=65536, cut=True) -> int:
+        """Kill the reader of a run whose pipe is full; the last chunk the pipe holds whole.
+
+        ``cut``: whether a part of another follows it there.
+
+        The collector, stopped over its fifth chunk, is waited for; it goes on
+        and the run ends, at once, with the reader's failure as its error.
+        """
+        proc = standalone_run(*argv, script=_numbered(
+            NOTED_PIPE + hook + STALLED_COLLECTOR + f"CHUNK_BYTES = {chunk_bytes}\n"))
+        reader = int(written_pid_file(tmp_path / "process.pid", proc).split()[0])
+        collector = int(written_pid_file(tmp_path / "collector.pid", proc))
+        if "-t" in argv:
+            _until((tmp_path / "session-ended").exists, proc, "the reader's last read")
+        else:
+            _until_the_pipe_is_full(proc, tmp_path, collector)
+        os.kill(reader, sig)
+        _until_stopped_device(proc, tmp_path)
+        _until_gone(proc, reader)
+        whole, rest = _chunks_in_the_pipe(tmp_path, collector, chunk_bytes)
+        assert (rest > 0) == cut
+        time.sleep(0.5)
+        assert proc.poll() is None
+        assert _process_state(collector) == "T"
+        os.kill(collector, signal.SIGCONT)
+
+        assert proc.wait(timeout=5) == 1
+        stderr = (tmp_path / "stderr.txt").read_text()
+        assert stderr.count(f"the acquisition's reader failed (exit code {-sig})") == 1
+        assert "output ended" not in stderr
+        _assert_ended_cleanly(tmp_path)
+        return 5 + whole
+
+    # 10000 bytes: the pipe holds some chunks whole, then a part of one (none
+    # with 8000, two pages each). 4000: a write under PIPE_BUF is never cut.
+    @pytest.mark.parametrize("chunk_bytes, cut, sig", [
+        (10_000, True, signal.SIGKILL), (4000, False, signal.SIGTERM),
+    ], ids=["killed-in-a-chunk", "terminated-between-chunks"])
+    def test_every_whole_chunk_is_written(self, standalone_run, tmp_path, chunk_bytes, cut, sig):
+        last = self.killed(standalone_run, tmp_path, *self.RUN, hook=HALF_A_ROW_LATE, sig=sig,
+                           chunk_bytes=chunk_bytes, cut=cut)
+
+        assert last > 6
+        rows = [line.split(" ; ")[1].strip()
+                for line in (tmp_path / "a.csv").read_text().splitlines()]
+        assert rows == [*(f"{number}.5000" for number in range(1, last)), f"{last}.0000"]
+
+    def test_in_its_last_flush(self, standalone_run, tmp_path):
+        # -t has elapsed: the reader reads no more, but cannot exit.
+        assert self.killed(standalone_run, tmp_path, *self.RUN, "-t", "1") == 5
+        rows = [line.split(" ; ")[1].strip()
+                for line in (tmp_path / "a.csv").read_text().splitlines()]
+        assert rows == ["2.0000", "3.0000", "4.0000", "5.0000"]
+
+    def test_a_pps_run_ends_too(self, standalone_run, tmp_path):
+        # Its timestamp sender was forked with the queue open as well.
+        self.killed(standalone_run, tmp_path, "-f", "a.csv", hook=PPS_RUN)
+
+    def test_a_records_run_writes_its_last_lines(self, standalone_run, tmp_path):
+        hook = '''\
+def lines(self, chunk):
+    self.decode(chunk)  # stops at the fifth
+    return [str(int.from_bytes(chunk[:4], "big"))]
+
+
+Device.plain_lines = True
+Device.lines = lines
+Device.final_lines = lambda self: ["summary"]
+'''
+        last = self.killed(standalone_run, tmp_path, "--driver", "mcp39f", "-f", "a.csv", hook=hook,
+                           chunk_bytes=10_000)
+        assert (tmp_path / "a.csv").read_text().splitlines() == [
+            *(str(number) for number in range(1, last + 1)), "summary"]

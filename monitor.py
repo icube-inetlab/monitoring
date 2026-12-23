@@ -625,6 +625,26 @@ def start_workers(config: Config, device: Device | RecordDevice, q: Queue,
                    reader_failure=reader_failure)
 
 
+class RunQueue(Queue):
+    """A run's queue, from the reader to the collector: it ends on None, or with its last writer.
+
+    A reader killed while the pipe is full (by the out-of-memory killer, when the
+    collector falls behind) dies in its write, the queue's lock held and perhaps
+    half a chunk in the pipe. The collector then gets the whole chunks the pipe
+    holds, and None at its end, once :func:`stop_workers` has closed the parent's
+    writing end.
+    """
+
+    def get(self, block: bool = True, timeout: float | None = None) -> object:
+        """Return the next item, None at the end. For the collector alone."""
+        # The fork gave the collector a writing end too, which would hide the end.
+        self._writer.close()
+        try:
+            return super().get(block, timeout)
+        except (EOFError, OSError):
+            return None
+
+
 def read_until_stopped(time_value: int | None, device: Device | RecordDevice, q: Queue,
                        ppsptp: bool, failure: Connection) -> None:
     """The reader process: :func:`reader.reader`, a driver error sent to the parent.
@@ -678,12 +698,23 @@ def stop_workers(config: Config, device: Device | RecordDevice, q: Queue, worker
         # through the queue; it exits once it has flushed its backlog. One that
         # has ended (its output failed, or an abort killed it) takes none:
         # queued for nobody, the sentinel would start the queue's feeder thread
-        # here and leave it blocked on a full pipe.
-        if workers.collector.is_alive():
-            q.put(None)
+        # here and leave it blocked on a full pipe. Its process sentinel tells:
+        # is_alive() still says True while it exits.
+        if not wait([workers.collector.sentinel], 0):
+            if workers.reader.exitcode in (0, -signal.SIGALRM):
+                q.put(None)
+            else:
+                # Failed, perhaps killed in its write, the queue's lock held: no
+                # sentinel would get through. The pipe's end does (RunQueue.get),
+                # this process being its last writer.
+                q._writer.close()
 
         logger.info(f"waiting for data collector process to end (PID = {workers.collector.pid}){_mode_note(config)}...")
         workers.collector.join()
+        if workers.collector.exitcode != 0:
+            # It may have died with the sentinel unread and the pipe full:
+            # neither this process's exit nor the hold must wait for the queue.
+            q.cancel_join_thread()
         logger.info(f"Data collector process finished{_mode_note(config)}.")
 
 
@@ -728,7 +759,7 @@ def run_acquisition(config: Config, device: Device | RecordDevice) -> None:
         time.sleep(0.1)  # Short delay to avoid capturing startup noise
 
         # Queue for inter-process communication
-        q = MP_CONTEXT.Queue()
+        q = RunQueue(ctx=MP_CONTEXT)
         workers = start_workers(config, device, q, write_pid=True)
         if previous is not signal.SIG_IGN:
             signal.signal(signal.SIGINT, end_run)
@@ -998,7 +1029,7 @@ def _hold_run_config(hold: Config, argv: object) -> Config:
 def _start_run(config: Config, device: Device) -> HoldRun:
     """Start an acquisition inside the hold, as run_acquisition does, powering nothing."""
     time.sleep(0.1)  # Short delay to avoid capturing startup noise
-    q = MP_CONTEXT.Queue()
+    q = RunQueue(ctx=MP_CONTEXT)
     return HoldRun(config=config, queue=q, workers=start_workers(config, device, q))
 
 
