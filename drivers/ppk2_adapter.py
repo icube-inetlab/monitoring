@@ -13,6 +13,7 @@ import termios
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 from serial import SerialException
 
@@ -161,12 +162,31 @@ def configure_device(ppk2_device: PPK2_API, settings: DeviceSettings) -> None:
 
     DUT power follows in :meth:`Ppk2Device.power_on`, so the device receives the
     same commands in the same order as when this function also powered it.
+
+    Raises:
+        DeviceInitError: a command could not be written. The driver only logs a
+            failed write, for its teardowns' sake; here the run would go on with
+            the voltage or the mode the unit had before.
     """
-    ppk2_device.set_source_voltage(settings.source_voltage_mv)
-    if settings.mode == "source_meter":
-        ppk2_device.use_source_meter()  # set source meter mode
-    elif settings.mode == "ampere_meter":
-        ppk2_device.use_ampere_meter()  # set ampere meter mode
+    port = ppk2_device.ser
+
+    def write(command: bytes) -> None:
+        try:
+            port.write(command)
+        except OSError as error:
+            raise DeviceInitError(f"could not set the source voltage and the mode: {error}",
+                                  driver=NAME, model=MODEL) from error
+
+    # The driver catches OSError alone, so this port's error reaches the caller.
+    ppk2_device.ser = SimpleNamespace(write=write)
+    try:
+        ppk2_device.set_source_voltage(settings.source_voltage_mv)
+        if settings.mode == "source_meter":
+            ppk2_device.use_source_meter()  # set source meter mode
+        elif settings.mode == "ampere_meter":
+            ppk2_device.use_ampere_meter()  # set ampere meter mode
+    finally:
+        ppk2_device.ser = port
 
 
 class Ppk2Device:
@@ -249,8 +269,9 @@ class Ppk2Driver:
     def open(self, info: DeviceInfo, settings: DeviceSettings) -> Ppk2Device:
         """Open and calibrate the unit ``info`` names, then apply ``settings``.
 
-        Raises :class:`DeviceInitError` if no attempt returns the calibration,
-        and :class:`DeviceNotFoundError` if the unit vanishes (:func:`open_ppk2`).
+        Raises :class:`DeviceInitError` if no attempt returns the calibration or
+        a setting cannot be written, and :class:`DeviceNotFoundError` if the unit
+        vanishes (:func:`open_ppk2`, :func:`configure_device`).
         """
         ppk2_device, _ = open_ppk2(info.location, info.serial)
         configure_device(ppk2_device, settings)
